@@ -21,30 +21,34 @@ RUN set -eux; \
 
 COPY Cargo.toml ./
 RUN set -eux; \
+    JOBS="${CARGO_BUILD_JOBS:-default}"; \
+    unset CARGO_BUILD_JOBS; \
     mkdir -p src && echo 'fn main() {}' > src/main.rs; \
     RUST_TARGET="$(cat /tmp/rust_target)"; \
     if [ -n "$RUST_TARGET" ]; then \
       CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
       AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-      cargo build --release --target "$RUST_TARGET" ${CARGO_BUILD_JOBS:+-j "$CARGO_BUILD_JOBS"} || true; \
+      cargo build --release --target "$RUST_TARGET" -j "$JOBS" || true; \
     else \
-      cargo build --release ${CARGO_BUILD_JOBS:+-j "$CARGO_BUILD_JOBS"} || true; \
+      cargo build --release -j "$JOBS" || true; \
     fi; \
     rm -rf src
 
 COPY src ./src
 RUN set -eux; \
+    JOBS="${CARGO_BUILD_JOBS:-default}"; \
+    unset CARGO_BUILD_JOBS; \
     touch src/lib.rs src/main.rs; \
     RUST_TARGET="$(cat /tmp/rust_target)"; \
     if [ -n "$RUST_TARGET" ]; then \
       CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
       AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-      cargo build --release --target "$RUST_TARGET" ${CARGO_BUILD_JOBS:+-j "$CARGO_BUILD_JOBS"}; \
+      cargo build --release --target "$RUST_TARGET" -j "$JOBS"; \
       cp "target/$RUST_TARGET/release/coordinator" /usr/local/bin/coordinator; \
     else \
-      cargo build --release ${CARGO_BUILD_JOBS:+-j "$CARGO_BUILD_JOBS"}; \
+      cargo build --release -j "$JOBS"; \
       cp target/release/coordinator /usr/local/bin/coordinator; \
     fi
 
