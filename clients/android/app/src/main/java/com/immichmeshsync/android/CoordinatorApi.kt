@@ -183,7 +183,10 @@ class CoordinatorApi(
     private val token: String,
 ) {
     private val base = baseUrl.trimEnd('/')
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     private val client = OkHttpClient.Builder()
@@ -253,7 +256,7 @@ class CoordinatorApi(
     ): UploadResponse {
         val streamBody = object : RequestBody() {
             override fun contentType() = item.mimeType.toMediaType()
-            override fun contentLength() = item.fileSize
+            override fun contentLength() = -1L
             override fun writeTo(sink: BufferedSink) {
                 val input = resolver.openInputStream(item.contentUri)
                     ?: error("Cannot open contentUri ${item.contentUri}")

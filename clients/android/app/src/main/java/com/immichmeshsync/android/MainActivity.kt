@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
@@ -121,6 +122,7 @@ private fun SyncScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .safeDrawingPadding()
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -192,13 +194,17 @@ private fun SyncScreen(
                                 onLog = { msg -> scope.launch(kotlinx.coroutines.Dispatchers.Main) { logs.add(msg) } },
                                 onConfirmDeletes = { candidates, reason ->
                                     val def = CompletableDeferred<Boolean>()
-                                    pendingDialog = PendingDeleteDialog(
-                                        count = candidates.size,
-                                        reason = reason,
-                                        deferred = def,
-                                    )
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                        pendingDialog = PendingDeleteDialog(
+                                            count = candidates.size,
+                                            reason = reason,
+                                            deferred = def,
+                                        )
+                                    }
                                     val choice = def.await()
-                                    pendingDialog = null
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                        pendingDialog = null
+                                    }
                                     choice
                                 },
                             )

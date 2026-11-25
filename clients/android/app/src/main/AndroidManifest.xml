@@ -12,6 +12,7 @@
     <application
         android:allowBackup="false"
         android:label="Immich Mesh Sync"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:usesCleartextTraffic="true"
         android:supportsRtl="true">
         <activity
