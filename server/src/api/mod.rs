@@ -174,6 +174,7 @@ async fn handle_upload(
     let mut modified_at: i64 = 0;
     let mut file_size: i64 = 0;
     let mut raw_sha1 = String::new();
+    let mut album_name: Option<String> = None;
     let mut temp_file_guard: Option<tempfile::NamedTempFile> = None;
 
     while let Some(mut field) = multipart
@@ -200,6 +201,16 @@ async fn handle_upload(
                     .text()
                     .await
                     .map_err(|e| AppError::BadRequest(e.to_string()))?;
+            }
+            "album_name" => {
+                let s = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+                let trimmed = s.trim().to_string();
+                if !trimmed.is_empty() {
+                    album_name = Some(trimmed);
+                }
             }
             "media_type" => {
                 let s = field
@@ -289,6 +300,7 @@ async fn handle_upload(
             modified_at,
             file_size,
             raw_sha1,
+            album_name,
             temp_file.path(),
         )
         .await?;

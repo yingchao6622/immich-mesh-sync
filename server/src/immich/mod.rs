@@ -31,6 +31,7 @@ pub struct ImmichAssetSummary {
     pub exif_status: ExifStatus,
     pub global_status: GlobalStatus,
     pub live_photo_video_id: Option<String>,
+    pub album_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +51,7 @@ pub struct ImmichClient {
     http: Client,
     retention_album_name: String,
     retention_album_id: RwLock<Option<String>>,
+    album_cache: RwLock<std::collections::HashMap<String, String>>,
     server_info: RwLock<Option<ImmichServerInfo>>,
 }
 
@@ -76,6 +78,7 @@ impl ImmichClient {
             http,
             retention_album_name,
             retention_album_id: RwLock::new(retention_album_id),
+            album_cache: RwLock::new(std::collections::HashMap::new()),
             server_info: RwLock::new(None),
         })
     }
@@ -252,6 +255,157 @@ impl ImmichClient {
         }
 
         Ok(album_id)
+    }
+
+    /// Find or create an Immich album by name (cached) and add an asset to it.
+    pub async fn ensure_album_and_add_asset(
+        &self,
+        album_name: &str,
+        asset_id: &str,
+    ) -> AppResult<()> {
+        let trimmed = album_name.trim();
+        if trimmed.is_empty() || trimmed == self.retention_album_name {
+            return Ok(());
+        }
+
+        let cached_id = self
+            .album_cache
+            .read()
+            .ok()
+            .and_then(|m| m.get(trimmed).cloned());
+
+        let album_id = if let Some(id) = cached_id {
+            id
+        } else {
+            let url = format!("{}/api/albums", self.base_url);
+            let resp = self
+                .http
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| AppError::Immich(format!("GET /api/albums failed: {e}")))?;
+
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct AlbumDto {
+                id: String,
+                album_name: String,
+            }
+
+            let mut found_id = None;
+            if resp.status().is_success() {
+                if let Ok(albums) = resp.json::<Vec<AlbumDto>>().await {
+                    if let Ok(mut cache) = self.album_cache.write() {
+                        for a in &albums {
+                            cache.insert(a.album_name.clone(), a.id.clone());
+                        }
+                    }
+                    found_id = albums
+                        .into_iter()
+                        .find(|a| a.album_name == trimmed)
+                        .map(|a| a.id);
+                }
+            }
+
+            if let Some(id) = found_id {
+                id
+            } else {
+                let create_resp = self
+                    .http
+                    .post(&url)
+                    .json(&json!({ "albumName": trimmed }))
+                    .send()
+                    .await
+                    .map_err(|e| AppError::Immich(format!("POST /api/albums failed: {e}")))?;
+                if !create_resp.status().is_success() {
+                    let status = create_resp.status();
+                    let body = create_resp.text().await.unwrap_or_default();
+                    return Err(AppError::Immich(format!(
+                        "POST /api/albums ({trimmed}) returned {status}: {body}"
+                    )));
+                }
+                let created: AlbumDto = create_resp
+                    .json()
+                    .await
+                    .map_err(|e| AppError::Immich(format!("parse created album failed: {e}")))?;
+                if let Ok(mut cache) = self.album_cache.write() {
+                    cache.insert(created.album_name.clone(), created.id.clone());
+                }
+                created.id
+            }
+        };
+
+        let put_url = format!("{}/api/albums/{}/assets", self.base_url, album_id);
+        let put_resp = self
+            .http
+            .put(&put_url)
+            .json(&json!({ "ids": [asset_id] }))
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("PUT /api/albums/{album_id}/assets failed: {e}")))?;
+        if !put_resp.status().is_success() {
+            let status = put_resp.status();
+            let body = put_resp.text().await.unwrap_or_default();
+            return Err(AppError::Immich(format!(
+                "PUT /api/albums/{album_id}/assets returned {status}: {body}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Build a deterministic `immich_asset_id -> album_name` mapping for all non-retention Immich albums.
+    pub async fn fetch_asset_album_map(
+        &self,
+    ) -> AppResult<std::collections::HashMap<String, String>> {
+        let mut map = std::collections::HashMap::new();
+        let url = format!("{}/api/albums", self.base_url);
+        let resp = match self.http.get(&url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => return Ok(map),
+        };
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AlbumListItem {
+            id: String,
+            album_name: String,
+        }
+        let mut albums: Vec<AlbumListItem> = match resp.json().await {
+            Ok(v) => v,
+            Err(_) => return Ok(map),
+        };
+        albums.sort_by(|a, b| a.album_name.cmp(&b.album_name));
+
+        let ret_id = self.cached_retention_album_id();
+        for album in albums {
+            if album.album_name == self.retention_album_name
+                || ret_id.as_deref() == Some(album.id.as_str())
+            {
+                continue;
+            }
+            let detail_url = format!("{}/api/albums/{}?withoutAssets=false", self.base_url, album.id);
+            let detail_resp = match self.http.get(&detail_url).send().await {
+                Ok(r) if r.status().is_success() => r,
+                _ => continue,
+            };
+
+            #[derive(Deserialize)]
+            struct AlbumAssetRef {
+                id: String,
+            }
+            #[derive(Deserialize)]
+            struct AlbumDetail {
+                #[serde(default)]
+                assets: Vec<AlbumAssetRef>,
+            }
+            if let Ok(detail) = detail_resp.json::<AlbumDetail>().await {
+                for a in detail.assets {
+                    map.entry(a.id).or_insert_with(|| album.album_name.clone());
+                }
+            }
+        }
+
+        Ok(map)
     }
 
     pub async fn bulk_upload_check(
@@ -513,6 +667,7 @@ impl ImmichClient {
             exif_status,
             global_status,
             live_photo_video_id: dto.live_photo_video_id,
+            album_name: None,
         }))
     }
 
@@ -538,14 +693,26 @@ impl ImmichClient {
         Ok(resp)
     }
 
-    /// Bootstrap all existing assets from Immich with full metadata (filename, MIME, size, SHA-1, EXIF).
+    /// Bootstrap all existing assets from Immich with full metadata (filename, MIME, size, SHA-1, EXIF, album_name).
     /// Uses paginated `POST /api/search/metadata`, falling back to `/api/timeline/buckets` if unsupported.
     pub async fn fetch_all_timeline_assets(&self) -> AppResult<Vec<ImmichAssetSummary>> {
-        match self.fetch_all_assets_via_search_metadata().await {
-            Ok(Some(assets)) => Ok(assets),
-            Ok(None) => self.fetch_all_assets_via_timeline_buckets().await,
-            Err(e) => Err(e),
+        let mut assets = match self.fetch_all_assets_via_search_metadata().await {
+            Ok(Some(list)) => list,
+            Ok(None) => self.fetch_all_assets_via_timeline_buckets().await?,
+            Err(e) => return Err(e),
+        };
+
+        if let Ok(album_map) = self.fetch_asset_album_map().await {
+            if !album_map.is_empty() {
+                for a in &mut assets {
+                    if let Some(name) = album_map.get(&a.id) {
+                        a.album_name = Some(name.clone());
+                    }
+                }
+            }
         }
+
+        Ok(assets)
     }
 
     async fn fetch_all_assets_via_search_metadata(
@@ -723,6 +890,7 @@ impl ImmichClient {
                         exif_status,
                         global_status,
                         live_photo_video_id: dto.live_photo_video_id,
+                        album_name: None,
                     });
                 }
 
@@ -854,6 +1022,7 @@ impl ImmichClient {
                         exif_status: ExifStatus::Ok,
                         global_status: status,
                         live_photo_video_id: lp,
+                        album_name: None,
                     });
                 }
             }

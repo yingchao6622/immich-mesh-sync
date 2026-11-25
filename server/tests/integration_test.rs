@@ -731,6 +731,7 @@ async fn test_delete_circuit_breaker_and_gzip_manifest() {
             exif_status: ExifStatus::Ok,
             global_status: GlobalStatus::Active,
             live_photo_video_id: None,
+            album_name: None,
             updated_at: now,
         });
     }
@@ -925,6 +926,7 @@ async fn test_100k_manifest_diff_performance() {
             exif_status: ExifStatus::Ok,
             global_status: GlobalStatus::Active,
             live_photo_video_id: None,
+            album_name: None,
             updated_at: now,
         })
         .collect();
@@ -1211,6 +1213,33 @@ async fn test_bootstrap_immich_search_metadata_full() {
             get(|| async { Json(json!({ "major": 3, "minor": 0, "patch": 0 })) }),
         )
         .route(
+            "/api/albums",
+            get(|| async {
+                Json(json!([
+                    { "id": "alb-trip", "albumName": "日本旅行" },
+                    { "id": "alb-ret", "albumName": "本地已删-待复核" }
+                ]))
+            }),
+        )
+        .route(
+            "/api/albums/{id}",
+            get(|AxumPath(id): AxumPath<String>| async move {
+                if id == "alb-trip" {
+                    Json(json!({
+                        "id": "alb-trip",
+                        "albumName": "日本旅行",
+                        "assets": [{ "id": "meta-img-2" }]
+                    }))
+                } else {
+                    Json(json!({
+                        "id": id,
+                        "albumName": "本地已删-待复核",
+                        "assets": [{ "id": "meta-arch-1" }]
+                    }))
+                }
+            }),
+        )
+        .route(
             "/api/search/metadata",
             post(|Json(body): Json<Value>| async move {
                 let vis = body["visibility"].as_str().unwrap_or("timeline");
@@ -1310,11 +1339,42 @@ async fn test_bootstrap_immich_search_metadata_full() {
     assert_eq!(img2.original_filename, "DSC_0001.jpg");
     assert_eq!(img2.file_size, 5432100);
     assert_eq!(img2.exif_status, ExifStatus::Ok);
+    assert_eq!(img2.album_name.as_deref(), Some("日本旅行"));
 
     let arch1 = engine.store.get_asset("meta-arch-1").unwrap().unwrap();
     assert_eq!(arch1.global_status, GlobalStatus::ArchivedRetention);
     assert_eq!(arch1.media_type, MediaType::Video);
     assert_eq!(arch1.file_size, 98765432);
+    // Retention album must NOT be treated as a user cloud album
+    assert_eq!(arch1.album_name, None);
+
+    // Verify pull-batch returns cloud album_name to clients
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/devices/register",
+        json!({"device_id": "alb-phone", "platform": "android", "device_name": "Phone"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pull_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sync/pull-batch?device_id=alb-phone&limit=50")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pull_resp.status(), StatusCode::OK);
+    let pulled: PullBatchResponse =
+        serde_json::from_slice(&pull_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(pulled.items.len(), 2);
+    assert_eq!(pulled.items[0].album_name, None);
+    assert_eq!(pulled.items[1].album_name.as_deref(), Some("日本旅行"));
 }
 
 

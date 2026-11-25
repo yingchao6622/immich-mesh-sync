@@ -182,6 +182,7 @@ pub struct AssetRecord {
     pub exif_status: ExifStatus,
     pub global_status: GlobalStatus,
     pub live_photo_video_id: Option<String>,
+    pub album_name: Option<String>,
     pub updated_at: i64,
 }
 
@@ -361,6 +362,8 @@ pub struct PullAssetItem {
     pub canonical_taken_at: i64,
     pub tz_offset_seconds: i32,
     pub exif_status: ExifStatus,
+    #[serde(default)]
+    pub album_name: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

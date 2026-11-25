@@ -58,6 +58,7 @@ impl SyncEngine {
                     exif_status: s.exif_status,
                     global_status: s.global_status,
                     live_photo_video_id: s.live_photo_video_id,
+                    album_name: s.album_name,
                     updated_at: now,
                 }
             })
@@ -384,6 +385,7 @@ impl SyncEngine {
                         exif_status: info.exif_status,
                         global_status: info.global_status,
                         live_photo_video_id: info.live_photo_video_id,
+                        album_name: info.album_name,
                         updated_at: now,
                     };
                     let gs = asset_rec.global_status;
@@ -442,10 +444,14 @@ impl SyncEngine {
         device_modified_at: i64,
         file_size: i64,
         raw_sha1: String,
+        album_name: Option<String>,
         temp_file_path: &Path,
     ) -> AppResult<UploadResponse> {
         let now = Utc::now().timestamp();
         let norm_sha1 = raw_sha1.to_lowercase();
+        let clean_album = album_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         // Check hash alias first (prevents resurrecting archived assets or double-uploading patched files)
         let alias_hit = {
@@ -529,6 +535,12 @@ impl SyncEngine {
             )
             .await?;
 
+        if let Some(ref album) = clean_album {
+            if let Err(e) = self.immich.ensure_album_and_add_asset(album, &outcome.id).await {
+                tracing::warn!("failed to add uploaded asset {} to Immich album '{}': {}", outcome.id, album, e);
+            }
+        }
+
         let asset_rec = AssetRecord {
             immich_asset_id: outcome.id.clone(),
             raw_sha1: norm_sha1.clone(),
@@ -541,6 +553,7 @@ impl SyncEngine {
             exif_status: norm_time.exif_status,
             global_status: GlobalStatus::Active,
             live_photo_video_id: None,
+            album_name: clean_album,
             updated_at: now,
         };
 

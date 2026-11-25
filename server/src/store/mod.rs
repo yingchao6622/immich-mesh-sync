@@ -35,6 +35,7 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA_SQL)?;
+        Self::ensure_migrations(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -43,9 +44,21 @@ impl Store {
     pub fn open_in_memory() -> AppResult<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        Self::ensure_migrations(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn ensure_migrations(conn: &Connection) -> AppResult<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(assets)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !cols.iter().any(|c| c == "album_name") {
+            conn.execute("ALTER TABLE assets ADD COLUMN album_name TEXT", [])?;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
@@ -138,9 +151,9 @@ impl Store {
                 INSERT INTO assets (
                     immich_asset_id, raw_sha1, media_type, mime_type, original_filename,
                     file_size, canonical_taken_at, tz_offset_seconds, exif_status,
-                    global_status, live_photo_video_id, updated_at
+                    global_status, live_photo_video_id, album_name, updated_at
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                 ON CONFLICT(immich_asset_id) DO UPDATE SET
                     raw_sha1 = CASE WHEN excluded.raw_sha1 != '' THEN excluded.raw_sha1 ELSE assets.raw_sha1 END,
                     media_type = excluded.media_type,
@@ -152,6 +165,7 @@ impl Store {
                     exif_status = excluded.exif_status,
                     global_status = excluded.global_status,
                     live_photo_video_id = COALESCE(excluded.live_photo_video_id, assets.live_photo_video_id),
+                    album_name = COALESCE(excluded.album_name, assets.album_name),
                     updated_at = excluded.updated_at
                 "#,
             )?;
@@ -176,6 +190,7 @@ impl Store {
                     asset.exif_status.as_str(),
                     asset.global_status.as_str(),
                     asset.live_photo_video_id,
+                    asset.album_name,
                     asset.updated_at,
                 ])?;
 
@@ -200,7 +215,7 @@ impl Store {
                 r#"
                 SELECT immich_asset_id, raw_sha1, media_type, mime_type, original_filename,
                        file_size, canonical_taken_at, tz_offset_seconds, exif_status,
-                       global_status, live_photo_video_id, updated_at
+                       global_status, live_photo_video_id, album_name, updated_at
                 FROM assets WHERE immich_asset_id = ?1
                 "#,
                 params![immich_asset_id],
@@ -220,7 +235,8 @@ impl Store {
                         exif_status: ExifStatus::from_db(&exif_status),
                         global_status: GlobalStatus::from_db(&global_status),
                         live_photo_video_id: r.get(10)?,
-                        updated_at: r.get(11)?,
+                        album_name: r.get(11)?,
+                        updated_at: r.get(12)?,
                     })
                 },
             )
@@ -467,6 +483,7 @@ impl Store {
                 canonical_taken_at: r.get(6)?,
                 tz_offset_seconds: r.get(7)?,
                 exif_status: ExifStatus::from_db(&exif_status),
+                album_name: r.get(9)?,
             })
         };
 
@@ -475,7 +492,7 @@ impl Store {
                 r#"
                 SELECT a.immich_asset_id, a.raw_sha1, a.media_type, a.mime_type,
                        a.original_filename, a.file_size, a.canonical_taken_at,
-                       a.tz_offset_seconds, a.exif_status
+                       a.tz_offset_seconds, a.exif_status, a.album_name
                 FROM assets a
                 WHERE a.global_status = 'ACTIVE'
                   AND (
@@ -502,7 +519,7 @@ impl Store {
                 r#"
                 SELECT a.immich_asset_id, a.raw_sha1, a.media_type, a.mime_type,
                        a.original_filename, a.file_size, a.canonical_taken_at,
-                       a.tz_offset_seconds, a.exif_status
+                       a.tz_offset_seconds, a.exif_status, a.album_name
                 FROM assets a
                 WHERE a.global_status = 'ACTIVE'
                   AND NOT EXISTS (

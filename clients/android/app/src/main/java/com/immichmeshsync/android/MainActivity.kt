@@ -405,6 +405,7 @@ private fun ImmichMeshSyncApp(
                 AppTab.PREVIEW -> PreviewPlanTab(
                     plan = syncPlan,
                     options = syncOptions,
+                    defaultAlbumName = settings.defaultUnassignedAlbum,
                     isBusy = isBusy,
                     onOptionsChange = { syncOptions = it },
                     onRescan = { triggerScanPreview(jumpToPreview = false) },
@@ -812,6 +813,7 @@ private fun MetricTile(
 private fun PreviewPlanTab(
     plan: SyncPlan?,
     options: SyncOptions,
+    defaultAlbumName: String,
     isBusy: Boolean,
     onOptionsChange: (SyncOptions) -> Unit,
     onRescan: () -> Unit,
@@ -877,6 +879,11 @@ private fun PreviewPlanTab(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Text(
+                        "落盘规则：按云端同名相册写入 DCIM/<相册名>（未归类 → DCIM/$defaultAlbumName）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                     if (!plan.manifest.pullSummary.storageSufficient) {
                         Text(
                             "⚠️ 剩余空间不足以拉取全部 ${formatBytes(plan.manifest.pullSummary.missingTotalBytes)}",
@@ -901,7 +908,8 @@ private fun PreviewPlanTab(
             expanded = expandUpload,
             onToggleExpand = { expandUpload = !expandUpload },
             previewLines = plan.uploadCandidates.take(30).map {
-                "${it.displayName}  ·  ${formatBytes(it.fileSize)}  ·  ${formatEpochDate(it.takenAtSeconds)}"
+                val alb = it.bucketName?.takeIf { b -> b.isNotBlank() }?.let { b -> "[$b] " } ?: ""
+                "$alb${it.displayName}  ·  ${formatBytes(it.fileSize)}  ·  ${formatEpochDate(it.takenAtSeconds)}"
             },
             totalCount = plan.uploadCandidates.size,
         )
@@ -909,15 +917,16 @@ private fun PreviewPlanTab(
         // 2. Pull Card
         PreviewActionCard(
             icon = Icons.Rounded.CloudDownload,
-            title = "从 Immich 按时间升序拉取缺失",
+            title = "从 Immich 按云端同名相册升序拉取",
             subtitle = "${plan.manifest.pullSummary.missingCount} 项（约 ${formatBytes(plan.manifest.pullSummary.missingTotalBytes)}）",
             checked = options.enablePull,
             onCheckedChange = { onOptionsChange(options.copy(enablePull = it)) },
             expanded = expandPull,
             onToggleExpand = { expandPull = !expandPull },
             previewLines = plan.pullPreviewItems.map {
+                val targetAlb = it.albumName?.takeIf { a -> a.isNotBlank() } ?: defaultAlbumName
                 val exifTag = if (it.exifStatus == "MISSING_EXIF") " [无EXIF]" else ""
-                "${it.originalFilename}$exifTag  ·  ${formatBytes(it.fileSize)}  ·  ${formatEpochDate(it.canonicalTakenAt)}"
+                "[$targetAlb] ${it.originalFilename}$exifTag  ·  ${formatBytes(it.fileSize)}  ·  ${formatEpochDate(it.canonicalTakenAt)}"
             },
             totalCount = plan.manifest.pullSummary.missingCount.toInt(),
         )
@@ -1279,9 +1288,25 @@ private fun SettingsTab(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.Security, null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.width(8.dp))
-                    Text("相册与防损坏保护", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text("相册映射与防损坏保护", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 }
 
+                OutlinedTextField(
+                    value = settings.defaultUnassignedAlbum,
+                    onValueChange = { onSettingsChange(settings.copy(defaultUnassignedAlbum = it)) },
+                    label = { Text("未归类云端照片默认相册名") },
+                    supportingText = { Text("已归属云端相册的照片/视频统一写入 DCIM/<云端相册名>，未归属任何相册的放入 DCIM/<此名称>") },
+                    singleLine = true,
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                SwitchSettingRow(
+                    title = "上传时同步本地相册名到 Immich",
+                    subtitle = "新拍/本地相册照片上传后自动归入 Immich 同名相册",
+                    checked = settings.syncAlbumsOnUpload,
+                    enabled = !isBusy,
+                    onCheckedChange = { onSettingsChange(settings.copy(syncAlbumsOnUpload = it)) },
+                )
                 SwitchSettingRow(
                     title = "无 EXIF 的 JPG 无损补写拍摄时间头",
                     subtitle = "解决微信/截图拉回系统相册后日期错乱，配合双哈希防循环",

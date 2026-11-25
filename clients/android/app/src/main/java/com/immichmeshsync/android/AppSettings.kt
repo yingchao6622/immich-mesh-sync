@@ -24,6 +24,8 @@ data class SyncSettings(
     val maxRetries: Int = 3,
     val patchExifForNonExifJpeg: Boolean = true,
     val keepScreenOn: Boolean = true,
+    val defaultUnassignedAlbum: String = "Camera",
+    val syncAlbumsOnUpload: Boolean = true,
     val dynamicColor: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
 ) {
@@ -60,6 +62,8 @@ class SettingsStore(context: Context) {
             maxRetries = prefs.getInt("max_retries", 3).coerceIn(0, 5),
             patchExifForNonExifJpeg = prefs.getBoolean("patch_exif", true),
             keepScreenOn = prefs.getBoolean("keep_screen_on", true),
+            defaultUnassignedAlbum = prefs.getString("default_unassigned_album", "Camera") ?: "Camera",
+            syncAlbumsOnUpload = prefs.getBoolean("sync_albums_on_upload", true),
             dynamicColor = prefs.getBoolean("dynamic_color", true),
             themeMode = themeMode,
         )
@@ -80,6 +84,8 @@ class SettingsStore(context: Context) {
             .putInt("max_retries", s.maxRetries.coerceIn(0, 5))
             .putBoolean("patch_exif", s.patchExifForNonExifJpeg)
             .putBoolean("keep_screen_on", s.keepScreenOn)
+            .putString("default_unassigned_album", s.defaultUnassignedAlbum.trim().ifEmpty { "Camera" })
+            .putBoolean("sync_albums_on_upload", s.syncAlbumsOnUpload)
             .putBoolean("dynamic_color", s.dynamicColor)
             .putString("theme_mode", s.themeMode.name)
             .apply()

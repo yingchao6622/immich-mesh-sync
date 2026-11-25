@@ -448,6 +448,7 @@ class SyncRunner(
                                                 resolver = context.contentResolver,
                                                 deviceId = settings.deviceId,
                                                 item = item,
+                                                syncAlbumName = settings.syncAlbumsOnUpload,
                                                 onBytesTransferred = { speedTracker.add(it) },
                                             )
                                         }
@@ -476,6 +477,7 @@ class SyncRunner(
                                                 resolver = context.contentResolver,
                                                 deviceId = settings.deviceId,
                                                 item = big,
+                                                syncAlbumName = settings.syncAlbumsOnUpload,
                                                 onBytesTransferred = { speedTracker.add(it) },
                                             )
                                         }
@@ -606,7 +608,11 @@ class SyncRunner(
                                     }
 
                                     try {
-                                        val newLocalId = gallery.insertPulledAsset(asset, dl.file)
+                                        val newLocalId = gallery.insertPulledAsset(
+                                            item = asset,
+                                            downloadedFile = dl.file,
+                                            defaultAlbumName = settings.defaultUnassignedAlbum,
+                                        )
                                         ackBuffer.add(
                                             AckPulledItemDto(
                                                 immichAssetId = asset.immichAssetId,

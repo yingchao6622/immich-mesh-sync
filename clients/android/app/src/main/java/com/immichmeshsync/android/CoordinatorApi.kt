@@ -154,6 +154,7 @@ data class PullAssetItemDto(
     @SerialName("canonical_taken_at") val canonicalTakenAt: Long,
     @SerialName("tz_offset_seconds") val tzOffsetSeconds: Int,
     @SerialName("exif_status") val exifStatus: String,
+    @SerialName("album_name") val albumName: String? = null,
 )
 
 @Serializable
@@ -299,6 +300,7 @@ class CoordinatorApi(
         resolver: ContentResolver,
         deviceId: String,
         item: LocalMediaItem,
+        syncAlbumName: Boolean = true,
         onBytesTransferred: ((Long) -> Unit)? = null,
     ): UploadResponse {
         val streamBody = object : RequestBody() {
@@ -319,7 +321,7 @@ class CoordinatorApi(
             }
         }
 
-        val multipart = MultipartBody.Builder()
+        val multipartBuilder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("device_id", deviceId)
             .addFormDataPart("local_id", item.localId)
@@ -327,6 +329,11 @@ class CoordinatorApi(
             .addFormDataPart("media_type", item.mediaType)
             .addFormDataPart("taken_at", item.takenAtSeconds.toString())
             .addFormDataPart("modified_at", item.modifiedAtSeconds.toString())
+        val bucket = item.bucketName?.trim()
+        if (syncAlbumName && !bucket.isNullOrEmpty()) {
+            multipartBuilder.addFormDataPart("album_name", bucket)
+        }
+        val multipart = multipartBuilder
             .addFormDataPart("file", item.displayName, streamBody)
             .build()
 

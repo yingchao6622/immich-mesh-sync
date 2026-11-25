@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS assets (
     exif_status         TEXT NOT NULL DEFAULT 'OK',
     global_status       TEXT NOT NULL DEFAULT 'ACTIVE',
     live_photo_video_id TEXT,
+    album_name          TEXT,
     updated_at          INTEGER NOT NULL
 );
 

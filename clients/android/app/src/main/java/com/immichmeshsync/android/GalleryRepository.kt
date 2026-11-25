@@ -21,6 +21,7 @@ data class LocalMediaItem(
     val fileSize: Long,
     val modifiedAtSeconds: Long,
     val takenAtSeconds: Long,
+    val bucketName: String? = null,
 )
 
 class GalleryRepository(private val context: Context) {
@@ -65,6 +66,7 @@ class GalleryRepository(private val context: Context) {
             MediaStore.MediaColumns.SIZE,
             MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.DATE_TAKEN,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
         )
         val selection = "${MediaStore.MediaColumns.IS_PENDING} = 0"
 
@@ -75,6 +77,7 @@ class GalleryRepository(private val context: Context) {
             val idxSize = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
             val idxMod = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
             val idxTaken = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_TAKEN)
+            val idxBucket = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
 
             while (cursor.moveToNext()) {
                 val rowId = cursor.getLong(idxId)
@@ -84,6 +87,7 @@ class GalleryRepository(private val context: Context) {
                 val modSec = cursor.getLong(idxMod)
                 val takenMs = cursor.getLong(idxTaken)
                 val takenSec = if (takenMs > 0L) takenMs / 1000L else modSec
+                val bucket = if (idxBucket >= 0) cursor.getString(idxBucket) else null
 
                 out.add(
                     LocalMediaItem(
@@ -96,6 +100,7 @@ class GalleryRepository(private val context: Context) {
                         fileSize = size,
                         modifiedAtSeconds = modSec,
                         takenAtSeconds = takenSec,
+                        bucketName = bucket,
                     )
                 )
             }
@@ -117,13 +122,28 @@ class GalleryRepository(private val context: Context) {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
+    private fun sanitizeAlbumFolder(raw: String?): String? {
+        val cleaned = raw
+            ?.trim()
+            ?.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            ?.trim('.')
+            ?.trim()
+            ?.take(80)
+        return cleaned?.takeIf { it.isNotEmpty() }
+    }
+
     /**
-     * Atomically writes a downloaded file into MediaStore with explicit DATE_TAKEN and DATE_MODIFIED.
-     * Caller MUST invoke this serially in canonical_taken_at ASC order to keep gallery ordering clean.
+     * Atomically writes a downloaded file into MediaStore under `DCIM/<CloudAlbumName>` with
+     * explicit DATE_TAKEN and DATE_MODIFIED.
+     *
+     * Using `DCIM/<AlbumName>` for BOTH images and videos ensures Android Gallery groups photos
+     * and videos of the same cloud album into ONE unified album (instead of splitting into
+     * duplicate Pictures/<Album> + Movies/<Album> buckets).
      */
     fun insertPulledAsset(
         item: PullAssetItemDto,
         downloadedFile: File,
+        defaultAlbumName: String = "Camera",
     ): String {
         val isVideo = item.mediaType.equals("VIDEO", ignoreCase = true)
         val collection = if (isVideo) {
@@ -131,11 +151,10 @@ class GalleryRepository(private val context: Context) {
         } else {
             MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         }
-        val relPath = if (isVideo) {
-            "${Environment.DIRECTORY_MOVIES}/ImmichMeshSync"
-        } else {
-            "${Environment.DIRECTORY_PICTURES}/ImmichMeshSync"
-        }
+        val targetAlbum = sanitizeAlbumFolder(item.albumName)
+            ?: sanitizeAlbumFolder(defaultAlbumName)
+            ?: "Camera"
+        val relPath = "${Environment.DIRECTORY_DCIM}/$targetAlbum"
 
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, item.originalFilename)
