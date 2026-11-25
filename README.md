@@ -87,13 +87,21 @@ cp .env.example .env
 
 ### 2. 使用 Docker Compose 运行（推荐，支持 amd64 / arm64）
 
-```bash
-docker compose up -d --build
-```
+- **方式 A（推荐，免编译秒部署）**：GitHub Actions（[`.github/workflows/docker-build.yml`](.github/workflows/docker-build.yml)）会自动构建并推送 `linux/amd64` + `linux/arm64` 多架构镜像到 `ghcr.io/yingchao6622/immich-mesh-sync:latest`：
+  ```bash
+  # 私有仓库首次拉取需先登录 GHCR（或在 GitHub Packages 将该镜像设为 Public）
+  echo "<你的 GitHub PAT (含 read:packages)>" | docker login ghcr.io -u yingchao6622 --password-stdin
+
+  docker compose pull && docker compose up -d
+  ```
+- **方式 B（本机源码编译，无需登录 GHCR）**：
+  ```bash
+  docker compose up -d --build
+  ```
 
 > **Linux / RK ARM 设备提示**：
 > - 若 Immich 与本服务在同一台宿主机（如 RK3588 / RK3568），`IMMICH_BASE_URL` 请填 `http://host.docker.internal:2283` 或宿主机局域网 IP（不要填 `127.0.0.1`）。
-> - 2GB～4GB 内存的 ARM 板卡建议在 `.env` 中设置 `CARGO_BUILD_JOBS=2` 避免编译 OOM。
+> - 使用方式 B 在 2GB～4GB 内存的 ARM 板卡本机编译时，建议在 `.env` 中设置 `CARGO_BUILD_JOBS=2` 避免编译 OOM。
 
 ### 3. 使用 Cargo 本地运行
 

@@ -1,5 +1,6 @@
 services:
   coordinator:
+    image: ${COORDINATOR_IMAGE:-ghcr.io/yingchao6622/immich-mesh-sync:latest}
     build:
       context: ./server
       dockerfile: Dockerfile
