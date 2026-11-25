@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AckPulledItem, AssetOrigin, AssetRecord, DeviceAssetRecord, DeviceAssetState, DeviceRecord,
-    ExifStatus, GlobalStatus, HashAliasKind, MediaType, Platform, PullAssetItem,
+    ExifStatus, GlobalStatus, HashAliasKind, MediaType, Platform, PullAlbumSummary, PullAssetItem,
 };
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
@@ -140,13 +140,30 @@ impl Store {
     }
 
     pub fn upsert_assets_batch(&self, assets: &[AssetRecord]) -> AppResult<usize> {
+        self.upsert_assets_batch_inner(assets, false)
+    }
+
+    pub fn upsert_assets_batch_authoritative(&self, assets: &[AssetRecord]) -> AppResult<usize> {
+        self.upsert_assets_batch_inner(assets, true)
+    }
+
+    fn upsert_assets_batch_inner(
+        &self,
+        assets: &[AssetRecord],
+        overwrite_album: bool,
+    ) -> AppResult<usize> {
         if assets.is_empty() {
             return Ok(0);
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         {
-            let mut stmt_asset = tx.prepare(
+            let album_update_expr = if overwrite_album {
+                "excluded.album_name"
+            } else {
+                "COALESCE(excluded.album_name, assets.album_name)"
+            };
+            let sql = format!(
                 r#"
                 INSERT INTO assets (
                     immich_asset_id, raw_sha1, media_type, mime_type, original_filename,
@@ -165,10 +182,11 @@ impl Store {
                     exif_status = excluded.exif_status,
                     global_status = excluded.global_status,
                     live_photo_video_id = COALESCE(excluded.live_photo_video_id, assets.live_photo_video_id),
-                    album_name = COALESCE(excluded.album_name, assets.album_name),
+                    album_name = {album_update_expr},
                     updated_at = excluded.updated_at
-                "#,
-            )?;
+                "#
+            );
+            let mut stmt_asset = tx.prepare(&sql)?;
             let mut stmt_alias = tx.prepare(
                 r#"
                 INSERT OR IGNORE INTO hash_aliases (sha1, immich_asset_id, kind, created_at)
@@ -462,12 +480,48 @@ impl Store {
         Ok((count, total_bytes))
     }
 
+    pub fn compute_missing_pull_albums(&self, device_id: &str) -> AppResult<Vec<PullAlbumSummary>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT a.album_name, COUNT(*) AS cnt, COALESCE(SUM(a.file_size), 0) AS bytes
+            FROM assets a
+            WHERE a.global_status = 'ACTIVE'
+              AND NOT EXISTS (
+                  SELECT 1 FROM device_assets da
+                  WHERE da.device_id = ?1
+                    AND da.immich_asset_id = a.immich_asset_id
+                    AND da.state = 'PRESENT'
+              )
+            GROUP BY a.album_name
+            ORDER BY cnt DESC, a.album_name ASC
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![device_id], |r| {
+                Ok(PullAlbumSummary {
+                    album_name: r.get(0)?,
+                    missing_count: r.get(1)?,
+                    missing_bytes: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn query_pull_batch(
         &self,
         device_id: &str,
         cursor: Option<(i64, &str)>,
+        albums_filter: Option<&[Option<String>]>,
         limit: usize,
     ) -> AppResult<(Vec<PullAssetItem>, bool)> {
+        if let Some(filter) = albums_filter {
+            if filter.is_empty() {
+                return Ok((Vec::new(), false));
+            }
+        }
+
         let conn = self.lock()?;
         let fetch_limit = (limit as i64) + 1;
         let row_mapper = |r: &rusqlite::Row<'_>| {
@@ -487,54 +541,72 @@ impl Store {
             })
         };
 
-        let mut items = if let Some((cursor_taken_at, cursor_asset_id)) = cursor {
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT a.immich_asset_id, a.raw_sha1, a.media_type, a.mime_type,
-                       a.original_filename, a.file_size, a.canonical_taken_at,
-                       a.tz_offset_seconds, a.exif_status, a.album_name
-                FROM assets a
-                WHERE a.global_status = 'ACTIVE'
-                  AND (
-                      a.canonical_taken_at > ?2
-                      OR (a.canonical_taken_at = ?2 AND a.immich_asset_id > ?3)
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM device_assets da
-                      WHERE da.device_id = ?1
-                        AND da.immich_asset_id = a.immich_asset_id
-                        AND da.state = 'PRESENT'
-                  )
-                ORDER BY a.canonical_taken_at ASC, a.immich_asset_id ASC
-                LIMIT ?4
-                "#,
-            )?;
-            stmt.query_map(
-                params![device_id, cursor_taken_at, cursor_asset_id, fetch_limit],
-                row_mapper,
-            )?
-            .collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT a.immich_asset_id, a.raw_sha1, a.media_type, a.mime_type,
-                       a.original_filename, a.file_size, a.canonical_taken_at,
-                       a.tz_offset_seconds, a.exif_status, a.album_name
-                FROM assets a
-                WHERE a.global_status = 'ACTIVE'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM device_assets da
-                      WHERE da.device_id = ?1
-                        AND da.immich_asset_id = a.immich_asset_id
-                        AND da.state = 'PRESENT'
-                  )
-                ORDER BY a.canonical_taken_at ASC, a.immich_asset_id ASC
-                LIMIT ?2
-                "#,
-            )?;
-            stmt.query_map(params![device_id, fetch_limit], row_mapper)?
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        let mut sql = String::from(
+            r#"
+            SELECT a.immich_asset_id, a.raw_sha1, a.media_type, a.mime_type,
+                   a.original_filename, a.file_size, a.canonical_taken_at,
+                   a.tz_offset_seconds, a.exif_status, a.album_name
+            FROM assets a
+            WHERE a.global_status = 'ACTIVE'
+              AND NOT EXISTS (
+                  SELECT 1 FROM device_assets da
+                  WHERE da.device_id = ?1
+                    AND da.immich_asset_id = a.immich_asset_id
+                    AND da.state = 'PRESENT'
+              )
+            "#,
+        );
+
+        let mut dyn_params: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(device_id.to_string())];
+
+        if let Some((cursor_taken_at, cursor_asset_id)) = cursor {
+            let p_ts = dyn_params.len() + 1;
+            let p_aid = dyn_params.len() + 2;
+            sql.push_str(&format!(
+                " AND (a.canonical_taken_at > ?{p_ts} OR (a.canonical_taken_at = ?{p_ts} AND a.immich_asset_id > ?{p_aid}))"
+            ));
+            dyn_params.push(rusqlite::types::Value::Integer(cursor_taken_at));
+            dyn_params.push(rusqlite::types::Value::Text(cursor_asset_id.to_string()));
+        }
+
+        if let Some(filter) = albums_filter {
+            let mut include_null = false;
+            let mut named: Vec<&str> = Vec::new();
+            for entry in filter {
+                match entry {
+                    None => include_null = true,
+                    Some(s) => named.push(s.as_str()),
+                }
+            }
+            let mut clauses = Vec::new();
+            if include_null {
+                clauses.push("a.album_name IS NULL".to_string());
+            }
+            if !named.is_empty() {
+                let mut placeholders = Vec::with_capacity(named.len());
+                for name in named {
+                    let idx = dyn_params.len() + 1;
+                    placeholders.push(format!("?{idx}"));
+                    dyn_params.push(rusqlite::types::Value::Text(name.to_string()));
+                }
+                clauses.push(format!("a.album_name IN ({})", placeholders.join(", ")));
+            }
+            if !clauses.is_empty() {
+                sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
+            }
+        }
+
+        let p_lim = dyn_params.len() + 1;
+        sql.push_str(&format!(
+            " ORDER BY a.canonical_taken_at ASC, a.immich_asset_id ASC LIMIT ?{p_lim}"
+        ));
+        dyn_params.push(rusqlite::types::Value::Integer(fetch_limit));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut items = stmt
+            .query_map(rusqlite::params_from_iter(dyn_params.iter()), row_mapper)?
+            .collect::<Result<Vec<_>, _>>()?;
 
         let has_more = items.len() > limit;
         if has_more {

@@ -354,6 +354,8 @@ impl ImmichClient {
     }
 
     /// Build a deterministic `immich_asset_id -> album_name` mapping for all non-retention Immich albums.
+    /// Specific albums (e.g. `Screenshots`, custom albums) take priority over generic catch-all albums
+    /// (e.g. `Camera`, `Recents`), and smaller albums take priority over larger catch-all albums.
     pub async fn fetch_asset_album_map(
         &self,
     ) -> AppResult<std::collections::HashMap<String, String>> {
@@ -361,7 +363,14 @@ impl ImmichClient {
         let url = format!("{}/api/albums", self.base_url);
         let resp = match self.http.get(&url).send().await {
             Ok(r) if r.status().is_success() => r,
-            _ => return Ok(map),
+            Ok(r) => {
+                tracing::warn!("GET /api/albums returned {}, skipping album mapping", r.status());
+                return Ok(map);
+            }
+            Err(e) => {
+                tracing::warn!("GET /api/albums failed ({e}), skipping album mapping");
+                return Ok(map);
+            }
         };
 
         #[derive(Deserialize)]
@@ -369,14 +378,38 @@ impl ImmichClient {
         struct AlbumListItem {
             id: String,
             album_name: String,
+            #[serde(default)]
+            asset_count: usize,
         }
         let mut albums: Vec<AlbumListItem> = match resp.json().await {
             Ok(v) => v,
-            Err(_) => return Ok(map),
+            Err(e) => {
+                tracing::warn!("failed to parse /api/albums response: {e}");
+                return Ok(map);
+            }
         };
-        albums.sort_by(|a, b| a.album_name.cmp(&b.album_name));
+
+        fn is_generic_album(name: &str) -> bool {
+            let lower = name.trim().to_lowercase();
+            matches!(
+                lower.as_str(),
+                "camera" | "recents" | "all" | "all photos" | "backup" | "dcim" | "相机" | "最近项目" | "所有照片"
+            )
+        }
+
+        // Priority order:
+        // 1. Specific albums before generic catch-all albums (e.g. Screenshots before Camera)
+        // 2. Smaller albums before larger albums (more specific wins)
+        // 3. Alphabetical tie-breaker for determinism
+        albums.sort_by(|a, b| {
+            is_generic_album(&a.album_name)
+                .cmp(&is_generic_album(&b.album_name))
+                .then_with(|| a.asset_count.cmp(&b.asset_count))
+                .then_with(|| a.album_name.cmp(&b.album_name))
+        });
 
         let ret_id = self.cached_retention_album_id();
+        let mut album_count = 0usize;
         for album in albums {
             if album.album_name == self.retention_album_name
                 || ret_id.as_deref() == Some(album.id.as_str())
@@ -386,7 +419,19 @@ impl ImmichClient {
             let detail_url = format!("{}/api/albums/{}?withoutAssets=false", self.base_url, album.id);
             let detail_resp = match self.http.get(&detail_url).send().await {
                 Ok(r) if r.status().is_success() => r,
-                _ => continue,
+                Ok(r) => {
+                    tracing::warn!(
+                        "GET /api/albums/{} ('{}') returned {}",
+                        album.id,
+                        album.album_name,
+                        r.status()
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!("GET /api/albums/{} ('{}') failed: {e}", album.id, album.album_name);
+                    continue;
+                }
             };
 
             #[derive(Deserialize)]
@@ -398,13 +443,37 @@ impl ImmichClient {
                 #[serde(default)]
                 assets: Vec<AlbumAssetRef>,
             }
-            if let Ok(detail) = detail_resp.json::<AlbumDetail>().await {
-                for a in detail.assets {
-                    map.entry(a.id).or_insert_with(|| album.album_name.clone());
+            match detail_resp.json::<AlbumDetail>().await {
+                Ok(detail) => {
+                    let mut assigned = 0usize;
+                    for a in detail.assets {
+                        if let std::collections::hash_map::Entry::Vacant(e) = map.entry(a.id) {
+                            e.insert(album.album_name.clone());
+                            assigned += 1;
+                        }
+                    }
+                    album_count += 1;
+                    tracing::info!(
+                        "bootstrap album '{}' assigned {} assets",
+                        album.album_name,
+                        assigned
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "failed to parse album detail '{}' ({}): {e}",
+                        album.album_name,
+                        album.id
+                    );
                 }
             }
         }
 
+        tracing::info!(
+            "bootstrap album mapping complete: {} albums, {} total assets mapped",
+            album_count,
+            map.len()
+        );
         Ok(map)
     }
 

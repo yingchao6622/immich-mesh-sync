@@ -233,6 +233,7 @@ private fun ImmichMeshSyncApp(
             try {
                 val plan = runner.scanAndPreview(settings, onLog = ::appendLog)
                 syncPlan = plan
+                syncOptions = syncOptions.copy(selectedPullAlbums = null)
                 if (jumpToPreview) {
                     currentTab = AppTab.PREVIEW
                 }
@@ -906,11 +907,11 @@ private fun PreviewPlanTab(
             }
         }
 
-        // 1. Upload Card
+        // 1. Upload Card (with per-album grouping + expandable file sample)
         PreviewActionCard(
             icon = Icons.Rounded.CloudUpload,
             title = "上传本机新增 / 变更",
-            subtitle = "${plan.uploadCandidates.size} 项（约 ${formatBytes(plan.uploadCandidateBytes)}，含秒传去重）",
+            subtitle = "${plan.uploadCandidates.size} 项（约 ${formatBytes(plan.uploadCandidateBytes)}，共 ${plan.uploadAlbums.size} 个本地相册）",
             checked = options.enableUpload,
             onCheckedChange = { onOptionsChange(options.copy(enableUpload = it)) },
             expanded = expandUpload,
@@ -920,13 +921,58 @@ private fun PreviewPlanTab(
                 "$alb${it.displayName}  ·  ${formatBytes(it.fileSize)}  ·  ${formatEpochDate(it.takenAtSeconds)}"
             },
             totalCount = plan.uploadCandidates.size,
+            extraContent = if (plan.uploadAlbums.isNotEmpty()) {
+                {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        plan.uploadAlbums.forEach { alb ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "📁 ${alb.albumName ?: "未分类"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = "${alb.count} 项 · ${formatBytes(alb.totalBytes)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            } else null,
         )
 
-        // 2. Pull Card
+        // 2. Pull Card with FULL Per-Album Preview & Per-Album Checkboxes
+        val cloudAlbums = plan.manifest.pullSummary.albums
+        val allAlbumKeys = cloudAlbums.map { it.albumName }.toSet()
+        val effectiveSelected = options.selectedPullAlbums ?: allAlbumKeys
+        val selectedAlbumCount = cloudAlbums.count { it.albumName in effectiveSelected }
+        val selectedPullItemsCount = if (cloudAlbums.isEmpty()) {
+            plan.manifest.pullSummary.missingCount
+        } else {
+            cloudAlbums.filter { it.albumName in effectiveSelected }.sumOf { it.missingCount }
+        }
+        val selectedPullBytes = if (cloudAlbums.isEmpty()) {
+            plan.manifest.pullSummary.missingTotalBytes
+        } else {
+            cloudAlbums.filter { it.albumName in effectiveSelected }.sumOf { it.missingBytes }
+        }
+
         PreviewActionCard(
             icon = Icons.Rounded.CloudDownload,
             title = "从 Immich 按云端同名相册升序拉取",
-            subtitle = "${plan.manifest.pullSummary.missingCount} 项（约 ${formatBytes(plan.manifest.pullSummary.missingTotalBytes)}）",
+            subtitle = if (cloudAlbums.isNotEmpty()) {
+                "已选 $selectedAlbumCount / ${cloudAlbums.size} 个云端相册 · 共 $selectedPullItemsCount 项（约 ${formatBytes(selectedPullBytes)}）"
+            } else {
+                "${plan.manifest.pullSummary.missingCount} 项（约 ${formatBytes(plan.manifest.pullSummary.missingTotalBytes)}）"
+            },
             checked = options.enablePull,
             onCheckedChange = { onOptionsChange(options.copy(enablePull = it)) },
             expanded = expandPull,
@@ -937,6 +983,114 @@ private fun PreviewPlanTab(
                 "[$targetAlb] ${it.originalFilename}$exifTag  ·  ${formatBytes(it.fileSize)}  ·  ${formatEpochDate(it.canonicalTakenAt)}"
             },
             totalCount = plan.manifest.pullSummary.missingCount.toInt(),
+            extraContent = if (cloudAlbums.isNotEmpty()) {
+                {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "全部云端相册明细（共 ${cloudAlbums.size} 个）",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(
+                                onClick = {
+                                    onOptionsChange(
+                                        options.copy(
+                                            enablePull = true,
+                                            selectedPullAlbums = allAlbumKeys,
+                                        )
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) {
+                                Text("全选", style = MaterialTheme.typography.labelMedium)
+                            }
+                            TextButton(
+                                onClick = {
+                                    onOptionsChange(
+                                        options.copy(selectedPullAlbums = emptySet())
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) {
+                                Text("全不选", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        cloudAlbums.forEach { alb ->
+                            val isChecked = alb.albumName in effectiveSelected
+                            val displayName = alb.albumName?.takeIf { it.isNotBlank() }
+                                ?: "未归类 → $defaultAlbumName"
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        val next = effectiveSelected.toMutableSet()
+                                        if (isChecked) next.remove(alb.albumName) else next.add(alb.albumName)
+                                        onOptionsChange(
+                                            options.copy(
+                                                enablePull = next.isNotEmpty() || options.enablePull,
+                                                selectedPullAlbums = next,
+                                            )
+                                        )
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { checked ->
+                                        val next = effectiveSelected.toMutableSet()
+                                        if (checked) next.add(alb.albumName) else next.remove(alb.albumName)
+                                        onOptionsChange(
+                                            options.copy(
+                                                enablePull = next.isNotEmpty() || options.enablePull,
+                                                selectedPullAlbums = next,
+                                            )
+                                        )
+                                    },
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "目标目录：DCIM/${alb.albumName?.takeIf { it.isNotBlank() } ?: defaultAlbumName}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text(
+                                        text = "${alb.missingCount} 项",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        text = formatBytes(alb.missingBytes),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else null,
         )
 
         // 3. Archive Local Deletions Card
@@ -1001,6 +1155,7 @@ private fun PreviewActionCard(
     previewLines: List<String>,
     totalCount: Int,
     isWarning: Boolean = false,
+    extraContent: (@Composable () -> Unit)? = null,
 ) {
     OutlinedCard(
         modifier = Modifier.fillMaxWidth(),
@@ -1026,11 +1181,13 @@ private fun PreviewActionCard(
                     IconButton(onClick = onToggleExpand) {
                         Icon(
                             imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = "展开预览",
+                            contentDescription = "展开样本明细",
                         )
                     }
                 }
             }
+
+            extraContent?.invoke()
 
             if (expanded && previewLines.isNotEmpty()) {
                 HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
@@ -1045,7 +1202,7 @@ private fun PreviewActionCard(
                     }
                     if (totalCount > previewLines.size) {
                         Text(
-                            text = "... 仅展示前 ${previewLines.size} 项，共 $totalCount 项",
+                            text = "... 仅展示前 ${previewLines.size} 条文件样本，共 $totalCount 项",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

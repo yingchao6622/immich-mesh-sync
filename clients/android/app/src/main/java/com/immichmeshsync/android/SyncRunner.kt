@@ -37,6 +37,14 @@ data class SyncOptions(
     val enableUpload: Boolean = true,
     val enablePull: Boolean = true,
     val enableArchiveDeletes: Boolean = true,
+    /** null = pull all cloud albums; non-null = pull only selected album names (null element = unassigned). */
+    val selectedPullAlbums: Set<String?>? = null,
+)
+
+data class LocalAlbumSummary(
+    val albumName: String?,
+    val count: Int,
+    val totalBytes: Long,
 )
 
 data class SyncPlan(
@@ -46,6 +54,7 @@ data class SyncPlan(
     val manifest: ManifestResponse,
     val uploadCandidates: List<LocalMediaItem>,
     val uploadCandidateBytes: Long,
+    val uploadAlbums: List<LocalAlbumSummary>,
     val pullPreviewItems: List<PullAssetItemDto>,
     val scannedAtMillis: Long = System.currentTimeMillis(),
 )
@@ -226,6 +235,16 @@ class SyncRunner(
 
             val uploadCandidates = manifest.needHashLocalIds.mapNotNull { localById[it] }
             val uploadBytes = uploadCandidates.sumOf { it.fileSize }
+            val uploadAlbums = uploadCandidates
+                .groupBy { it.bucketName?.trim()?.ifEmpty { null } }
+                .map { (name, list) ->
+                    LocalAlbumSummary(
+                        albumName = name,
+                        count = list.size,
+                        totalBytes = list.sumOf { it.fileSize },
+                    )
+                }
+                .sortedByDescending { it.count }
 
             val pullPreview = if (manifest.pullSummary.missingCount > 0) {
                 api.pullBatch(settings.deviceId, limit = 30).items
@@ -240,12 +259,14 @@ class SyncRunner(
                 manifest = manifest,
                 uploadCandidates = uploadCandidates,
                 uploadCandidateBytes = uploadBytes,
+                uploadAlbums = uploadAlbums,
                 pullPreviewItems = pullPreview,
             )
 
             onLog(
                 "📋 预览就绪：待查重/上传 ${uploadCandidates.size} 项（${formatBytes(uploadBytes)}），" +
-                    "待拉取 ${manifest.pullSummary.missingCount} 项（${formatBytes(manifest.pullSummary.missingTotalBytes)}），" +
+                    "待拉取 ${manifest.pullSummary.missingCount} 项 / ${manifest.pullSummary.albums.size} 个云端相册" +
+                    "（${formatBytes(manifest.pullSummary.missingTotalBytes)}），" +
                     "本机已删 ${manifest.deletedCandidates.size} 项"
             )
             _progress.value = SyncProgress(
@@ -509,15 +530,37 @@ class SyncRunner(
 
             // 3. Pipelined Concurrent Download + Strictly Ordered ASC Write + Frequent Ack Checkpoints
             if (options.enablePull) {
-                if (!plan.manifest.pullSummary.storageSufficient) {
+                val allAlbumKeys = plan.manifest.pullSummary.albums.map { it.albumName }.toSet()
+                val selectedSet = options.selectedPullAlbums
+                val useAlbumFilter = selectedSet != null &&
+                    plan.manifest.pullSummary.albums.isNotEmpty() &&
+                    selectedSet != allAlbumKeys
+
+                val targetMissingCount: Long
+                val targetMissingBytes: Long
+                if (useAlbumFilter && selectedSet != null) {
+                    val matched = plan.manifest.pullSummary.albums.filter { it.albumName in selectedSet }
+                    targetMissingCount = matched.sumOf { it.missingCount }
+                    targetMissingBytes = matched.sumOf { it.missingBytes }
+                } else {
+                    targetMissingCount = plan.manifest.pullSummary.missingCount
+                    targetMissingBytes = plan.manifest.pullSummary.missingTotalBytes
+                }
+
+                val storageOk = plan.availableStorageBytes >= targetMissingBytes
+                if (useAlbumFilter && selectedSet != null && selectedSet.isEmpty()) {
+                    onLog("⏭️ 未勾选任何云端相册，跳过拉取阶段")
+                } else if (!storageOk) {
                     onLog(
-                        "❌ 本机剩余空间不足！待拉取 ${plan.manifest.pullSummary.missingCount} 项" +
-                            "（约 ${formatBytes(plan.manifest.pullSummary.missingTotalBytes)}），已停止拉取"
+                        "❌ 本机剩余空间不足！待拉取 $targetMissingCount 项" +
+                            "（约 ${formatBytes(targetMissingBytes)}），已停止拉取"
                     )
                 } else {
-                    val pullTotal = plan.manifest.pullSummary.missingCount.toInt().coerceAtLeast(0)
+                    val pullTotal = targetMissingCount.toInt().coerceAtLeast(0)
+                    val selectedList = if (useAlbumFilter) selectedSet?.toList() else null
+                    val filterDesc = if (selectedList != null) "，已选 ${selectedList.size} 个相册" else ""
                     onLog(
-                        "⬇️ 开始流水线升序拉取（预计 $pullTotal 项，${settings.downloadConcurrency} 并发下载 + 完整性校验 + 每 10 项断点确认）..."
+                        "⬇️ 开始流水线升序拉取（预计 $pullTotal 项$filterDesc，${settings.downloadConcurrency} 并发下载 + 完整性校验 + 每 10 项断点确认）..."
                     )
                     updateProgress("流水线拉取中", 0, pullTotal)
 
@@ -564,6 +607,7 @@ class SyncRunner(
                                     limit = settings.pullBatchSize,
                                     cursorTakenAt = cursorTakenAt,
                                     cursorAssetId = cursorAssetId,
+                                    selectedAlbums = selectedList,
                                 )
                             }
                             if (batch.items.isEmpty()) break

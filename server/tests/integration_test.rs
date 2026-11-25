@@ -1216,26 +1216,38 @@ async fn test_bootstrap_immich_search_metadata_full() {
             "/api/albums",
             get(|| async {
                 Json(json!([
-                    { "id": "alb-trip", "albumName": "日本旅行" },
-                    { "id": "alb-ret", "albumName": "本地已删-待复核" }
+                    { "id": "alb-cam", "albumName": "Camera", "assetCount": 1000 },
+                    { "id": "alb-shot", "albumName": "Screenshots", "assetCount": 20 },
+                    { "id": "alb-trip", "albumName": "日本旅行", "assetCount": 50 },
+                    { "id": "alb-ret", "albumName": "本地已删-待复核", "assetCount": 1 }
                 ]))
             }),
         )
         .route(
             "/api/albums/{id}",
             get(|AxumPath(id): AxumPath<String>| async move {
-                if id == "alb-trip" {
-                    Json(json!({
+                match id.as_str() {
+                    "alb-cam" => Json(json!({
+                        "id": "alb-cam",
+                        "albumName": "Camera",
+                        // meta-img-1 is in BOTH Camera and Screenshots -> Screenshots MUST win!
+                        "assets": [{ "id": "meta-img-1" }]
+                    })),
+                    "alb-shot" => Json(json!({
+                        "id": "alb-shot",
+                        "albumName": "Screenshots",
+                        "assets": [{ "id": "meta-img-1" }]
+                    })),
+                    "alb-trip" => Json(json!({
                         "id": "alb-trip",
                         "albumName": "日本旅行",
                         "assets": [{ "id": "meta-img-2" }]
-                    }))
-                } else {
-                    Json(json!({
+                    })),
+                    _ => Json(json!({
                         "id": id,
                         "albumName": "本地已删-待复核",
                         "assets": [{ "id": "meta-arch-1" }]
-                    }))
+                    })),
                 }
             }),
         )
@@ -1373,8 +1385,40 @@ async fn test_bootstrap_immich_search_metadata_full() {
         serde_json::from_slice(&pull_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
     assert_eq!(pulled.items.len(), 2);
-    assert_eq!(pulled.items[0].album_name, None);
+    // Specific album Screenshots MUST beat generic catch-all Camera
+    assert_eq!(pulled.items[0].album_name.as_deref(), Some("Screenshots"));
     assert_eq!(pulled.items[1].album_name.as_deref(), Some("日本旅行"));
+
+    // Verify manifest returns per-album pull breakdown
+    let (st, m_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/manifest",
+        json!({"device_id": "alb-phone", "items": []}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let albums_arr = m_val["pull_summary"]["albums"].as_array().unwrap();
+    assert_eq!(albums_arr.len(), 2);
+
+    // Verify albums_json filters pull-batch to only selected albums
+    let filtered_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sync/pull-batch?device_id=alb-phone&limit=50&albums_json=%5B%22Screenshots%22%5D")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered_resp.status(), StatusCode::OK);
+    let filtered: PullBatchResponse =
+        serde_json::from_slice(&filtered_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(filtered.items.len(), 1);
+    assert_eq!(filtered.items[0].immich_asset_id, "meta-img-1");
 }
 
 

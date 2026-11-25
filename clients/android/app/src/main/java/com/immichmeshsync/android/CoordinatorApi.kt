@@ -87,10 +87,18 @@ data class PendingLocalCleanupDto(
 )
 
 @Serializable
+data class PullAlbumSummaryDto(
+    @SerialName("album_name") val albumName: String? = null,
+    @SerialName("missing_count") val missingCount: Long,
+    @SerialName("missing_bytes") val missingBytes: Long,
+)
+
+@Serializable
 data class PullSummaryDto(
     @SerialName("missing_count") val missingCount: Long,
     @SerialName("missing_total_bytes") val missingTotalBytes: Long,
     @SerialName("storage_sufficient") val storageSufficient: Boolean,
+    val albums: List<PullAlbumSummaryDto> = emptyList(),
 )
 
 @Serializable
@@ -350,6 +358,7 @@ class CoordinatorApi(
         limit: Int = 200,
         cursorTakenAt: Long? = null,
         cursorAssetId: String? = null,
+        selectedAlbums: List<String?>? = null,
     ): PullBatchResponse {
         val encodedId = java.net.URLEncoder.encode(deviceId, "UTF-8")
         val sb = StringBuilder("$base/api/v1/sync/pull-batch?device_id=$encodedId&limit=$limit")
@@ -359,6 +368,11 @@ class CoordinatorApi(
         if (!cursorAssetId.isNullOrEmpty()) {
             val encodedAid = java.net.URLEncoder.encode(cursorAssetId, "UTF-8")
             sb.append("&cursor_asset_id=$encodedAid")
+        }
+        if (selectedAlbums != null) {
+            val arrJson = json.encodeToString(selectedAlbums)
+            val encodedAlbums = java.net.URLEncoder.encode(arrJson, "UTF-8")
+            sb.append("&albums_json=$encodedAlbums")
         }
         val httpReq = authBuilder(sb.toString()).get().build()
         client.newCall(httpReq).execute().use { resp ->

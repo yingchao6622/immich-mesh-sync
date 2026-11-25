@@ -65,9 +65,10 @@ impl SyncEngine {
             .collect();
 
         let store = self.store.clone();
-        let imported = tokio::task::spawn_blocking(move || store.upsert_assets_batch(&records))
-            .await
-            .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+        let imported =
+            tokio::task::spawn_blocking(move || store.upsert_assets_batch_authoritative(&records))
+                .await
+                .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
 
         Ok(BootstrapResponse {
             imported_or_updated: imported,
@@ -230,6 +231,7 @@ impl SyncEngine {
 
             let (missing_count, missing_total_bytes) =
                 store.compute_missing_pull_summary(&req.device_id)?;
+            let missing_albums = store.compute_missing_pull_albums(&req.device_id)?;
             let storage_sufficient = req
                 .available_storage_bytes
                 .map(|avail| avail >= missing_total_bytes)
@@ -247,6 +249,7 @@ impl SyncEngine {
                     missing_count,
                     missing_total_bytes,
                     storage_sufficient,
+                    albums: missing_albums,
                 },
                 restored_from_retention_count: restored_count,
             })
@@ -591,6 +594,15 @@ impl SyncEngine {
     pub async fn pull_batch(&self, query: PullBatchQuery) -> AppResult<PullBatchResponse> {
         let store = self.store.clone();
         let limit = query.limit.unwrap_or(200).clamp(1, 1000);
+        let albums_filter: Option<Vec<Option<String>>> = match query.albums_json {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                let parsed: Vec<Option<String>> = serde_json::from_str(raw).map_err(|e| {
+                    AppError::BadRequest(format!("invalid albums_json parameter: {e}"))
+                })?;
+                Some(parsed)
+            }
+            _ => None,
+        };
 
         tokio::task::spawn_blocking(move || {
             let dev = store.get_device(&query.device_id)?.ok_or_else(|| {
@@ -607,6 +619,7 @@ impl SyncEngine {
                 explicit_cursor
                     .as_ref()
                     .map(|(ts, aid)| (*ts, aid.as_str())),
+                albums_filter.as_deref(),
                 limit,
             )?;
 
