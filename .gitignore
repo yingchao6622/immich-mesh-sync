@@ -31,3 +31,13 @@ clients/ios/*.xcodeproj/xcuserdata/
 clients/harmonyos/.hvigor/
 clients/harmonyos/oh_modules/
 clients/harmonyos/build/
+clients/harmonyos/entry/build/
+clients/harmonyos/entry/oh_modules/
+clients/harmonyos/ci/commandline-tools-linux-*.zip
+*.p12
+*.cer
+*.p7b
+*.csr
+*.hap
+*.app
+

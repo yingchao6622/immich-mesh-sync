@@ -1,0 +1,35 @@
+# Private HarmonyOS Command Line Tools image for GitHub Actions CI
+# Usage:
+#   1. Download official commandline-tools-linux-x64-*.zip from Huawei Developer Portal
+#   2. Place the zip file in this directory (clients/harmonyos/ci/)
+#   3. Build & push to your PRIVATE GHCR repository:
+#        docker build -f Dockerfile.toolchain -t ghcr.io/<your-github-user>/harmonyos-toolchain:latest .
+#        docker push ghcr.io/<your-github-user>/harmonyos-toolchain:latest
+#   4. Keep the GHCR package visibility set to Private (Huawei license compliance).
+#   5. Set GitHub Repo Variable HARMONY_TOOLCHAIN_IMAGE=ghcr.io/<your-github-user>/harmonyos-toolchain:latest
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    openjdk-17-jre-headless \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/harmonyos
+COPY commandline-tools-linux-*.zip /tmp/clt.zip
+RUN unzip -q /tmp/clt.zip -d /opt/harmonyos \
+    && rm -f /tmp/clt.zip \
+    && chmod -R a+rx /opt/harmonyos
+
+ENV COMMANDLINE_TOOL_DIR=/opt/harmonyos/command-line-tools
+ENV DEVECO_SDK_HOME=${COMMANDLINE_TOOL_DIR}/sdk
+ENV OHPM_HOME=${COMMANDLINE_TOOL_DIR}/ohpm
+ENV HVIGOR_HOME=${COMMANDLINE_TOOL_DIR}/hvigor
+ENV NODE_HOME=${COMMANDLINE_TOOL_DIR}/tool/node
+ENV PATH=${NODE_HOME}/bin:${OHPM_HOME}/bin:${HVIGOR_HOME}/bin:${COMMANDLINE_TOOL_DIR}/bin:${PATH}
+
+WORKDIR /workspace

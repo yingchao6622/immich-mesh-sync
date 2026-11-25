@@ -1,0 +1,890 @@
+import { common } from '@kit.AbilityKit';
+import { fileIo } from '@kit.CoreFileKit';
+import {
+  AckPulledItemDto,
+  AckPulledRequest,
+  albumKeyOf,
+  albumNameFromKey,
+  CheckHashesResponse,
+  ConfirmDeletesResponse,
+  DeletedCandidateDto,
+  DownloadedFileResult,
+  FailedSyncItem,
+  HashCheckItemDto,
+  InsertedAssetResult,
+  LocalAlbumSummary,
+  LocalMediaItem,
+  ManifestItemDto,
+  ManifestResponse,
+  PullAssetItemDto,
+  PullBatchResponse,
+  SyncOptions,
+  SyncPlan,
+  SyncProgress,
+  SyncRunState,
+  SyncSettings
+} from '../models/SyncModels';
+import { clampInt, formatBytes, toErrorMessage } from '../utils/Formatters';
+import { CoordinatorApi } from './CoordinatorApi';
+import { GalleryRepository } from './GalleryRepository';
+
+class SyncCancelledError extends Error {
+  constructor() {
+    super('用户已停止同步');
+    this.name = 'SyncCancelledError';
+  }
+}
+
+class AsyncSemaphore {
+  private maxPermits: number;
+  private available: number;
+  private waiters: (() => void)[] = [];
+
+  constructor(maxPermits: number) {
+    this.maxPermits = Math.max(1, maxPermits);
+    this.available = this.maxPermits;
+  }
+
+  async acquire(): Promise<void> {
+    if (this.available > 0) {
+      this.available--;
+      return;
+    }
+    await new Promise<void>((resolve: () => void) => {
+      this.waiters.push(resolve);
+    });
+  }
+
+  release(): void {
+    const next: (() => void) | undefined = this.waiters.shift();
+    if (next !== undefined) {
+      next();
+    } else if (this.available < this.maxPermits) {
+      this.available++;
+    }
+  }
+
+  async withPermit<T>(task: () => Promise<T>): Promise<T> {
+    await this.acquire();
+    try {
+      return await task();
+    } finally {
+      this.release();
+    }
+  }
+}
+
+class SpeedTracker {
+  private totalBytes: number = 0;
+  private windowBytes: number = 0;
+  private lastSampleMs: number = Date.now();
+  private onUpdate: (totalBytes: number, speedBps: number) => void;
+
+  constructor(onUpdate: (totalBytes: number, speedBps: number) => void) {
+    this.onUpdate = onUpdate;
+  }
+
+  add(delta: number): void {
+    if (delta <= 0) {
+      return;
+    }
+    this.totalBytes += delta;
+    this.windowBytes += delta;
+    const now: number = Date.now();
+    const elapsed: number = now - this.lastSampleMs;
+    if (elapsed >= 500) {
+      const wb: number = this.windowBytes;
+      this.windowBytes = 0;
+      this.lastSampleMs = now;
+      const speed: number = (wb * 1000.0) / elapsed;
+      this.onUpdate(this.totalBytes, speed);
+    }
+  }
+
+  resetSpeed(): void {
+    this.windowBytes = 0;
+    this.lastSampleMs = Date.now();
+    this.onUpdate(this.totalBytes, 0);
+  }
+}
+
+export class SyncController {
+  private paused: boolean = false;
+  private cancelled: boolean = false;
+  private resumeWaiters: (() => void)[] = [];
+
+  reset(): void {
+    this.paused = false;
+    this.cancelled = false;
+    this.wakeAll();
+  }
+
+  pause(): void {
+    this.paused = true;
+  }
+
+  resume(): void {
+    this.paused = false;
+    this.wakeAll();
+  }
+
+  cancel(): void {
+    this.cancelled = true;
+    this.paused = false;
+    this.wakeAll();
+  }
+
+  isPaused(): boolean {
+    return this.paused;
+  }
+
+  isCancelled(): boolean {
+    return this.cancelled;
+  }
+
+  private wakeAll(): void {
+    const list: (() => void)[] = this.resumeWaiters.splice(0, this.resumeWaiters.length);
+    for (let i: number = 0; i < list.length; i++) {
+      list[i]();
+    }
+  }
+
+  async checkPauseOrCancel(
+    onEnterPause?: () => Promise<void>,
+    onResume?: () => void
+  ): Promise<void> {
+    if (this.cancelled) {
+      throw new SyncCancelledError();
+    }
+    if (this.paused) {
+      if (onEnterPause !== undefined) {
+        await onEnterPause();
+      }
+      while (this.paused && !this.cancelled) {
+        await new Promise<void>((resolve: () => void) => {
+          this.resumeWaiters.push(resolve);
+        });
+      }
+      if (this.cancelled) {
+        throw new SyncCancelledError();
+      }
+      if (onResume !== undefined) {
+        onResume();
+      }
+    }
+  }
+}
+
+interface HashResultPair {
+  item: LocalMediaItem;
+  dto: HashCheckItemDto;
+}
+
+interface DownloadTaskOutcome {
+  asset: PullAssetItemDto;
+  result: DownloadedFileResult | null;
+  errorMsg: string | null;
+  cancelled: boolean;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise<void>((resolve: () => void) => {
+    setTimeout(() => resolve(), ms);
+  });
+}
+
+function cleanDirectoryFiles(dirPath: string): void {
+  try {
+    if (!fileIo.accessSync(dirPath)) {
+      return;
+    }
+    const entries: string[] = fileIo.listFileSync(dirPath);
+    for (let i: number = 0; i < entries.length; i++) {
+      try {
+        fileIo.unlinkSync(`${dirPath}/${entries[i]}`);
+      } catch (_) {
+        // ignore individual file cleanup error
+      }
+    }
+  } catch (_) {
+    // ignore
+  }
+}
+
+function safeDeleteFile(path: string): void {
+  try {
+    if (fileIo.accessSync(path)) {
+      fileIo.unlinkSync(path);
+    }
+  } catch (_) {
+    // ignore
+  }
+}
+
+export class SyncRunner {
+  private context: common.UIAbilityContext;
+  private gallery: GalleryRepository;
+  readonly controller: SyncController = new SyncController();
+
+  constructor(context: common.UIAbilityContext, gallery: GalleryRepository) {
+    this.context = context;
+    this.gallery = gallery;
+  }
+
+  private async withRetry<T>(
+    maxRetries: number,
+    label: string,
+    onLog: (msg: string) => void,
+    task: () => Promise<T>
+  ): Promise<T> {
+    let attempt: number = 0;
+    while (true) {
+      await this.controller.checkPauseOrCancel();
+      try {
+        return await task();
+      } catch (err) {
+        if (err instanceof SyncCancelledError) {
+          throw err;
+        }
+        if (attempt >= maxRetries) {
+          throw new Error(toErrorMessage(err as Object));
+        }
+        attempt++;
+        const backoffMs: number = attempt === 1 ? 1000 : (attempt === 2 ? 3000 : 6000);
+        onLog(`⚠️ ${label} 失败（第 ${attempt}/${maxRetries} 次重试，${backoffMs / 1000}s 后）：${toErrorMessage(err as Object)}`);
+        await sleepMs(backoffMs);
+      }
+    }
+  }
+
+  /**
+   * Read-only dry-run scan: registers HarmonyOS device, scans PhotoAccessHelper metadata,
+   * submits manifest diff, groups local upload albums, and fetches initial pull preview.
+   */
+  async scanAndPreview(
+    settings: SyncSettings,
+    onProgress: (p: SyncProgress) => void,
+    onLog: (msg: string) => void
+  ): Promise<SyncPlan> {
+    this.controller.reset();
+    const prog: SyncProgress = new SyncProgress();
+    prog.runState = SyncRunState.SCANNING;
+    prog.phase = '正在扫描本机鸿蒙图库并生成预览...';
+    onProgress(prog.clone());
+
+    const api: CoordinatorApi = new CoordinatorApi(settings.serverUrl, settings.syncToken);
+
+    try {
+      onLog('🔍 注册鸿蒙设备并连接协调服务...');
+      await api.registerDevice({
+        device_id: settings.deviceId.trim(),
+        platform: 'harmonyos',
+        device_name: settings.deviceName.trim() || 'HarmonyOS'
+      });
+
+      onLog('🔍 扫描本机图库轻量元数据清单...');
+      const localItems: LocalMediaItem[] = await this.gallery.scanAllMedia();
+      const localById: Map<string, LocalMediaItem> = new Map<string, LocalMediaItem>();
+      const manifestItems: ManifestItemDto[] = [];
+      for (let i: number = 0; i < localItems.length; i++) {
+        const it: LocalMediaItem = localItems[i];
+        localById.set(it.localId, it);
+        manifestItems.push({
+          local_id: it.localId,
+          file_size: it.fileSize,
+          modified_at: it.modifiedAtSeconds,
+          taken_at: it.takenAtSeconds
+        });
+      }
+
+      const availBytes: number = await this.gallery.availableStorageBytes();
+      onLog(`扫描完成：本机 ${localItems.length} 项，可用空间 ${formatBytes(availBytes)}`);
+
+      const manifest: ManifestResponse = await api.submitManifest({
+        device_id: settings.deviceId.trim(),
+        available_storage_bytes: availBytes,
+        items: manifestItems
+      });
+
+      const uploadCandidates: LocalMediaItem[] = [];
+      let uploadBytes: number = 0;
+      for (let i: number = 0; i < manifest.need_hash_local_ids.length; i++) {
+        const lid: string = manifest.need_hash_local_ids[i];
+        const found: LocalMediaItem | undefined = localById.get(lid);
+        if (found !== undefined) {
+          uploadCandidates.push(found);
+          uploadBytes += found.fileSize;
+        }
+      }
+
+      // Group upload candidates by local album name
+      const albumGroups: Map<string, LocalMediaItem[]> = new Map<string, LocalMediaItem[]>();
+      for (let i: number = 0; i < uploadCandidates.length; i++) {
+        const item: LocalMediaItem = uploadCandidates[i];
+        const key: string = albumKeyOf(item.albumName);
+        let arr: LocalMediaItem[] | undefined = albumGroups.get(key);
+        if (arr === undefined) {
+          arr = [];
+          albumGroups.set(key, arr);
+        }
+        arr.push(item);
+      }
+
+      const uploadAlbums: LocalAlbumSummary[] = [];
+      albumGroups.forEach((list: LocalMediaItem[], key: string) => {
+        list.sort((a: LocalMediaItem, b: LocalMediaItem) => b.takenAtSeconds - a.takenAtSeconds);
+        let groupBytes: number = 0;
+        for (let i: number = 0; i < list.length; i++) {
+          groupBytes += list[i].fileSize;
+        }
+        uploadAlbums.push(
+          new LocalAlbumSummary(
+            albumNameFromKey(key),
+            list.length,
+            groupBytes,
+            list.length > 0 ? list[0] : null,
+            list
+          )
+        );
+      });
+      uploadAlbums.sort((a: LocalAlbumSummary, b: LocalAlbumSummary) => b.count - a.count);
+
+      let pullPreviewItems: PullAssetItemDto[] = [];
+      if (manifest.pull_summary.missing_count > 0) {
+        const previewResp: PullBatchResponse = await api.pullBatch(settings.deviceId.trim(), 30, null, null, null, 'DESC');
+        pullPreviewItems = previewResp.items;
+      }
+
+      const plan: SyncPlan = new SyncPlan(
+        localItems,
+        localById,
+        availBytes,
+        manifest,
+        uploadCandidates,
+        uploadBytes,
+        uploadAlbums,
+        pullPreviewItems
+      );
+
+      onLog(
+        `📋 预览就绪：待查重/上传 ${uploadCandidates.length} 项（${formatBytes(uploadBytes)}），` +
+        `待拉取 ${manifest.pull_summary.missing_count} 项 / ${manifest.pull_summary.albums.length} 个云端相册` +
+        `（${formatBytes(manifest.pull_summary.missing_total_bytes)}），` +
+        `本机已删 ${manifest.deleted_candidates.length} 项`
+      );
+
+      const doneProg: SyncProgress = new SyncProgress();
+      doneProg.runState = SyncRunState.IDLE;
+      doneProg.phase = '预览已就绪，请确认后开始同步';
+      onProgress(doneProg);
+
+      return plan;
+    } catch (err) {
+      const failProg: SyncProgress = new SyncProgress();
+      failProg.runState = SyncRunState.FAILED;
+      failProg.phase = `扫描失败：${toErrorMessage(err as Object)}`;
+      onProgress(failProg);
+      throw new Error(toErrorMessage(err as Object));
+    }
+  }
+
+  /**
+   * Executes full or selective bidirectional sync with deletion circuit breaker,
+   * concurrent SHA-1 dedup, dual-lane upload, and pipelined download + strict ASC serial write-back.
+   */
+  async executeSync(
+    settings: SyncSettings,
+    options: SyncOptions,
+    existingPlan: SyncPlan | null,
+    onProgress: (p: SyncProgress) => void,
+    onLog: (msg: string) => void,
+    onConfirmDeletes: (candidates: DeletedCandidateDto[], reason: string | null) => Promise<boolean>
+  ): Promise<void> {
+    const plan: SyncPlan = existingPlan !== null
+      ? existingPlan
+      : await this.scanAndPreview(settings, onProgress, onLog);
+
+    this.controller.reset();
+    const api: CoordinatorApi = new CoordinatorApi(settings.serverUrl, settings.syncToken);
+    const state: SyncProgress = new SyncProgress();
+    const failedList: FailedSyncItem[] = [];
+
+    let uploadedCount: number = 0;
+    let linkedCount: number = 0;
+    let pulledCount: number = 0;
+    let archivedCount: number = 0;
+
+    const emitProgress = (phase: string, current: number, total: number, runState: SyncRunState = SyncRunState.RUNNING): void => {
+      state.runState = runState;
+      state.phase = phase;
+      state.current = current;
+      state.total = total;
+      state.uploadedCount = uploadedCount;
+      state.linkedCount = linkedCount;
+      state.pulledCount = pulledCount;
+      state.archivedCount = archivedCount;
+      state.failedItems = failedList.slice();
+      onProgress(state.clone());
+    };
+
+    const speedTracker: SpeedTracker = new SpeedTracker((totalBytes: number, speedBps: number) => {
+      state.bytesTransferred = totalBytes;
+      state.speedBytesPerSec = speedBps;
+      onProgress(state.clone());
+    });
+
+    const gate = async (
+      phaseBefore: string,
+      current: number,
+      total: number,
+      onPauseFlush?: () => Promise<void>
+    ): Promise<void> => {
+      await this.controller.checkPauseOrCancel(
+        async () => {
+          speedTracker.resetSpeed();
+          if (onPauseFlush !== undefined) {
+            await onPauseFlush();
+          }
+          onLog('⏸️ 同步已暂停，进度已安全保存');
+          emitProgress('已暂停（点击继续恢复）', current, total, SyncRunState.PAUSED);
+        },
+        () => {
+          onLog('▶️ 同步已继续');
+          emitProgress(phaseBefore, current, total, SyncRunState.RUNNING);
+        }
+      );
+    };
+
+    try {
+      emitProgress('准备同步...', 0, 0, SyncRunState.RUNNING);
+
+      if (plan.manifest.restored_from_retention_count > 0) {
+        onLog(`♻️ 检测到 ${plan.manifest.restored_from_retention_count} 张照片已在 Immich Web 恢复`);
+      }
+
+      // 1. Archive confirmed local deletions (with circuit breaker)
+      if (options.enableArchiveDeletes && plan.manifest.deleted_candidates.length > 0) {
+        await gate('处理删除留存', 0, plan.manifest.deleted_candidates.length);
+        let proceed: boolean = true;
+        if (plan.manifest.requires_delete_confirm) {
+          onLog(`⚠️ 触发删除熔断（${plan.manifest.deleted_candidates.length} 张），等待确认...`);
+          proceed = await onConfirmDeletes(
+            plan.manifest.deleted_candidates,
+            plan.manifest.delete_confirm_reason || null
+          );
+        }
+        if (proceed) {
+          const deleteIds: string[] = [];
+          for (let i: number = 0; i < plan.manifest.deleted_candidates.length; i++) {
+            deleteIds.push(plan.manifest.deleted_candidates[i].local_id);
+          }
+          const res: ConfirmDeletesResponse = await this.withRetry(settings.maxRetries, '归档留存', onLog, async () => {
+            return await api.confirmDeletes(settings.deviceId.trim(), deleteIds);
+          });
+          archivedCount = res.archived_count;
+          onLog(`📦 已将 ${res.archived_count} 张本地删除照片移入 Immich 留存相册`);
+        } else {
+          onLog('⏭️ 已跳过本次删除归档确认');
+        }
+      }
+
+      if (plan.manifest.pending_local_cleanup.length > 0) {
+        onLog(`ℹ️ 提示：有 ${plan.manifest.pending_local_cleanup.length} 张本机照片已在其他设备移入留存区`);
+      }
+
+      // 2. Concurrent SHA-1 dedup + dual-lane upload
+      if (options.enableUpload && plan.uploadCandidates.length > 0) {
+        const needHash: LocalMediaItem[] = plan.uploadCandidates;
+        const hashTotal: number = needHash.length;
+        let hashedDone: number = 0;
+        const hashConc: number = clampInt(settings.hashConcurrency, 1, 8);
+        const hashSem: AsyncSemaphore = new AsyncSemaphore(hashConc);
+
+        onLog(`⚡ 使用 ${hashConc} 并发计算 ${hashTotal} 项流式 SHA-1 并查重...`);
+        emitProgress(`并发计算 SHA-1（${hashConc}路）`, 0, hashTotal);
+
+        const toUpload: LocalMediaItem[] = [];
+        const chunkSize: number = 200;
+        for (let offset: number = 0; offset < needHash.length; offset += chunkSize) {
+          await gate('并发计算 SHA-1', hashedDone, hashTotal);
+          const chunk: LocalMediaItem[] = needHash.slice(offset, Math.min(offset + chunkSize, needHash.length));
+
+          const promises: Promise<HashResultPair | null>[] = chunk.map((item: LocalMediaItem) => {
+            return hashSem.withPermit(async (): Promise<HashResultPair | null> => {
+              await gate('并发计算 SHA-1', hashedDone, hashTotal);
+              try {
+                const sha1: string = await this.gallery.computeSha1Hex(item.uri);
+                hashedDone++;
+                if (hashedDone % 10 === 0 || hashedDone === hashTotal) {
+                  emitProgress('并发计算 SHA-1', hashedDone, hashTotal);
+                }
+                const dto: HashCheckItemDto = {
+                  local_id: item.localId,
+                  sha1: sha1,
+                  file_size: item.fileSize,
+                  modified_at: item.modifiedAtSeconds
+                };
+                return { item: item, dto: dto };
+              } catch (err) {
+                if (err instanceof SyncCancelledError) {
+                  throw err;
+                }
+                hashedDone++;
+                failedList.push(new FailedSyncItem('哈希', item.displayName, toErrorMessage(err as Object)));
+                return null;
+              }
+            });
+          });
+
+          const settled: (HashResultPair | null)[] = await Promise.all(promises);
+          const validPairs: HashResultPair[] = [];
+          const dtoList: HashCheckItemDto[] = [];
+          for (let i: number = 0; i < settled.length; i++) {
+            const p: HashResultPair | null = settled[i];
+            if (p !== null) {
+              validPairs.push(p);
+              dtoList.push(p.dto);
+            }
+          }
+
+          if (dtoList.length > 0) {
+            const chk: CheckHashesResponse = await this.withRetry(settings.maxRetries, '批量哈希查重', onLog, async () => {
+              return await api.checkHashes(settings.deviceId.trim(), dtoList);
+            });
+            const missingSet: Set<string> = new Set<string>(chk.missing_local_ids);
+            const linkedInChunk: number = validPairs.length - missingSet.size;
+            if (linkedInChunk > 0) {
+              linkedCount += linkedInChunk;
+            }
+            for (let i: number = 0; i < validPairs.length; i++) {
+              if (missingSet.has(validPairs[i].item.localId)) {
+                toUpload.push(validPairs[i].item);
+              }
+            }
+          }
+        }
+
+        if (toUpload.length > 0) {
+          const threshold: number = settings.largeFileThresholdBytes;
+          const smallFiles: LocalMediaItem[] = [];
+          const largeFiles: LocalMediaItem[] = [];
+          for (let i: number = 0; i < toUpload.length; i++) {
+            if (toUpload[i].fileSize >= threshold) {
+              largeFiles.push(toUpload[i]);
+            } else {
+              smallFiles.push(toUpload[i]);
+            }
+          }
+
+          const uploadTotal: number = toUpload.length;
+          let uploadDone: number = 0;
+          const smallConc: number = clampInt(settings.smallUploadConcurrency, 1, 12);
+          const largeConc: number = clampInt(settings.largeUploadConcurrency, 1, 4);
+
+          onLog(
+            `🚀 开始双车道上传：小文件 ${smallFiles.length} 个（${smallConc}并发），` +
+            `大视频 ${largeFiles.length} 个（${largeConc}并发），已秒传关联 ${linkedCount} 个`
+          );
+          emitProgress('并发上传中', 0, uploadTotal);
+
+          const smallSem: AsyncSemaphore = new AsyncSemaphore(smallConc);
+          const largeSem: AsyncSemaphore = new AsyncSemaphore(largeConc);
+
+          const smallJobs: Promise<void>[] = smallFiles.map((item: LocalMediaItem) => {
+            return smallSem.withPermit(async () => {
+              await gate('并发上传中', uploadDone, uploadTotal);
+              try {
+                await this.withRetry(settings.maxRetries, `上传 ${item.displayName}`, onLog, async () => {
+                  return await api.uploadStreaming(
+                    this.context.cacheDir,
+                    settings.deviceId.trim(),
+                    item,
+                    settings.syncAlbumsOnUpload,
+                    (delta: number) => speedTracker.add(delta)
+                  );
+                });
+                uploadedCount++;
+              } catch (err) {
+                if (err instanceof SyncCancelledError) {
+                  throw err;
+                }
+                const msg: string = toErrorMessage(err as Object);
+                failedList.push(new FailedSyncItem('上传', item.displayName, msg));
+                onLog(`❌ 上传失败（已跳过）：${item.displayName} - ${msg}`);
+              } finally {
+                uploadDone++;
+                emitProgress('并发上传中', uploadDone, uploadTotal);
+              }
+            });
+          });
+
+          const largeJobs: Promise<void>[] = largeFiles.map((big: LocalMediaItem) => {
+            return largeSem.withPermit(async () => {
+              await gate('上传大视频', uploadDone, uploadTotal);
+              onLog(`🎬 上传大文件：${big.displayName}（${formatBytes(big.fileSize)}）`);
+              try {
+                await this.withRetry(settings.maxRetries, `上传 ${big.displayName}`, onLog, async () => {
+                  return await api.uploadStreaming(
+                    this.context.cacheDir,
+                    settings.deviceId.trim(),
+                    big,
+                    settings.syncAlbumsOnUpload,
+                    (delta: number) => speedTracker.add(delta)
+                  );
+                });
+                uploadedCount++;
+              } catch (err) {
+                if (err instanceof SyncCancelledError) {
+                  throw err;
+                }
+                const msg: string = toErrorMessage(err as Object);
+                failedList.push(new FailedSyncItem('上传', big.displayName, msg));
+                onLog(`❌ 大文件上传失败（已跳过）：${big.displayName} - ${msg}`);
+              } finally {
+                uploadDone++;
+                emitProgress('并发上传中', uploadDone, uploadTotal);
+              }
+            });
+          });
+
+          await Promise.all(smallJobs.concat(largeJobs));
+          onLog(`✅ 上传阶段完成：成功 ${uploadedCount}，秒传 ${linkedCount}`);
+        } else {
+          onLog(`⚡ 全部 ${linkedCount} 个新增文件均已秒传关联到 Immich 现有资产`);
+        }
+      } else if (!options.enableUpload) {
+        onLog('⏭️ 已按选择跳过上传阶段');
+      } else {
+        onLog('✓ 无新增文件需要上传');
+      }
+
+      // 3. Pipelined concurrent download + strictly ASC serial write-back into PhotoAccessHelper
+      if (options.enablePull) {
+        const allAlbums = plan.manifest.pull_summary.albums;
+        const allAlbumKeys: Set<string> = new Set<string>();
+        for (let i: number = 0; i < allAlbums.length; i++) {
+          allAlbumKeys.add(albumKeyOf(allAlbums[i].album_name));
+        }
+
+        const selectedKeySet: Set<string> | null = options.selectedPullAlbumKeys !== null
+          ? new Set<string>(options.selectedPullAlbumKeys)
+          : null;
+
+        let useAlbumFilter: boolean = false;
+        if (selectedKeySet !== null && allAlbums.length > 0) {
+          if (selectedKeySet.size !== allAlbumKeys.size) {
+            useAlbumFilter = true;
+          } else {
+            allAlbumKeys.forEach((k: string) => {
+              if (!selectedKeySet.has(k)) {
+                useAlbumFilter = true;
+              }
+            });
+          }
+        }
+
+        let targetMissingCount: number = plan.manifest.pull_summary.missing_count;
+        let targetMissingBytes: number = plan.manifest.pull_summary.missing_total_bytes;
+        if (useAlbumFilter && selectedKeySet !== null) {
+          targetMissingCount = 0;
+          targetMissingBytes = 0;
+          for (let i: number = 0; i < allAlbums.length; i++) {
+            const k: string = albumKeyOf(allAlbums[i].album_name);
+            if (selectedKeySet.has(k)) {
+              targetMissingCount += allAlbums[i].missing_count;
+              targetMissingBytes += allAlbums[i].missing_bytes;
+            }
+          }
+        }
+
+        const storageOk: boolean = plan.availableStorageBytes <= 0 || plan.availableStorageBytes >= targetMissingBytes;
+        if (useAlbumFilter && selectedKeySet !== null && selectedKeySet.size === 0) {
+          onLog('⏭️ 未勾选任何云端相册，跳过拉取阶段');
+        } else if (!storageOk) {
+          onLog(`❌ 本机剩余空间不足！待拉取 ${targetMissingCount} 项（约 ${formatBytes(targetMissingBytes)}），已停止拉取`);
+        } else {
+          const pullTotal: number = Math.max(0, targetMissingCount);
+          let selectedAlbumsForApi: (string | null)[] | null = null;
+          if (useAlbumFilter && selectedKeySet !== null) {
+            selectedAlbumsForApi = [];
+            selectedKeySet.forEach((k: string) => {
+              selectedAlbumsForApi!.push(albumNameFromKey(k));
+            });
+          }
+
+          const filterDesc: string = selectedAlbumsForApi !== null ? `，已选 ${selectedAlbumsForApi.length} 个相册` : '';
+          const dlConc: number = clampInt(settings.downloadConcurrency, 1, 12);
+          onLog(`⬇️ 开始流水线升序拉取（预计 ${pullTotal} 项${filterDesc}，${dlConc} 并发下载，写回系统图库）...`);
+          emitProgress('流水线拉取中', 0, pullTotal);
+
+          await this.gallery.refreshUserAlbumCache();
+
+          const dlDir: string = `${this.context.cacheDir}/pull_tmp`;
+          try {
+            if (!fileIo.accessSync(dlDir)) {
+              fileIo.mkdirSync(dlDir);
+            }
+          } catch (_) {
+            // ignore
+          }
+          cleanDirectoryFiles(dlDir);
+
+          const dlSem: AsyncSemaphore = new AsyncSemaphore(dlConc);
+          let cursorTakenAt: number | null = null;
+          let cursorAssetId: string | null = null;
+          const ackBuffer: AckPulledItemDto[] = [];
+          let lastAckedTakenAt: number | null = null;
+          let lastAckedAssetId: string | null = null;
+
+          const flushAckBuffer = async (): Promise<void> => {
+            if (ackBuffer.length === 0) {
+              return;
+            }
+            const toSend: AckPulledItemDto[] = ackBuffer.slice();
+            const req: AckPulledRequest = {
+              device_id: settings.deviceId.trim(),
+              items: toSend,
+              cursor_taken_at: lastAckedTakenAt,
+              cursor_asset_id: lastAckedAssetId
+            };
+            try {
+              await api.ackPulled(req);
+              ackBuffer.splice(0, ackBuffer.length);
+            } catch (err) {
+              onLog(`⚠️ 确认断点上报失败（下次同步会自动去重关联）：${toErrorMessage(err as Object)}`);
+            }
+          };
+
+          try {
+            while (true) {
+              await gate('流水线拉取中', pulledCount, pullTotal, flushAckBuffer);
+
+              const batch: PullBatchResponse = await this.withRetry(settings.maxRetries, '获取拉取批次', onLog, async () => {
+                return await api.pullBatch(
+                  settings.deviceId.trim(),
+                  clampInt(settings.pullBatchSize, 20, 500),
+                  cursorTakenAt,
+                  cursorAssetId,
+                  selectedAlbumsForApi,
+                  'ASC'
+                );
+              });
+
+              if (batch.items.length === 0) {
+                break;
+              }
+
+              // Launch downloads concurrently in this batch, then write to PhotoAccessHelper strictly in ASC order!
+              const downloadTasks: Promise<DownloadTaskOutcome>[] = batch.items.map((asset: PullAssetItemDto) => {
+                return dlSem.withPermit(async (): Promise<DownloadTaskOutcome> => {
+                  try {
+                    await this.controller.checkPauseOrCancel();
+                    const tmpPath: string = `${dlDir}/${asset.immich_asset_id}.tmp`;
+                    const dl: DownloadedFileResult = await this.withRetry(
+                      settings.maxRetries,
+                      `下载 ${asset.original_filename}`,
+                      onLog,
+                      async () => {
+                        return await api.downloadToTempFile(
+                          asset.immich_asset_id,
+                          settings.patchExifForNonExifImages,
+                          tmpPath,
+                          asset.raw_sha1,
+                          (delta: number) => speedTracker.add(delta)
+                        );
+                      }
+                    );
+                    return { asset: asset, result: dl, errorMsg: null, cancelled: false };
+                  } catch (err) {
+                    if (err instanceof SyncCancelledError) {
+                      return { asset: asset, result: null, errorMsg: null, cancelled: true };
+                    }
+                    return { asset: asset, result: null, errorMsg: toErrorMessage(err as Object), cancelled: false };
+                  }
+                });
+              });
+
+              for (let i: number = 0; i < downloadTasks.length; i++) {
+                await gate('流水线拉取中', pulledCount, pullTotal, flushAckBuffer);
+                const outcome: DownloadTaskOutcome = await downloadTasks[i];
+                if (outcome.cancelled) {
+                  throw new SyncCancelledError();
+                }
+                const asset: PullAssetItemDto = outcome.asset;
+                const dl: DownloadedFileResult | null = outcome.result;
+                if (dl === null) {
+                  const errMsg: string = outcome.errorMsg || '下载/校验失败';
+                  failedList.push(new FailedSyncItem('拉取', asset.original_filename, errMsg));
+                  onLog(`❌ 拉取跳过（已防坏图落盘）：${asset.original_filename} - ${errMsg}`);
+                  continue;
+                }
+
+                try {
+                  const inserted: InsertedAssetResult = await this.gallery.insertPulledAsset(
+                    asset,
+                    dl.filePath,
+                    settings.defaultUnassignedAlbum
+                  );
+                  ackBuffer.push({
+                    immich_asset_id: asset.immich_asset_id,
+                    local_id: inserted.localId,
+                    local_sha1: dl.sha1Hex,
+                    file_size: dl.fileSize,
+                    modified_at: inserted.actualModifiedAtSeconds,
+                    exif_patched: dl.exifPatched
+                  });
+                  lastAckedTakenAt = asset.canonical_taken_at;
+                  lastAckedAssetId = asset.immich_asset_id;
+                  pulledCount++;
+                  emitProgress('流水线拉取中', pulledCount, Math.max(pullTotal, pulledCount));
+
+                  if (ackBuffer.length >= 10) {
+                    await flushAckBuffer();
+                  }
+                } catch (err) {
+                  const msg: string = toErrorMessage(err as Object);
+                  failedList.push(new FailedSyncItem('写盘', asset.original_filename, msg));
+                  onLog(`❌ 写入系统图库失败：${asset.original_filename} - ${msg}`);
+                } finally {
+                  safeDeleteFile(dl.filePath);
+                }
+              }
+
+              await flushAckBuffer();
+              cursorTakenAt = batch.next_cursor_taken_at;
+              cursorAssetId = batch.next_cursor_asset_id;
+              onLog(`✓ 已按拍摄时间升序安全落盘并确认：${pulledCount} 项`);
+
+              if (!batch.has_more) {
+                break;
+              }
+            }
+          } finally {
+            await flushAckBuffer();
+            cleanDirectoryFiles(dlDir);
+          }
+        }
+      } else {
+        onLog('⏭️ 已按选择跳过拉取阶段');
+      }
+
+      speedTracker.resetSpeed();
+      const failCount: number = failedList.length;
+      const summary: string =
+        `🎉 同步完成！上传 ${uploadedCount} / 秒传 ${linkedCount} / 拉取 ${pulledCount} / 留存 ${archivedCount}` +
+        (failCount > 0 ? ` / 失败 ${failCount}（已跳过保护）` : '');
+      onLog(summary);
+      emitProgress(summary, pulledCount + uploadedCount, pulledCount + uploadedCount, SyncRunState.COMPLETED);
+    } catch (err) {
+      speedTracker.resetSpeed();
+      if (err instanceof SyncCancelledError) {
+        onLog('🛑 同步已手动停止（已落盘项均已安全确认）');
+        emitProgress('已停止（已完成项已安全保存）', state.current, state.total, SyncRunState.CANCELLED);
+      } else {
+        const msg: string = toErrorMessage(err as Object);
+        onLog(`❌ 同步出错：${msg}`);
+        emitProgress(`同步出错：${msg}`, state.current, state.total, SyncRunState.FAILED);
+      }
+    }
+  }
+}

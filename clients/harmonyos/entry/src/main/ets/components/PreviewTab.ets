@@ -1,0 +1,843 @@
+import { image } from '@kit.ImageKit';
+import {
+  albumKeyOf,
+  LocalAlbumSummary,
+  LocalMediaItem,
+  PullAlbumSummaryDto,
+  PullAssetItemDto,
+  PullBatchResponse,
+  SyncOptions,
+  SyncPlan,
+  SyncSettings
+} from '../models/SyncModels';
+import { CoordinatorApi } from '../services/CoordinatorApi';
+import { GalleryRepository } from '../services/GalleryRepository';
+import { ThumbnailCache } from '../services/ThumbnailCache';
+import { formatBytes, formatTimestamp, resolveDisplayAlbumName } from '../utils/Formatters';
+
+@Component
+struct RemoteThumbTile {
+  @Prop @Watch('onAssetChange') assetId: string = '';
+  @Prop sizeMode: string = 'thumbnail';
+  @Prop cornerRadius: number = 0;
+  @Prop showVideoBadge: boolean = false;
+  thumbCache: ThumbnailCache | null = null;
+
+  @State pixelMap: image.PixelMap | null = null;
+  @State loadedKey: string = '';
+
+  aboutToAppear(): void {
+    this.loadImage();
+  }
+
+  onAssetChange(): void {
+    this.loadImage();
+  }
+
+  private async loadImage(): Promise<void> {
+    if (this.thumbCache === null || this.assetId.length === 0) {
+      return;
+    }
+    const targetKey: string = `${this.assetId}:${this.sizeMode}`;
+    if (this.loadedKey === targetKey) {
+      return;
+    }
+    const pm: image.PixelMap | null = await this.thumbCache.getRemoteThumbnail(this.assetId, this.sizeMode);
+    if (pm !== null) {
+      this.pixelMap = pm;
+      this.loadedKey = targetKey;
+    }
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.BottomEnd }) {
+      if (this.pixelMap !== null) {
+        Image(this.pixelMap)
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Cover)
+          .borderRadius(this.cornerRadius)
+      } else {
+        Column() {
+          Text('🖼')
+            .fontSize(20)
+            .opacity(0.4)
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#E2E8F0')
+        .borderRadius(this.cornerRadius)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+      }
+
+      if (this.showVideoBadge) {
+        Text('▶ 视频')
+          .fontSize(10)
+          .fontColor(Color.White)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .backgroundColor('#99000000')
+          .borderRadius(6)
+          .margin(6)
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+}
+
+@Component
+struct LocalThumbTile {
+  item: LocalMediaItem | null = null;
+  gallery: GalleryRepository | null = null;
+  @Prop cornerRadius: number = 0;
+
+  @State pixelMap: image.PixelMap | null = null;
+
+  aboutToAppear(): void {
+    this.loadLocal();
+  }
+
+  aboutToDisappear(): void {
+    if (this.pixelMap !== null) {
+      this.pixelMap.release().catch(() => {});
+      this.pixelMap = null;
+    }
+  }
+
+  private async loadLocal(): Promise<void> {
+    if (this.item === null || this.gallery === null) {
+      return;
+    }
+    const pm: image.PixelMap | null = await this.gallery.loadLocalThumbnail(this.item.photoAsset, 320);
+    if (pm !== null) {
+      this.pixelMap = pm;
+    }
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.BottomEnd }) {
+      if (this.pixelMap !== null) {
+        Image(this.pixelMap)
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Cover)
+          .borderRadius(this.cornerRadius)
+      } else {
+        Column() {
+          Text('📷')
+            .fontSize(20)
+            .opacity(0.4)
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#E2E8F0')
+        .borderRadius(this.cornerRadius)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+      }
+
+      if (this.item !== null && this.item.mediaType === 'VIDEO') {
+        Text('▶ 视频')
+          .fontSize(10)
+          .fontColor(Color.White)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .backgroundColor('#99000000')
+          .borderRadius(6)
+          .margin(6)
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+}
+
+@Component
+export struct PreviewTab {
+  @Prop plan: SyncPlan | null = null;
+  @Prop settings: SyncSettings = new SyncSettings();
+  @Prop options: SyncOptions = new SyncOptions();
+  @Prop isBusy: boolean = false;
+  thumbCache: ThumbnailCache | null = null;
+  gallery: GalleryRepository | null = null;
+
+  onOptionsChange: (next: SyncOptions) => void = () => {};
+  onRescan: () => void = () => {};
+  onStartSync: () => void = () => {};
+
+  // Drill-down navigation state
+  @State openedCloudAlbum: PullAlbumSummaryDto | null = null;
+  @State openedLocalAlbum: LocalAlbumSummary | null = null;
+
+  // Paginated cloud album items (order=DESC)
+  @State cloudItems: PullAssetItemDto[] = [];
+  @State cloudHasMore: boolean = false;
+  @State cloudLoading: boolean = false;
+  @State cloudCursorTakenAt: number | null = null;
+  @State cloudCursorAssetId: string | null = null;
+  @State cloudError: string = '';
+
+  // Full-screen lightbox state
+  @State lightboxRemote: PullAssetItemDto | null = null;
+  @State lightboxLocal: LocalMediaItem | null = null;
+  @State lightboxPixelMap: image.PixelMap | null = null;
+
+  private getEffectiveSelectedKeys(): Set<string> {
+    const res: Set<string> = new Set<string>();
+    if (this.plan === null) {
+      return res;
+    }
+    if (this.options.selectedPullAlbumKeys !== null) {
+      for (let i: number = 0; i < this.options.selectedPullAlbumKeys.length; i++) {
+        res.add(this.options.selectedPullAlbumKeys[i]);
+      }
+      return res;
+    }
+    const albums: PullAlbumSummaryDto[] = this.plan.manifest.pull_summary.albums;
+    for (let i: number = 0; i < albums.length; i++) {
+      res.add(albumKeyOf(albums[i].album_name));
+    }
+    return res;
+  }
+
+  private isAlbumSelected(albumName: string | null): boolean {
+    const selected: Set<string> = this.getEffectiveSelectedKeys();
+    return selected.has(albumKeyOf(albumName));
+  }
+
+  private toggleCloudAlbumSelection(albumName: string | null): void {
+    const selected: Set<string> = this.getEffectiveSelectedKeys();
+    const key: string = albumKeyOf(albumName);
+    if (selected.has(key)) {
+      selected.delete(key);
+    } else {
+      selected.add(key);
+    }
+    const nextList: string[] = [];
+    selected.forEach((k: string) => nextList.push(k));
+    const nextOpt: SyncOptions = this.options.clone();
+    nextOpt.selectedPullAlbumKeys = nextList;
+    if (nextList.length > 0) {
+      nextOpt.enablePull = true;
+    }
+    this.onOptionsChange(nextOpt);
+  }
+
+  private selectAllCloudAlbums(): void {
+    if (this.plan === null) {
+      return;
+    }
+    const nextOpt: SyncOptions = this.options.clone();
+    nextOpt.selectedPullAlbumKeys = null;
+    nextOpt.enablePull = true;
+    this.onOptionsChange(nextOpt);
+  }
+
+  private clearAllCloudAlbums(): void {
+    const nextOpt: SyncOptions = this.options.clone();
+    nextOpt.selectedPullAlbumKeys = [];
+    this.onOptionsChange(nextOpt);
+  }
+
+  private async openCloudAlbum(album: PullAlbumSummaryDto): Promise<void> {
+    this.openedLocalAlbum = null;
+    this.openedCloudAlbum = album;
+    this.cloudItems = [];
+    this.cloudHasMore = true;
+    this.cloudCursorTakenAt = null;
+    this.cloudCursorAssetId = null;
+    this.cloudError = '';
+    await this.loadNextCloudPage();
+  }
+
+  private async loadNextCloudPage(): Promise<void> {
+    if (this.openedCloudAlbum === null || this.cloudLoading || !this.cloudHasMore) {
+      return;
+    }
+    this.cloudLoading = true;
+    this.cloudError = '';
+    try {
+      const api: CoordinatorApi = new CoordinatorApi(this.settings.serverUrl, this.settings.syncToken);
+      const resp: PullBatchResponse = await api.pullBatch(
+        this.settings.deviceId.trim(),
+        60,
+        this.cloudCursorTakenAt,
+        this.cloudCursorAssetId,
+        [this.openedCloudAlbum.album_name],
+        'DESC'
+      );
+      const merged: PullAssetItemDto[] = this.cloudItems.slice();
+      for (let i: number = 0; i < resp.items.length; i++) {
+        merged.push(resp.items[i]);
+      }
+      this.cloudItems = merged;
+      this.cloudCursorTakenAt = resp.next_cursor_taken_at;
+      this.cloudCursorAssetId = resp.next_cursor_asset_id;
+      this.cloudHasMore = resp.has_more && resp.items.length > 0;
+    } catch (err) {
+      this.cloudError = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.cloudLoading = false;
+    }
+  }
+
+  private async openRemoteLightbox(item: PullAssetItemDto): Promise<void> {
+    this.lightboxLocal = null;
+    this.lightboxRemote = item;
+    this.lightboxPixelMap = null;
+    if (this.thumbCache !== null) {
+      const pm: image.PixelMap | null = await this.thumbCache.getRemoteThumbnail(item.immich_asset_id, 'preview');
+      if (this.lightboxRemote !== null && this.lightboxRemote.immich_asset_id === item.immich_asset_id) {
+        this.lightboxPixelMap = pm;
+      }
+    }
+  }
+
+  private async openLocalLightbox(item: LocalMediaItem): Promise<void> {
+    this.lightboxRemote = null;
+    this.lightboxLocal = item;
+    this.lightboxPixelMap = null;
+    if (this.gallery !== null) {
+      const pm: image.PixelMap | null = await this.gallery.loadLocalThumbnail(item.photoAsset, 1080);
+      if (this.lightboxLocal !== null && this.lightboxLocal.localId === item.localId) {
+        this.lightboxPixelMap = pm;
+      }
+    }
+  }
+
+  private closeLightbox(): void {
+    // Only release local PixelMaps; remote ones are managed by ThumbnailCache LRU
+    if (this.lightboxLocal !== null && this.lightboxPixelMap !== null) {
+      this.lightboxPixelMap.release().catch(() => {});
+    }
+    this.lightboxRemote = null;
+    this.lightboxLocal = null;
+    this.lightboxPixelMap = null;
+  }
+
+  private selectedPullSummaryText(): string {
+    if (this.plan === null) {
+      return '';
+    }
+    if (!this.options.enablePull) {
+      return '拉取已关闭';
+    }
+    const albums: PullAlbumSummaryDto[] = this.plan.manifest.pull_summary.albums;
+    const selected: Set<string> = this.getEffectiveSelectedKeys();
+    let count: number = 0;
+    let bytes: number = 0;
+    for (let i: number = 0; i < albums.length; i++) {
+      if (selected.has(albumKeyOf(albums[i].album_name))) {
+        count += albums[i].missing_count;
+        bytes += albums[i].missing_bytes;
+      }
+    }
+    return `拉取 ${count} 项 (${formatBytes(bytes)})`;
+  }
+
+  @Builder
+  DirectionChip(label: string, active: boolean, onClickAction: () => void) {
+    Text(active ? `✓ ${label}` : label)
+      .fontSize(12)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(active ? Color.White : '#475569')
+      .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+      .backgroundColor(active ? '#2563EB' : '#E2E8F0')
+      .borderRadius(99)
+      .onClick(() => onClickAction())
+  }
+
+  @Builder
+  LightboxOverlay() {
+    Column() {
+      Row() {
+        Text(
+          this.lightboxRemote !== null
+            ? this.lightboxRemote.original_filename
+            : (this.lightboxLocal !== null ? this.lightboxLocal.displayName : '')
+        )
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Color.White)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+
+        Button('关闭')
+          .height(32)
+          .fontSize(13)
+          .type(ButtonType.Capsule)
+          .backgroundColor('#33FFFFFF')
+          .fontColor(Color.White)
+          .onClick(() => this.closeLightbox())
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 16, bottom: 12 })
+
+      Stack() {
+        if (this.lightboxPixelMap !== null) {
+          Image(this.lightboxPixelMap)
+            .width('100%')
+            .height('100%')
+            .objectFit(ImageFit.Contain)
+        } else {
+          LoadingProgress()
+            .width(42)
+            .height(42)
+            .color(Color.White)
+        }
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .padding(8)
+
+      Column({ space: 4 }) {
+        if (this.lightboxRemote !== null) {
+          Text(
+            `拍摄时间：${formatTimestamp(this.lightboxRemote.canonical_taken_at)} · ` +
+            `${formatBytes(this.lightboxRemote.file_size)}`
+          )
+            .fontSize(12)
+            .fontColor('#E2E8F0')
+          Text(
+            `云端相册：${resolveDisplayAlbumName(this.lightboxRemote.album_name, this.settings.defaultUnassignedAlbum)} · ` +
+            `EXIF：${this.lightboxRemote.exif_status}`
+          )
+            .fontSize(12)
+            .fontColor('#94A3B8')
+        } else if (this.lightboxLocal !== null) {
+          Text(
+            `拍摄时间：${formatTimestamp(this.lightboxLocal.takenAtSeconds)} · ` +
+            `${formatBytes(this.lightboxLocal.fileSize)}`
+          )
+            .fontSize(12)
+            .fontColor('#E2E8F0')
+          Text(`本地相册：${resolveDisplayAlbumName(this.lightboxLocal.albumName, '未分类')}`)
+            .fontSize(12)
+            .fontColor('#94A3B8')
+        }
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 10, bottom: 20 })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#E6000000')
+  }
+
+  @Builder
+  CloudAlbumDetailView() {
+    Column() {
+      Row({ space: 10 }) {
+        Button('‹ 返回')
+          .height(34)
+          .fontSize(13)
+          .type(ButtonType.Capsule)
+          .backgroundColor('#E2E8F0')
+          .fontColor('#0F172A')
+          .onClick(() => {
+            this.openedCloudAlbum = null;
+          })
+
+        Column({ space: 2 }) {
+          Text(resolveDisplayAlbumName(this.openedCloudAlbum?.album_name, this.settings.defaultUnassignedAlbum))
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#0F172A')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(
+            `${this.openedCloudAlbum?.missing_count || 0} 项 · ` +
+            `${formatBytes(this.openedCloudAlbum?.missing_bytes || 0)}`
+          )
+            .fontSize(12)
+            .fontColor('#64748B')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Checkbox()
+          .select(this.isAlbumSelected(this.openedCloudAlbum?.album_name || null))
+          .selectedColor('#2563EB')
+          .onChange((checked: boolean) => {
+            if (this.openedCloudAlbum !== null && checked !== this.isAlbumSelected(this.openedCloudAlbum.album_name)) {
+              this.toggleCloudAlbumSelection(this.openedCloudAlbum.album_name);
+            }
+          })
+      }
+      .width('100%')
+      .padding({ left: 12, right: 16, top: 10, bottom: 10 })
+      .backgroundColor(Color.White)
+
+      if (this.cloudError.length > 0) {
+        Text(`加载失败：${this.cloudError}`)
+          .fontSize(13)
+          .fontColor('#DC2626')
+          .padding(12)
+      }
+
+      Grid() {
+        ForEach(this.cloudItems, (item: PullAssetItemDto) => {
+          GridItem() {
+            RemoteThumbTile({
+              assetId: item.immich_asset_id,
+              sizeMode: 'thumbnail',
+              cornerRadius: 4,
+              showVideoBadge: item.media_type.toUpperCase() === 'VIDEO',
+              thumbCache: this.thumbCache
+            })
+              .aspectRatio(1)
+              .onClick(() => this.openRemoteLightbox(item))
+          }
+        }, (item: PullAssetItemDto) => item.immich_asset_id)
+      }
+      .columnsTemplate('1fr 1fr 1fr')
+      .columnsGap(3)
+      .rowsGap(3)
+      .width('100%')
+      .layoutWeight(1)
+      .padding(4)
+      .onReachEnd(() => {
+        this.loadNextCloudPage();
+      })
+
+      if (this.cloudLoading) {
+        Row({ space: 8 }) {
+          LoadingProgress().width(20).height(20).color('#2563EB')
+          Text('加载更多照片...').fontSize(12).fontColor('#64748B')
+        }
+        .padding(8)
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#F1F5F9')
+  }
+
+  @Builder
+  LocalAlbumDetailView() {
+    Column() {
+      Row({ space: 10 }) {
+        Button('‹ 返回')
+          .height(34)
+          .fontSize(13)
+          .type(ButtonType.Capsule)
+          .backgroundColor('#E2E8F0')
+          .fontColor('#0F172A')
+          .onClick(() => {
+            this.openedLocalAlbum = null;
+          })
+
+        Column({ space: 2 }) {
+          Text(resolveDisplayAlbumName(this.openedLocalAlbum?.albumName, '本机相册'))
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#0F172A')
+            .maxLines(1)
+          Text(
+            `待查重/上传 ${this.openedLocalAlbum?.count || 0} 项 · ` +
+            `${formatBytes(this.openedLocalAlbum?.totalBytes || 0)}`
+          )
+            .fontSize(12)
+            .fontColor('#64748B')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .padding({ left: 12, right: 16, top: 10, bottom: 10 })
+      .backgroundColor(Color.White)
+
+      Grid() {
+        ForEach(this.openedLocalAlbum?.items || [], (item: LocalMediaItem) => {
+          GridItem() {
+            LocalThumbTile({
+              item: item,
+              gallery: this.gallery,
+              cornerRadius: 4
+            })
+              .aspectRatio(1)
+              .onClick(() => this.openLocalLightbox(item))
+          }
+        }, (item: LocalMediaItem) => item.localId)
+      }
+      .columnsTemplate('1fr 1fr 1fr')
+      .columnsGap(3)
+      .rowsGap(3)
+      .width('100%')
+      .layoutWeight(1)
+      .padding(4)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#F1F5F9')
+  }
+
+  build() {
+    Stack() {
+      if (this.plan === null) {
+        Column({ space: 12 }) {
+          Text('🖼')
+            .fontSize(44)
+          Text('尚未生成同步预览')
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#0F172A')
+          Text('扫描预览完全只读，不会修改手机图库或 Immich。扫描后可直观查看每个云端相册的封面与缩略图网格，并按相册勾选拉取。')
+            .fontSize(13)
+            .fontColor('#64748B')
+            .textAlign(TextAlign.Center)
+            .lineHeight(20)
+          Button('立即扫描预览')
+            .type(ButtonType.Capsule)
+            .backgroundColor('#2563EB')
+            .fontColor(Color.White)
+            .height(42)
+            .padding({ left: 24, right: 24 })
+            .enabled(!this.isBusy)
+            .onClick(() => this.onRescan())
+        }
+        .width('100%')
+        .height('100%')
+        .padding(28)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor('#F1F5F9')
+      } else if (this.openedCloudAlbum !== null) {
+        this.CloudAlbumDetailView()
+      } else if (this.openedLocalAlbum !== null) {
+        this.LocalAlbumDetailView()
+      } else {
+        Column() {
+          Scroll() {
+            Column({ space: 14 }) {
+              // Top bar + direction chips
+              Column({ space: 10 }) {
+                Row() {
+                  Text('同步方向与相册筛选')
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor('#0F172A')
+                  Blank()
+                  Button('重新扫描')
+                    .height(30)
+                    .fontSize(12)
+                    .type(ButtonType.Capsule)
+                    .backgroundColor('#EFF6FF')
+                    .fontColor('#1D4ED8')
+                    .enabled(!this.isBusy)
+                    .onClick(() => this.onRescan())
+                }
+                .width('100%')
+
+                Row({ space: 8 }) {
+                  this.DirectionChip('上传新增', this.options.enableUpload, () => {
+                    const next: SyncOptions = this.options.clone();
+                    next.enableUpload = !next.enableUpload;
+                    this.onOptionsChange(next);
+                  })
+                  this.DirectionChip('拉取云端', this.options.enablePull, () => {
+                    const next: SyncOptions = this.options.clone();
+                    next.enablePull = !next.enablePull;
+                    this.onOptionsChange(next);
+                  })
+                  this.DirectionChip('归档已删', this.options.enableArchiveDeletes, () => {
+                    const next: SyncOptions = this.options.clone();
+                    next.enableArchiveDeletes = !next.enableArchiveDeletes;
+                    this.onOptionsChange(next);
+                  })
+                }
+                .width('100%')
+              }
+              .width('100%')
+              .padding(14)
+              .backgroundColor(Color.White)
+              .borderRadius(16)
+
+              // Cloud Pull Albums 2-Column Visual Grid
+              if (this.plan.manifest.pull_summary.albums.length > 0) {
+                Column({ space: 10 }) {
+                  Row() {
+                    Text(`云端待拉取相册（${this.plan.manifest.pull_summary.albums.length} 个）`)
+                      .fontSize(15)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor('#0F172A')
+                    Blank()
+                    Text('全选')
+                      .fontSize(13)
+                      .fontColor('#2563EB')
+                      .margin({ right: 12 })
+                      .onClick(() => this.selectAllCloudAlbums())
+                    Text('清空')
+                      .fontSize(13)
+                      .fontColor('#64748B')
+                      .onClick(() => this.clearAllCloudAlbums())
+                  }
+                  .width('100%')
+
+                  Grid() {
+                    ForEach(this.plan.manifest.pull_summary.albums, (album: PullAlbumSummaryDto) => {
+                      GridItem() {
+                        Column() {
+                          Stack({ alignContent: Alignment.TopEnd }) {
+                            RemoteThumbTile({
+                              assetId: album.cover_asset_id || '',
+                              sizeMode: 'thumbnail',
+                              cornerRadius: 12,
+                              showVideoBadge: false,
+                              thumbCache: this.thumbCache
+                            })
+                              .width('100%')
+                              .height(132)
+
+                            Checkbox()
+                              .select(this.isAlbumSelected(album.album_name))
+                              .selectedColor('#2563EB')
+                              .margin(6)
+                              .onChange((checked: boolean) => {
+                                if (checked !== this.isAlbumSelected(album.album_name)) {
+                                  this.toggleCloudAlbumSelection(album.album_name);
+                                }
+                              })
+                          }
+                          .width('100%')
+
+                          Column({ space: 2 }) {
+                            Text(resolveDisplayAlbumName(album.album_name, this.settings.defaultUnassignedAlbum))
+                              .fontSize(14)
+                              .fontWeight(FontWeight.Medium)
+                              .fontColor('#0F172A')
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            Text(`${album.missing_count} 项 · ${formatBytes(album.missing_bytes)}`)
+                              .fontSize(12)
+                              .fontColor('#64748B')
+                          }
+                          .width('100%')
+                          .padding({ left: 8, right: 8, top: 8, bottom: 10 })
+                          .alignItems(HorizontalAlign.Start)
+                        }
+                        .width('100%')
+                        .backgroundColor(Color.White)
+                        .borderRadius(14)
+                        .clip(true)
+                        .onClick(() => this.openCloudAlbum(album))
+                      }
+                    }, (album: PullAlbumSummaryDto) => albumKeyOf(album.album_name))
+                  }
+                  .columnsTemplate('1fr 1fr')
+                  .columnsGap(10)
+                  .rowsGap(10)
+                  .width('100%')
+                }
+                .width('100%')
+              }
+
+              // Local Upload Albums 2-Column Visual Grid
+              if (this.plan.uploadAlbums.length > 0) {
+                Column({ space: 10 }) {
+                  Text(`本机待上传相册（${this.plan.uploadCandidates.length} 项）`)
+                    .fontSize(15)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor('#0F172A')
+                    .width('100%')
+
+                  Grid() {
+                    ForEach(this.plan.uploadAlbums, (album: LocalAlbumSummary) => {
+                      GridItem() {
+                        Column() {
+                          LocalThumbTile({
+                            item: album.coverItem,
+                            gallery: this.gallery,
+                            cornerRadius: 12
+                          })
+                            .width('100%')
+                            .height(120)
+
+                          Column({ space: 2 }) {
+                            Text(resolveDisplayAlbumName(album.albumName, '本机图库'))
+                              .fontSize(14)
+                              .fontWeight(FontWeight.Medium)
+                              .fontColor('#0F172A')
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            Text(`${album.count} 项 · ${formatBytes(album.totalBytes)}`)
+                              .fontSize(12)
+                              .fontColor('#64748B')
+                          }
+                          .width('100%')
+                          .padding({ left: 8, right: 8, top: 8, bottom: 10 })
+                          .alignItems(HorizontalAlign.Start)
+                        }
+                        .width('100%')
+                        .backgroundColor(Color.White)
+                        .borderRadius(14)
+                        .clip(true)
+                        .onClick(() => {
+                          this.openedCloudAlbum = null;
+                          this.openedLocalAlbum = album;
+                        })
+                      }
+                    }, (album: LocalAlbumSummary) => `local_${albumKeyOf(album.albumName)}`)
+                  }
+                  .columnsTemplate('1fr 1fr')
+                  .columnsGap(10)
+                  .rowsGap(10)
+                  .width('100%')
+                }
+                .width('100%')
+              }
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16, top: 12, bottom: 20 })
+          }
+          .layoutWeight(1)
+          .scrollBar(BarState.Off)
+
+          // Fixed Bottom Sync Action Bar
+          Row({ space: 12 }) {
+            Column({ space: 2 }) {
+              Text(this.selectedPullSummaryText())
+                .fontSize(13)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#0F172A')
+              Text(
+                this.options.enableUpload
+                  ? `待上传 ${this.plan.uploadCandidates.length} 项`
+                  : '上传已关闭'
+              )
+                .fontSize(12)
+                .fontColor('#64748B')
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+
+            Button('按勾选同步')
+              .height(42)
+              .padding({ left: 20, right: 20 })
+              .type(ButtonType.Capsule)
+              .backgroundColor('#2563EB')
+              .fontColor(Color.White)
+              .fontWeight(FontWeight.Medium)
+              .enabled(!this.isBusy)
+              .onClick(() => this.onStartSync())
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 10, bottom: 12 })
+          .backgroundColor(Color.White)
+          .shadow({ radius: 10, color: '#14000000', offsetY: -2 })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#F1F5F9')
+      }
+
+      if (this.lightboxRemote !== null || this.lightboxLocal !== null) {
+        this.LightboxOverlay()
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+}

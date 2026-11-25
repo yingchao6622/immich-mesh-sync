@@ -1,0 +1,28 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Immich Mesh Sync HarmonyOS client module"
+    },
+    {
+      "name": "entryability_desc",
+      "value": "Two-way gallery sync with Immich Mesh Sync coordinator"
+    },
+    {
+      "name": "entryability_label",
+      "value": "Immich Mesh Sync"
+    },
+    {
+      "name": "perm_read_media_reason",
+      "value": "Read local photos and videos to compare metadata, compute SHA-1 hashes, and upload missing items to your Immich server."
+    },
+    {
+      "name": "perm_write_media_reason",
+      "value": "Write synced photos and videos from Immich back into the system gallery and user albums."
+    },
+    {
+      "name": "perm_media_location_reason",
+      "value": "Preserve original EXIF GPS and camera metadata when uploading local photos to your self-hosted Immich server."
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "0.7.0",
+  "description": "Immich Mesh Sync HarmonyOS entry HAP module",
+  "main": "",
+  "author": "immich-mesh-sync",
+  "license": "MIT",
+  "dependencies": {}
+}

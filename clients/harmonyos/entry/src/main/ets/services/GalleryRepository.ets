@@ -1,0 +1,372 @@
+import { abilityAccessCtrl, bundleManager, common, Permissions } from '@kit.AbilityKit';
+import { dataSharePredicates } from '@kit.ArkData';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { fileIo, statfs } from '@kit.CoreFileKit';
+import { image } from '@kit.ImageKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import {
+  InsertedAssetResult,
+  LocalMediaItem,
+  PullAssetItemDto
+} from '../models/SyncModels';
+import {
+  extractBaseTitle,
+  guessMimeType,
+  normalizeEpochSeconds,
+  sanitizeExtension
+} from '../utils/Formatters';
+
+const REQUIRED_PERMISSIONS: Permissions[] = [
+  'ohos.permission.READ_IMAGEVIDEO',
+  'ohos.permission.WRITE_IMAGEVIDEO'
+];
+
+const ALL_MEDIA_PERMISSIONS: Permissions[] = [
+  'ohos.permission.READ_IMAGEVIDEO',
+  'ohos.permission.WRITE_IMAGEVIDEO',
+  'ohos.permission.MEDIA_LOCATION'
+];
+
+function bytesToHex(bytes: Uint8Array): string {
+  const hexChars: string = '0123456789abcdef';
+  let out: string = '';
+  for (let i: number = 0; i < bytes.length; i++) {
+    const v: number = bytes[i];
+    out += hexChars[(v >> 4) & 0x0f] + hexChars[v & 0x0f];
+  }
+  return out;
+}
+
+export class GalleryRepository {
+  private context: common.UIAbilityContext;
+  private userAlbumCache: Map<string, photoAccessHelper.Album> = new Map<string, photoAccessHelper.Album>();
+
+  constructor(context: common.UIAbilityContext) {
+    this.context = context;
+  }
+
+  private getHelper(): photoAccessHelper.PhotoAccessHelper {
+    return photoAccessHelper.getPhotoAccessHelper(this.context);
+  }
+
+  async hasGalleryPermissions(): Promise<boolean> {
+    try {
+      const bundleInfo: bundleManager.BundleInfo = await bundleManager.getBundleInfoForSelf(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION
+      );
+      const tokenId: number = bundleInfo.appInfo.accessTokenId;
+      const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+      for (let i: number = 0; i < REQUIRED_PERMISSIONS.length; i++) {
+        const status: abilityAccessCtrl.GrantStatus = atManager.checkAccessTokenSync(tokenId, REQUIRED_PERMISSIONS[i]);
+        if (status !== abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+          return false;
+        }
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async requestGalleryPermissions(): Promise<boolean> {
+    try {
+      const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+      const result = await atManager.requestPermissionsFromUser(this.context, ALL_MEDIA_PERMISSIONS);
+      if (result.authResults.length < 2) {
+        return false;
+      }
+      // Require READ_IMAGEVIDEO and WRITE_IMAGEVIDEO; MEDIA_LOCATION is best-effort
+      return result.authResults[0] === 0 && result.authResults[1] === 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async availableStorageBytes(): Promise<number> {
+    try {
+      const freeBytes: number = await statfs.getFreeSize(this.context.filesDir);
+      return freeBytes > 0 ? freeBytes : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /**
+   * Builds a map of photo URI -> User Album name so local uploads preserve user albums on Immich.
+   */
+  private async buildUserAlbumMap(helper: photoAccessHelper.PhotoAccessHelper): Promise<Map<string, string>> {
+    const uriToAlbum: Map<string, string> = new Map<string, string>();
+    const albumPredicates: dataSharePredicates.DataSharePredicates = new dataSharePredicates.DataSharePredicates();
+    let albumFetchResult: photoAccessHelper.FetchResult<photoAccessHelper.Album> | null = null;
+    try {
+      albumFetchResult = await helper.getAlbums(
+        photoAccessHelper.AlbumType.USER,
+        photoAccessHelper.AlbumSubtype.USER_GENERIC,
+        { fetchColumns: [], predicates: albumPredicates }
+      );
+      const albums: photoAccessHelper.Album[] = await albumFetchResult.getAllObjects();
+      for (let i: number = 0; i < albums.length; i++) {
+        const album: photoAccessHelper.Album = albums[i];
+        const albumName: string = (album.albumName || '').trim();
+        if (albumName.length === 0) {
+          continue;
+        }
+        let assetResult: photoAccessHelper.FetchResult<photoAccessHelper.PhotoAsset> | null = null;
+        try {
+          const itemPred: dataSharePredicates.DataSharePredicates = new dataSharePredicates.DataSharePredicates();
+          assetResult = await album.getAssets({
+            fetchColumns: [photoAccessHelper.PhotoKeys.URI],
+            predicates: itemPred
+          });
+          const count: number = assetResult.getCount();
+          if (count > 0) {
+            const assets: photoAccessHelper.PhotoAsset[] = await assetResult.getAllObjects();
+            for (let j: number = 0; j < assets.length; j++) {
+              const uri: string = assets[j].uri;
+              if (uri && !uriToAlbum.has(uri)) {
+                uriToAlbum.set(uri, albumName);
+              }
+            }
+          }
+        } catch (_) {
+          // skip unreadable album
+        } finally {
+          if (assetResult !== null) {
+            assetResult.close();
+          }
+        }
+      }
+    } catch (_) {
+      // ignore if user albums cannot be enumerated
+    } finally {
+      if (albumFetchResult !== null) {
+        albumFetchResult.close();
+      }
+    }
+    return uriToAlbum;
+  }
+
+  /**
+   * Scans all local gallery images and videos with explicit PhotoKeys projection.
+   */
+  async scanAllMedia(): Promise<LocalMediaItem[]> {
+    const helper: photoAccessHelper.PhotoAccessHelper = this.getHelper();
+    const uriToAlbum: Map<string, string> = await this.buildUserAlbumMap(helper);
+
+    const predicates: dataSharePredicates.DataSharePredicates = new dataSharePredicates.DataSharePredicates();
+    const fetchOptions: photoAccessHelper.FetchOptions = {
+      fetchColumns: [
+        photoAccessHelper.PhotoKeys.URI,
+        photoAccessHelper.PhotoKeys.PHOTO_TYPE,
+        photoAccessHelper.PhotoKeys.DISPLAY_NAME,
+        photoAccessHelper.PhotoKeys.SIZE,
+        photoAccessHelper.PhotoKeys.DATE_TAKEN,
+        photoAccessHelper.PhotoKeys.DATE_MODIFIED,
+        photoAccessHelper.PhotoKeys.DATE_ADDED,
+        photoAccessHelper.PhotoKeys.TITLE
+      ],
+      predicates: predicates
+    };
+
+    const items: LocalMediaItem[] = [];
+    let fetchResult: photoAccessHelper.FetchResult<photoAccessHelper.PhotoAsset> | null = null;
+    try {
+      fetchResult = await helper.getAssets(fetchOptions);
+      const count: number = fetchResult.getCount();
+      if (count <= 0) {
+        return items;
+      }
+
+      const assets: photoAccessHelper.PhotoAsset[] = await fetchResult.getAllObjects();
+      for (let i: number = 0; i < assets.length; i++) {
+        const asset: photoAccessHelper.PhotoAsset = assets[i];
+        const uri: string = asset.uri;
+        if (!uri || uri.length === 0) {
+          continue;
+        }
+        const isVideo: boolean = asset.photoType === photoAccessHelper.PhotoType.VIDEO;
+        const displayName: string = asset.displayName && asset.displayName.length > 0
+          ? asset.displayName
+          : `${extractBaseTitle(uri)}.${isVideo ? 'mp4' : 'jpg'}`;
+        const fileSize: number = Number(asset.get(photoAccessHelper.PhotoKeys.SIZE)) || 0;
+        if (fileSize <= 0) {
+          continue;
+        }
+        const rawTaken: number = Number(asset.get(photoAccessHelper.PhotoKeys.DATE_TAKEN)) || 0;
+        const rawMod: number = Number(asset.get(photoAccessHelper.PhotoKeys.DATE_MODIFIED)) || 0;
+        const rawAdded: number = Number(asset.get(photoAccessHelper.PhotoKeys.DATE_ADDED)) || 0;
+
+        const modSec: number = normalizeEpochSeconds(rawMod > 0 ? rawMod : rawAdded);
+        const takenSec: number = normalizeEpochSeconds(rawTaken > 0 ? rawTaken : (rawMod > 0 ? rawMod : rawAdded));
+        const albumName: string | null = uriToAlbum.has(uri) ? (uriToAlbum.get(uri) || null) : null;
+
+        items.push(
+          new LocalMediaItem(
+            uri,
+            uri,
+            displayName,
+            guessMimeType(displayName, isVideo),
+            isVideo ? 'VIDEO' : 'IMAGE',
+            fileSize,
+            takenSec,
+            modSec,
+            albumName,
+            asset
+          )
+        );
+      }
+    } finally {
+      if (fetchResult !== null) {
+        fetchResult.close();
+      }
+    }
+
+    return items;
+  }
+
+  /**
+   * Computes streaming SHA-1 hex digest directly from the PhotoAsset fd in 256 KB chunks (O(1) RAM).
+   */
+  async computeSha1Hex(uri: string): Promise<string> {
+    const md: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
+    let file: fileIo.File | null = null;
+    try {
+      file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+      const buf: ArrayBuffer = new ArrayBuffer(256 * 1024);
+      while (true) {
+        const readLen: number = fileIo.readSync(file.fd, buf);
+        if (readLen <= 0) {
+          break;
+        }
+        const slice: Uint8Array = new Uint8Array(buf, 0, readLen);
+        await md.update({ data: slice });
+      }
+      const digest: cryptoFramework.DataBlob = await md.digest();
+      return bytesToHex(digest.data);
+    } finally {
+      if (file !== null) {
+        try {
+          fileIo.closeSync(file);
+        } catch (_) {
+          // ignore
+        }
+      }
+    }
+  }
+
+  /**
+   * Refreshes the cached map of HarmonyOS user albums before a pull batch run.
+   */
+  async refreshUserAlbumCache(): Promise<void> {
+    this.userAlbumCache.clear();
+    const helper: photoAccessHelper.PhotoAccessHelper = this.getHelper();
+    const predicates: dataSharePredicates.DataSharePredicates = new dataSharePredicates.DataSharePredicates();
+    let fetchResult: photoAccessHelper.FetchResult<photoAccessHelper.Album> | null = null;
+    try {
+      fetchResult = await helper.getAlbums(
+        photoAccessHelper.AlbumType.USER,
+        photoAccessHelper.AlbumSubtype.USER_GENERIC,
+        { fetchColumns: [], predicates: predicates }
+      );
+      const albums: photoAccessHelper.Album[] = await fetchResult.getAllObjects();
+      for (let i: number = 0; i < albums.length; i++) {
+        const album: photoAccessHelper.Album = albums[i];
+        const name: string = (album.albumName || '').trim();
+        if (name.length > 0) {
+          this.userAlbumCache.set(name, album);
+        }
+      }
+    } catch (_) {
+      // ignore
+    } finally {
+      if (fetchResult !== null) {
+        fetchResult.close();
+      }
+    }
+  }
+
+  /**
+   * Inserts a downloaded & verified asset into the HarmonyOS Media Library via MediaAssetChangeRequest.
+   * When a matching HarmonyOS User Album exists for item.album_name (or defaultAlbumName), also adds
+   * the created asset into that album via MediaAlbumChangeRequest.addAssets.
+   */
+  async insertPulledAsset(
+    item: PullAssetItemDto,
+    downloadedFilePath: string,
+    defaultAlbumName: string
+  ): Promise<InsertedAssetResult> {
+    const helper: photoAccessHelper.PhotoAccessHelper = this.getHelper();
+    const isVideo: boolean = item.media_type.toUpperCase() === 'VIDEO' ||
+      item.mime_type.toLowerCase().startsWith('video/');
+    const photoType: photoAccessHelper.PhotoType = isVideo
+      ? photoAccessHelper.PhotoType.VIDEO
+      : photoAccessHelper.PhotoType.IMAGE;
+    const ext: string = sanitizeExtension(item.original_filename, item.mime_type, isVideo);
+    const title: string = extractBaseTitle(item.original_filename);
+
+    const createOptions: photoAccessHelper.CreateOptions = {
+      title: title
+    };
+    const assetRequest: photoAccessHelper.MediaAssetChangeRequest =
+      photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(
+        this.context,
+        photoType,
+        ext,
+        createOptions
+      );
+
+    const resourceType: photoAccessHelper.ResourceType = isVideo
+      ? photoAccessHelper.ResourceType.VIDEO_RESOURCE
+      : photoAccessHelper.ResourceType.IMAGE_RESOURCE;
+    assetRequest.addResource(resourceType, downloadedFilePath);
+    await helper.applyChanges(assetRequest);
+
+    const createdAsset: photoAccessHelper.PhotoAsset = assetRequest.getAsset();
+    const createdUri: string = createdAsset.uri;
+
+    let actualModSec: number = Math.floor(Date.now() / 1000);
+    try {
+      const rawMod: number = Number(createdAsset.get(photoAccessHelper.PhotoKeys.DATE_MODIFIED)) || 0;
+      if (rawMod > 0) {
+        actualModSec = normalizeEpochSeconds(rawMod);
+      }
+    } catch (_) {
+      // DATE_MODIFIED may not be projected on newly created handle; fallback to now
+    }
+
+    // Add to matching HarmonyOS user album if present
+    let addedAlbum: string | null = null;
+    const desiredAlbum: string = (item.album_name !== null && item.album_name !== undefined && item.album_name.trim().length > 0)
+      ? item.album_name.trim()
+      : defaultAlbumName.trim();
+
+    if (desiredAlbum.length > 0 && this.userAlbumCache.has(desiredAlbum)) {
+      const targetAlbum: photoAccessHelper.Album | undefined = this.userAlbumCache.get(desiredAlbum);
+      if (targetAlbum !== undefined) {
+        try {
+          const albumReq: photoAccessHelper.MediaAlbumChangeRequest =
+            new photoAccessHelper.MediaAlbumChangeRequest(targetAlbum);
+          albumReq.addAssets([createdAsset]);
+          await helper.applyChanges(albumReq);
+          addedAlbum = desiredAlbum;
+        } catch (_) {
+          // Asset is already safely stored in system library; album linkage is best-effort
+        }
+      }
+    }
+
+    return new InsertedAssetResult(createdUri, actualModSec, addedAlbum);
+  }
+
+  async loadLocalThumbnail(asset: photoAccessHelper.PhotoAsset | null, sizePx: number = 320): Promise<image.PixelMap | null> {
+    if (asset === null) {
+      return null;
+    }
+    try {
+      const sz: image.Size = { width: sizePx, height: sizePx };
+      return await asset.getThumbnail(sz);
+    } catch (_) {
+      return null;
+    }
+  }
+}

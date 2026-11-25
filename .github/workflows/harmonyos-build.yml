@@ -1,0 +1,161 @@
+name: HarmonyOS HAP Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "clients/harmonyos/**"
+      - ".github/workflows/harmonyos-build.yml"
+  pull_request:
+    paths:
+      - "clients/harmonyos/**"
+      - ".github/workflows/harmonyos-build.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: read
+
+jobs:
+  check-config:
+    name: Check HarmonyOS Toolchain Config
+    runs-on: ubuntu-latest
+    outputs:
+      toolchain_ready: ${{ steps.check.outputs.ready }}
+      toolchain_image: ${{ vars.HARMONY_TOOLCHAIN_IMAGE }}
+    steps:
+      - name: Check HARMONY_TOOLCHAIN_IMAGE variable
+        id: check
+        env:
+          IMG: ${{ vars.HARMONY_TOOLCHAIN_IMAGE }}
+        run: |
+          if [ -n "$IMG" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "HarmonyOS toolchain image configured."
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::HARMONY_TOOLCHAIN_IMAGE repository variable is not set yet. Skipping HAP compilation. See clients/harmonyos/README.md for one-time setup."
+          fi
+
+  build-harmonyos:
+    name: Build HarmonyOS HAP
+    needs: check-config
+    if: needs.check-config.outputs.toolchain_ready == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.HARMONY_GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Build Unsigned Release HAP inside HarmonyOS Toolchain Container
+        env:
+          TOOLCHAIN_IMAGE: ${{ needs.check-config.outputs.toolchain_image }}
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}/clients/harmonyos:/workspace" \
+            -w /workspace \
+            "$TOOLCHAIN_IMAGE" \
+            bash -lc '
+              set -euo pipefail
+              ohpm install --all --registry https://ohpm.openharmony.cn/ohpm/ --strict_ssl true
+              hvigorw --sync -p product=default --analyze=normal --parallel --incremental --daemon=false
+              hvigorw assembleHap --mode module -p product=default -p buildMode=release --analyze=normal --parallel --incremental --daemon=false
+              ls -la entry/build/default/outputs/default/
+            '
+
+      - name: Sign HAP with AGC Secrets (non-PR builds only)
+        if: github.event_name != 'pull_request'
+        env:
+          TOOLCHAIN_IMAGE: ${{ needs.check-config.outputs.toolchain_image }}
+          P12_B64: ${{ secrets.HARMONY_P12_BASE64 }}
+          CER_B64: ${{ secrets.HARMONY_CER_BASE64 }}
+          P7B_B64: ${{ secrets.HARMONY_P7B_BASE64 }}
+          KEYSTORE_PWD: ${{ secrets.HARMONY_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.HARMONY_KEY_ALIAS }}
+          KEY_PWD: ${{ secrets.HARMONY_KEY_PASSWORD }}
+        run: |
+          mkdir -p dist
+          UNSIGNED_HAP="$(find clients/harmonyos/entry/build/default/outputs/default -maxdepth 2 -name '*unsigned.hap' | head -n 1)"
+          if [ -z "$UNSIGNED_HAP" ]; then
+            echo "Error: Could not locate unsigned HAP output"
+            exit 1
+          fi
+          cp "$UNSIGNED_HAP" dist/immich-mesh-sync-harmonyos-unsigned.hap
+
+          if [ -n "$P12_B64" ] && [ -n "$CER_B64" ] && [ -n "$P7B_B64" ] && [ -n "$KEYSTORE_PWD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PWD" ]; then
+            SIGN_DIR="${RUNNER_TEMP}/hm_sign"
+            mkdir -p "$SIGN_DIR"
+            printf '%s' "$P12_B64" | base64 -d > "${SIGN_DIR}/release.p12"
+            printf '%s' "$CER_B64" | base64 -d > "${SIGN_DIR}/release.cer"
+            printf '%s' "$P7B_B64" | base64 -d > "${SIGN_DIR}/release.p7b"
+
+            docker run --rm \
+              -v "${{ github.workspace }}/dist:/dist" \
+              -v "${SIGN_DIR}:/sign:ro" \
+              -e KEYSTORE_PWD \
+              -e KEY_ALIAS \
+              -e KEY_PWD \
+              "$TOOLCHAIN_IMAGE" \
+              bash -lc '
+                set -euo pipefail
+                SIGN_JAR="$(find /opt/harmonyos -name "hap-sign-tool.jar" | head -n 1)"
+                if [ -z "$SIGN_JAR" ]; then
+                  echo "Error: hap-sign-tool.jar not found in toolchain image"
+                  exit 1
+                fi
+                java -jar "$SIGN_JAR" sign-app \
+                  -keyAlias "$KEY_ALIAS" \
+                  -signAlg SHA256withECDSA \
+                  -mode localSign \
+                  -appCertFile /sign/release.cer \
+                  -profileFile /sign/release.p7b \
+                  -inFile /dist/immich-mesh-sync-harmonyos-unsigned.hap \
+                  -keystoreFile /sign/release.p12 \
+                  -outFile /dist/immich-mesh-sync-harmonyos-signed.hap \
+                  -keyPwd "$KEY_PWD" \
+                  -keystorePwd "$KEYSTORE_PWD" \
+                  -signCode 1
+              '
+          else
+            echo "::notice::HarmonyOS AGC signing Secrets are not configured yet; publishing unsigned HAP only."
+          fi
+
+      - name: Package Unsigned HAP (PR fallback without Secrets)
+        if: github.event_name == 'pull_request'
+        run: |
+          mkdir -p dist
+          UNSIGNED_HAP="$(find clients/harmonyos/entry/build/default/outputs/default -maxdepth 2 -name '*unsigned.hap' | head -n 1)"
+          cp "$UNSIGNED_HAP" dist/immich-mesh-sync-harmonyos-unsigned.hap
+
+      - name: Clean up temporary signing materials
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/hm_sign"
+
+      - name: Generate SHA256 checksums
+        run: |
+          (cd dist && sha256sum *.hap > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload HAP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: immich-mesh-sync-harmonyos-hap
+          path: dist/
+          retention-days: 30
+
+      - name: Attach HAP to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" dist/* --clobber

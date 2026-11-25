@@ -1,0 +1,28 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Immich Mesh Sync 鸿蒙客户端模块"
+    },
+    {
+      "name": "entryability_desc",
+      "value": "与 Immich Mesh Sync 协调服务进行多设备双向相册同步"
+    },
+    {
+      "name": "entryability_label",
+      "value": "Immich Mesh Sync"
+    },
+    {
+      "name": "perm_read_media_reason",
+      "value": "用于扫描本机相册元数据、流式计算 SHA-1 去重并将新增照片视频上传至您的自建 Immich 服务器。"
+    },
+    {
+      "name": "perm_write_media_reason",
+      "value": "用于将云端 Immich 缺失的照片和视频按拍摄时间升序写回系统图库及对应相册。"
+    },
+    {
+      "name": "perm_media_location_reason",
+      "value": "用于在上传本地照片至自建 Immich 服务器时保留原始 EXIF 地理坐标与拍摄参数。"
+    }
+  ]
+}
