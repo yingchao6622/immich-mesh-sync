@@ -14,7 +14,7 @@ use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::error::{AppError, AppResult};
-use crate::exifnorm::inject_jpeg_exif_lossless;
+use crate::exifnorm::{inject_jpeg_exif_lossless, inject_png_exif_lossless};
 use crate::models::{
     AckCleanedRequest, AckPulledRequest, CheckHashesRequest, ConfirmDeletesRequest, ExifStatus,
     HealthResponse, ManifestRequest, MediaType, PullBatchQuery, RegisterDeviceRequest,
@@ -344,28 +344,32 @@ async fn handle_download(
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
 
-    // On-demand lossless JPEG APP1 EXIF injection for non-EXIF images (Android / HarmonyOS)
+    // On-demand lossless EXIF injection for non-EXIF JPEG (APP1) and PNG (eXIf chunk) images
     if query.patch_exif {
         if let Some(meta) = &asset_meta {
+            let lower_name = meta.original_filename.to_lowercase();
             let is_jpeg = meta.mime_type.eq_ignore_ascii_case("image/jpeg")
-                || meta.original_filename.to_lowercase().ends_with(".jpg")
-                || meta.original_filename.to_lowercase().ends_with(".jpeg");
+                || lower_name.ends_with(".jpg")
+                || lower_name.ends_with(".jpeg");
+            let is_png = meta.mime_type.eq_ignore_ascii_case("image/png")
+                || lower_name.ends_with(".png");
 
             if meta.media_type == MediaType::Image
                 && meta.exif_status == ExifStatus::MissingExif
-                && is_jpeg
+                && (is_jpeg || is_png)
                 && meta.file_size <= 50 * 1024 * 1024
             {
                 let bytes = upstream
                     .bytes()
                     .await
                     .map_err(|e| AppError::Immich(format!("read upstream bytes failed: {e}")))?;
-                if let Some(patched) = inject_jpeg_exif_lossless(
-                    &bytes,
-                    meta.canonical_taken_at,
-                    meta.tz_offset_seconds,
-                ) {
-                    let mut resp = (StatusCode::OK, patched).into_response();
+                let patched = if is_jpeg {
+                    inject_jpeg_exif_lossless(&bytes, meta.canonical_taken_at, meta.tz_offset_seconds)
+                } else {
+                    inject_png_exif_lossless(&bytes, meta.canonical_taken_at, meta.tz_offset_seconds)
+                };
+                if let Some(patched_bytes) = patched {
+                    let mut resp = (StatusCode::OK, patched_bytes).into_response();
                     resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
                     resp.headers_mut()
                         .insert("x-exif-patched", HeaderValue::from_static("true"));

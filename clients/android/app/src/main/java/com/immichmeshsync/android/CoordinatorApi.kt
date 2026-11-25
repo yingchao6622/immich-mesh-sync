@@ -484,8 +484,12 @@ class CoordinatorApi(
                         "SHA-1 mismatch for $assetId: expected $expectedRawSha1, got $sha1Hex"
                     )
                 }
-                if (patched && (first0 != 0xFF || first1 != 0xD8 || prevByte != 0xFF || lastByte != 0xD9)) {
-                    throw java.io.IOException("Corrupted EXIF-patched JPEG framing for $assetId")
+                if (patched) {
+                    val isValidJpeg = first0 == 0xFF && first1 == 0xD8 && prevByte == 0xFF && lastByte == 0xD9
+                    val isValidPng = first0 == 0x89 && first1 == 0x50
+                    if (!isValidJpeg && !isValidPng) {
+                        throw java.io.IOException("Corrupted EXIF-patched image framing for $assetId")
+                    }
                 }
 
                 return DownloadedFileResult(targetFile, sha1Hex, patched)

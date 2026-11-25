@@ -268,6 +268,73 @@ pub fn inject_jpeg_exif_lossless(
         pos += 2 + seg_len;
     }
 
+    let tiff = build_minimal_exif_tiff(canonical_taken_at, tz_offset_seconds)?;
+
+    let app1_payload_len = 6 + tiff.len(); // "Exif\0\0" + tiff
+    let app1_total_len = (2 + app1_payload_len) as u16;
+
+    let mut out = Vec::with_capacity(jpeg_bytes.len() + 2 + app1_total_len as usize);
+    out.extend_from_slice(&jpeg_bytes[0..2]); // SOI FF D8
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&app1_total_len.to_be_bytes());
+    out.extend_from_slice(b"Exif\0\0");
+    out.extend_from_slice(&tiff);
+    out.extend_from_slice(&jpeg_bytes[2..]);
+    Some(out)
+}
+
+/// Losslessly inject a standard PNG `eXIf` chunk (PNG Extensions 1.5.0 / EXIF 2.31) containing
+/// DateTimeOriginal, DateTimeDigitized, and OffsetTimeOriginal immediately after `IHDR` without
+/// re-encoding pixel data. Returns `None` if input is not a valid PNG or already has an `eXIf` chunk.
+pub fn inject_png_exif_lossless(
+    png_bytes: &[u8],
+    canonical_taken_at: i64,
+    tz_offset_seconds: i32,
+) -> Option<Vec<u8>> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png_bytes.len() < 33 || &png_bytes[0..8] != PNG_SIG {
+        return None;
+    }
+
+    let mut pos = 8usize;
+    let mut ihdr_end: Option<usize> = None;
+    while pos + 12 <= png_bytes.len() {
+        let len = u32::from_be_bytes([
+            png_bytes[pos],
+            png_bytes[pos + 1],
+            png_bytes[pos + 2],
+            png_bytes[pos + 3],
+        ]) as usize;
+        let chunk_type = &png_bytes[pos + 4..pos + 8];
+        let next = pos.checked_add(12)?.checked_add(len)?;
+        if next > png_bytes.len() {
+            return None;
+        }
+        if chunk_type == b"IHDR" && ihdr_end.is_none() {
+            ihdr_end = Some(next);
+        } else if chunk_type == b"eXIf" {
+            return None; // Already has PNG eXIf chunk
+        } else if chunk_type == b"IEND" {
+            break;
+        }
+        pos = next;
+    }
+
+    let insert_at = ihdr_end?;
+    let tiff = build_minimal_exif_tiff(canonical_taken_at, tz_offset_seconds)?;
+    let crc = crc32_ieee(&[b"eXIf".as_slice(), tiff.as_slice()]);
+
+    let mut out = Vec::with_capacity(png_bytes.len() + 12 + tiff.len());
+    out.extend_from_slice(&png_bytes[..insert_at]);
+    out.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+    out.extend_from_slice(b"eXIf");
+    out.extend_from_slice(&tiff);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&png_bytes[insert_at..]);
+    Some(out)
+}
+
+fn build_minimal_exif_tiff(canonical_taken_at: i64, tz_offset_seconds: i32) -> Option<Vec<u8>> {
     let offset = FixedOffset::east_opt(tz_offset_seconds)?;
     let dt = DateTime::<Utc>::from_timestamp(canonical_taken_at, 0)?.with_timezone(&offset);
     let dt_str = format!("{}\0", dt.format("%Y:%m:%d %H:%M:%S")); // 20 bytes
@@ -327,18 +394,21 @@ pub fn inject_jpeg_exif_lossless(
     tiff.extend_from_slice(dt_str.as_bytes());
     tiff.extend_from_slice(dt_str.as_bytes());
     tiff.extend_from_slice(tz_str.as_bytes());
+    Some(tiff)
+}
 
-    let app1_payload_len = 6 + tiff.len(); // "Exif\0\0" + tiff
-    let app1_total_len = (2 + app1_payload_len) as u16;
-
-    let mut out = Vec::with_capacity(jpeg_bytes.len() + 2 + app1_total_len as usize);
-    out.extend_from_slice(&jpeg_bytes[0..2]); // SOI FF D8
-    out.extend_from_slice(&[0xFF, 0xE1]);
-    out.extend_from_slice(&app1_total_len.to_be_bytes());
-    out.extend_from_slice(b"Exif\0\0");
-    out.extend_from_slice(&tiff);
-    out.extend_from_slice(&jpeg_bytes[2..]);
-    Some(out)
+fn crc32_ieee(slices: &[&[u8]]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for slice in slices {
+        for &b in *slice {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            }
+        }
+    }
+    !crc
 }
 
 #[cfg(test)]
@@ -396,6 +466,52 @@ mod tests {
 
         // Re-injecting on an already-EXIF JPEG returns None
         assert!(inject_jpeg_exif_lossless(&patched, target_epoch, 28800).is_none());
+    }
+
+    #[test]
+    fn test_lossless_png_exif_injection_roundtrip() {
+        // Minimal valid PNG skeleton (Signature + 13-byte IHDR + 0-byte IEND)
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let ihdr_data: [u8; 13] = [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0];
+        png.extend_from_slice(&(ihdr_data.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&ihdr_data);
+        png.extend_from_slice(&crc32_ieee(&[b"IHDR", &ihdr_data]).to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&crc32_ieee(&[b"IEND"]).to_be_bytes());
+
+        let target_epoch = FixedOffset::east_opt(28800)
+            .unwrap()
+            .with_ymd_and_hms(2025, 8, 15, 19, 22, 10)
+            .unwrap()
+            .timestamp();
+
+        let patched = inject_png_exif_lossless(&png, target_epoch, 28800)
+            .expect("should inject PNG eXIf chunk");
+
+        let mut cursor = Cursor::new(&patched);
+        let exif = Reader::new()
+            .read_from_container(&mut cursor)
+            .expect("kamadak-exif should parse injected PNG eXIf chunk");
+
+        let dto = exif
+            .get_field(Tag::DateTimeOriginal, In::PRIMARY)
+            .unwrap()
+            .display_value()
+            .to_string();
+        assert!(dto.contains("2025-08-15 19:22:10") || dto.contains("2025:08:15 19:22:10"));
+
+        let tz = exif
+            .get_field(Tag::OffsetTimeOriginal, In::PRIMARY)
+            .unwrap()
+            .display_value()
+            .to_string();
+        assert!(tz.contains("+08:00"));
+
+        // Re-injecting on a PNG that already has eXIf returns None
+        assert!(inject_png_exif_lossless(&patched, target_epoch, 28800).is_none());
     }
 
     #[test]
