@@ -1,212 +1,688 @@
 package com.immichmeshsync.android
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
-data class SyncConfig(
-    val serverUrl: String,
-    val token: String,
-    val deviceId: String,
-    val deviceName: String,
-    val patchExifForNonExifJpeg: Boolean = true,
+enum class SyncRunState(val label: String) {
+    IDLE("待机"),
+    SCANNING("扫描中"),
+    RUNNING("同步中"),
+    PAUSING("正在暂停"),
+    PAUSED("已暂停"),
+    COMPLETED("已完成"),
+    CANCELLED("已停止"),
+    FAILED("出错"),
+}
+
+data class SyncOptions(
+    val enableUpload: Boolean = true,
+    val enablePull: Boolean = true,
+    val enableArchiveDeletes: Boolean = true,
 )
+
+data class SyncPlan(
+    val localItems: List<LocalMediaItem>,
+    val localById: Map<String, LocalMediaItem>,
+    val availableStorageBytes: Long,
+    val manifest: ManifestResponse,
+    val uploadCandidates: List<LocalMediaItem>,
+    val uploadCandidateBytes: Long,
+    val pullPreviewItems: List<PullAssetItemDto>,
+    val scannedAtMillis: Long = System.currentTimeMillis(),
+)
+
+data class FailedSyncItem(
+    val direction: String,
+    val filename: String,
+    val error: String,
+)
+
+data class SyncProgress(
+    val runState: SyncRunState = SyncRunState.IDLE,
+    val phase: String = "就绪",
+    val current: Int = 0,
+    val total: Int = 0,
+    val bytesTransferred: Long = 0L,
+    val speedBytesPerSec: Double = 0.0,
+    val uploadedCount: Int = 0,
+    val linkedCount: Int = 0,
+    val pulledCount: Int = 0,
+    val archivedCount: Int = 0,
+    val failedItems: List<FailedSyncItem> = emptyList(),
+)
+
+class SyncController {
+    private val _paused = MutableStateFlow(false)
+    private val cancelled = AtomicBoolean(false)
+
+    val isPaused: StateFlow<Boolean> = _paused.asStateFlow()
+
+    fun reset() {
+        cancelled.set(false)
+        _paused.value = false
+    }
+
+    fun pause() {
+        _paused.value = true
+    }
+
+    fun resume() {
+        _paused.value = false
+    }
+
+    fun cancel() {
+        cancelled.set(true)
+        _paused.value = false
+    }
+
+    fun isCancelled(): Boolean = cancelled.get()
+
+    suspend fun checkPauseOrCancel(
+        onEnterPause: (suspend () -> Unit)? = null,
+        onResume: (() -> Unit)? = null,
+    ) {
+        if (cancelled.get()) throw CancellationException("用户已停止同步")
+        if (_paused.value) {
+            onEnterPause?.invoke()
+            _paused.first { !it || cancelled.get() }
+            if (cancelled.get()) throw CancellationException("用户已停止同步")
+            onResume?.invoke()
+        }
+    }
+}
 
 class SyncRunner(
     private val context: Context,
     private val gallery: GalleryRepository,
 ) {
+    private val _progress = MutableStateFlow(SyncProgress())
+    val progress: StateFlow<SyncProgress> = _progress.asStateFlow()
+
+    val controller = SyncController()
+
+    private class SpeedTracker(
+        private val onUpdate: (totalBytes: Long, speedBps: Double) -> Unit,
+    ) {
+        private val totalBytes = AtomicLong(0L)
+        private val windowBytes = AtomicLong(0L)
+        private val lastSampleMs = AtomicLong(System.currentTimeMillis())
+
+        fun add(delta: Long) {
+            val total = totalBytes.addAndGet(delta)
+            windowBytes.addAndGet(delta)
+            val now = System.currentTimeMillis()
+            val prev = lastSampleMs.get()
+            val elapsedMs = now - prev
+            if (elapsedMs >= 500L && lastSampleMs.compareAndSet(prev, now)) {
+                val wb = windowBytes.getAndSet(0L)
+                val speed = wb * 1000.0 / elapsedMs.toDouble()
+                onUpdate(total, speed)
+            }
+        }
+
+        fun resetSpeed() {
+            windowBytes.set(0L)
+            lastSampleMs.set(System.currentTimeMillis())
+            onUpdate(totalBytes.get(), 0.0)
+        }
+    }
+
+    private suspend fun <T> withRetry(
+        maxRetries: Int,
+        label: String,
+        onLog: (String) -> Unit,
+        block: suspend () -> T,
+    ): T {
+        var attempt = 0
+        while (true) {
+            controller.checkPauseOrCancel()
+            try {
+                return block()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (attempt >= maxRetries) throw t
+                attempt++
+                val backoffMs = when (attempt) {
+                    1 -> 1000L
+                    2 -> 3000L
+                    else -> 6000L
+                }
+                onLog("⚠️ $label 失败（第 $attempt/$maxRetries 次重试，${backoffMs / 1000}s 后）：${t.message}")
+                delay(backoffMs)
+            }
+        }
+    }
+
     /**
-     * Executes full foreground mirror sync:
-     * 1. Register device & scan lightweight MediaStore manifest
-     * 2. Submit Gzip manifest -> handle deletion circuit breaker via [onConfirmDeletes]
-     * 3. Hash new items in batches -> deduplicate/link -> two-lane upload missing items
-     * 4. Full ascending pull loop (parallel download to cache -> serial ASC write -> ack-pulled)
+     * Read-only dry-run scan: registers device, scans local gallery, computes manifest diff,
+     * and previews the first 30 missing pull assets without modifying anything.
      */
-    suspend fun runFullSync(
-        cfg: SyncConfig,
+    suspend fun scanAndPreview(
+        settings: SyncSettings,
+        onLog: (String) -> Unit,
+    ): SyncPlan = withContext(Dispatchers.IO) {
+        controller.reset()
+        _progress.value = SyncProgress(
+            runState = SyncRunState.SCANNING,
+            phase = "正在扫描本机相册并生成预览...",
+        )
+
+        val api = CoordinatorApi(
+            baseUrl = settings.serverUrl.trim(),
+            token = settings.syncToken.trim(),
+            maxConcurrency = settings.maxNetworkConcurrency,
+        )
+
+        try {
+            onLog("🔍 注册设备并连接协调服务...")
+            api.registerDevice(
+                RegisterDeviceRequest(
+                    deviceId = settings.deviceId,
+                    platform = "android",
+                    deviceName = settings.deviceName.trim(),
+                )
+            )
+
+            onLog("🔍 扫描本机相册轻量清单...")
+            val localItems = gallery.scanAllMedia()
+            val localById = localItems.associateBy { it.localId }
+            val availBytes = gallery.availableStorageBytes()
+            onLog("扫描完成：本机 ${localItems.size} 项，可用空间 ${formatBytes(availBytes)}")
+
+            val manifest = api.submitManifestGzip(
+                ManifestRequest(
+                    deviceId = settings.deviceId,
+                    availableStorageBytes = availBytes,
+                    items = localItems.map {
+                        ManifestItemDto(
+                            localId = it.localId,
+                            fileSize = it.fileSize,
+                            modifiedAt = it.modifiedAtSeconds,
+                            takenAt = it.takenAtSeconds,
+                        )
+                    },
+                )
+            )
+
+            val uploadCandidates = manifest.needHashLocalIds.mapNotNull { localById[it] }
+            val uploadBytes = uploadCandidates.sumOf { it.fileSize }
+
+            val pullPreview = if (manifest.pullSummary.missingCount > 0) {
+                api.pullBatch(settings.deviceId, limit = 30).items
+            } else {
+                emptyList()
+            }
+
+            val plan = SyncPlan(
+                localItems = localItems,
+                localById = localById,
+                availableStorageBytes = availBytes,
+                manifest = manifest,
+                uploadCandidates = uploadCandidates,
+                uploadCandidateBytes = uploadBytes,
+                pullPreviewItems = pullPreview,
+            )
+
+            onLog(
+                "📋 预览就绪：待查重/上传 ${uploadCandidates.size} 项（${formatBytes(uploadBytes)}），" +
+                    "待拉取 ${manifest.pullSummary.missingCount} 项（${formatBytes(manifest.pullSummary.missingTotalBytes)}），" +
+                    "本机已删 ${manifest.deletedCandidates.size} 项"
+            )
+            _progress.value = SyncProgress(
+                runState = SyncRunState.IDLE,
+                phase = "预览已就绪，请确认后开始同步",
+            )
+            plan
+        } catch (t: Throwable) {
+            _progress.update {
+                it.copy(
+                    runState = SyncRunState.FAILED,
+                    phase = "扫描失败：${t.message}",
+                )
+            }
+            throw t
+        }
+    }
+
+    /**
+     * Executes sync using either a precomputed [existingPlan] or a fresh scan, honoring
+     * user-selected [options], concurrency [settings], pause/resume [controller],
+     * per-file retries, download integrity verification, and frequent ack checkpoints.
+     */
+    suspend fun executeSync(
+        settings: SyncSettings,
+        options: SyncOptions,
+        existingPlan: SyncPlan?,
         onLog: (String) -> Unit,
         onConfirmDeletes: suspend (candidates: List<DeletedCandidateDto>, reason: String?) -> Boolean,
     ) = withContext(Dispatchers.IO) {
-        val api = CoordinatorApi(cfg.serverUrl, cfg.token)
+        val plan = existingPlan ?: scanAndPreview(settings, onLog)
+        controller.reset()
 
-        onLog("1/5 注册设备并连接协调服务...")
-        val reg = api.registerDevice(
-            RegisterDeviceRequest(
-                deviceId = cfg.deviceId,
-                platform = "android",
-                deviceName = cfg.deviceName,
-            )
+        val api = CoordinatorApi(
+            baseUrl = settings.serverUrl.trim(),
+            token = settings.syncToken.trim(),
+            maxConcurrency = settings.maxNetworkConcurrency,
         )
+        val failedList = Collections.synchronizedList(mutableListOf<FailedSyncItem>())
+        val uploadedCounter = AtomicInteger(0)
+        val linkedCounter = AtomicInteger(0)
+        val pulledCounter = AtomicInteger(0)
+        val archivedCounter = AtomicInteger(0)
 
-        onLog("2/5 扫描本机相册轻量清单...")
-        val localItems = gallery.scanAllMedia()
-        val localById = localItems.associateBy { it.localId }
-        val availBytes = gallery.availableStorageBytes()
-        onLog("扫描完成：共 ${localItems.size} 项，可用空间 ${availBytes / (1024 * 1024 * 1024)} GB")
+        val speedTracker = SpeedTracker { totalBytes, speedBps ->
+            _progress.update {
+                it.copy(bytesTransferred = totalBytes, speedBytesPerSec = speedBps)
+            }
+        }
 
-        val manifestResp = api.submitManifestGzip(
-            ManifestRequest(
-                deviceId = cfg.deviceId,
-                availableStorageBytes = availBytes,
-                items = localItems.map {
-                    ManifestItemDto(
-                        localId = it.localId,
-                        fileSize = it.fileSize,
-                        modifiedAt = it.modifiedAtSeconds,
-                        takenAt = it.takenAtSeconds,
-                    )
+        fun updateProgress(phase: String, current: Int, total: Int, state: SyncRunState = SyncRunState.RUNNING) {
+            _progress.update {
+                it.copy(
+                    runState = state,
+                    phase = phase,
+                    current = current,
+                    total = total,
+                    uploadedCount = uploadedCounter.get(),
+                    linkedCount = linkedCounter.get(),
+                    pulledCount = pulledCounter.get(),
+                    archivedCount = archivedCounter.get(),
+                    failedItems = failedList.toList(),
+                )
+            }
+        }
+
+        suspend fun gate(phaseBefore: String, current: Int, total: Int, onPauseFlush: (suspend () -> Unit)? = null) {
+            controller.checkPauseOrCancel(
+                onEnterPause = {
+                    speedTracker.resetSpeed()
+                    onPauseFlush?.invoke()
+                    onLog("⏸️ 同步已暂停，进度已安全保存")
+                    updateProgress("已暂停（点击继续恢复）", current, total, SyncRunState.PAUSED)
+                },
+                onResume = {
+                    onLog("▶️ 同步已继续")
+                    updateProgress(phaseBefore, current, total, SyncRunState.RUNNING)
                 },
             )
-        )
-
-        if (manifestResp.restoredFromRetentionCount > 0) {
-            onLog("检测到 ${manifestResp.restoredFromRetentionCount} 张照片已在 Immich Web 恢复")
         }
 
-        // Handle local deletions -> Immich retention archive (with circuit breaker!)
-        if (manifestResp.deletedCandidates.isNotEmpty()) {
-            val proceed = if (manifestResp.requiresDeleteConfirm) {
-                onLog("⚠️ 触发删除熔断，等待用户确认 (${manifestResp.deletedCandidates.size} 张)")
-                onConfirmDeletes(manifestResp.deletedCandidates, manifestResp.deleteConfirmReason)
-            } else {
-                true
+        try {
+            updateProgress("准备同步...", 0, 0, SyncRunState.RUNNING)
+
+            if (plan.manifest.restoredFromRetentionCount > 0) {
+                onLog("♻️ 检测到 ${plan.manifest.restoredFromRetentionCount} 张照片已在 Immich Web 恢复")
             }
-            if (proceed) {
-                val res = api.confirmDeletes(
-                    cfg.deviceId,
-                    manifestResp.deletedCandidates.map { it.localId },
-                )
-                onLog("已将 ${res.archivedCount} 张本地删除照片移入 Immich 留存相册")
-            } else {
-                onLog("已跳过本次删除归档确认")
-            }
-        }
 
-        if (manifestResp.pendingLocalCleanup.isNotEmpty()) {
-            onLog("提示：有 ${manifestResp.pendingLocalCleanup.size} 张本机照片已在其他设备移入留存区")
-        }
-
-        // 3. Batch SHA-1 hashing + dedup link + two-lane upload
-        val needHash = manifestResp.needHashLocalIds.mapNotNull { localById[it] }
-        if (needHash.isNotEmpty()) {
-            onLog("3/5 正在对 ${needHash.size} 个新增/变更文件计算流式 SHA-1 并查重...")
-            val toUpload = mutableListOf<LocalMediaItem>()
-            for (chunk in needHash.chunked(500)) {
-                val hashItems = chunk.map { item ->
-                    val sha1 = gallery.computeSha1Hex(item.contentUri)
-                    HashCheckItemDto(
-                        localId = item.localId,
-                        sha1 = sha1,
-                        fileSize = item.fileSize,
-                        modifiedAt = item.modifiedAtSeconds,
-                    )
+            // 1. Archive confirmed local deletions (with deletion circuit breaker)
+            if (options.enableArchiveDeletes && plan.manifest.deletedCandidates.isNotEmpty()) {
+                gate("处理删除留存", 0, plan.manifest.deletedCandidates.size)
+                val proceed = if (plan.manifest.requiresDeleteConfirm) {
+                    onLog("⚠️ 触发删除熔断（${plan.manifest.deletedCandidates.size} 张），等待确认...")
+                    onConfirmDeletes(plan.manifest.deletedCandidates, plan.manifest.deleteConfirmReason)
+                } else {
+                    true
                 }
-                val chk = api.checkHashes(cfg.deviceId, hashItems)
-                val missingSet = chk.missingLocalIds.toHashSet()
-                toUpload.addAll(chunk.filter { it.localId in missingSet })
+                if (proceed) {
+                    val res = withRetry(settings.maxRetries, "归档留存", onLog) {
+                        api.confirmDeletes(
+                            settings.deviceId,
+                            plan.manifest.deletedCandidates.map { it.localId },
+                        )
+                    }
+                    archivedCounter.set(res.archivedCount)
+                    onLog("📦 已将 ${res.archivedCount} 张本地删除照片移入 Immich 留存相册")
+                } else {
+                    onLog("⏭️ 已跳过本次删除归档确认")
+                }
             }
 
-            if (toUpload.isNotEmpty()) {
-                val smallFiles = toUpload.filter { it.fileSize < reg.largeFileThresholdBytes }
-                val largeFiles = toUpload.filter { it.fileSize >= reg.largeFileThresholdBytes }
-                onLog("开始双车道上传：小文件 ${smallFiles.size} 个（${reg.recommendedSmallConcurrency}并发），大视频 ${largeFiles.size} 个（单并发）")
+            if (plan.manifest.pendingLocalCleanup.isNotEmpty()) {
+                onLog("ℹ️ 提示：有 ${plan.manifest.pendingLocalCleanup.size} 张本机照片已在其他设备移入留存区")
+            }
 
-                val smallSem = Semaphore(reg.recommendedSmallConcurrency.coerceAtLeast(1))
-                coroutineScope {
-                    smallFiles.map { item ->
-                        async {
-                            smallSem.withPermit {
-                                api.uploadStreaming(context.contentResolver, cfg.deviceId, item)
+            // 2. Multi-threaded SHA-1 + dedup link + high-concurrency two-lane upload
+            if (options.enableUpload && plan.uploadCandidates.isNotEmpty()) {
+                val needHash = plan.uploadCandidates
+                val hashTotal = needHash.size
+                val hashedDone = AtomicInteger(0)
+                val hashSem = Semaphore(settings.hashConcurrency.coerceIn(2, 12))
+                onLog("⚡ 使用 ${settings.hashConcurrency} 线程计算 ${hashTotal} 项流式 SHA-1 并查重...")
+                updateProgress("多线程计算 SHA-1（${settings.hashConcurrency}线程）", 0, hashTotal)
+
+                val toUpload = mutableListOf<LocalMediaItem>()
+                for (chunk in needHash.chunked(200)) {
+                    gate("多线程计算 SHA-1", hashedDone.get(), hashTotal)
+
+                    val hashResults = coroutineScope {
+                        chunk.map { item ->
+                            async(Dispatchers.IO) {
+                                hashSem.withPermit {
+                                    gate("多线程计算 SHA-1", hashedDone.get(), hashTotal)
+                                    try {
+                                        val sha1 = gallery.computeSha1Hex(item.contentUri)
+                                        val done = hashedDone.incrementAndGet()
+                                        if (done % 10 == 0 || done == hashTotal) {
+                                            updateProgress("多线程计算 SHA-1", done, hashTotal)
+                                        }
+                                        item to HashCheckItemDto(
+                                            localId = item.localId,
+                                            sha1 = sha1,
+                                            fileSize = item.fileSize,
+                                            modifiedAt = item.modifiedAtSeconds,
+                                        )
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (t: Throwable) {
+                                        failedList.add(FailedSyncItem("哈希", item.displayName, t.message ?: "读取失败"))
+                                        hashedDone.incrementAndGet()
+                                        null
+                                    }
+                                }
+                            }
+                        }.awaitAll().filterNotNull()
+                    }
+
+                    if (hashResults.isNotEmpty()) {
+                        val chk = withRetry(settings.maxRetries, "批量哈希查重", onLog) {
+                            api.checkHashes(settings.deviceId, hashResults.map { it.second })
+                        }
+                        val missingSet = chk.missingLocalIds.toHashSet()
+                        val linkedInChunk = hashResults.size - missingSet.size
+                        if (linkedInChunk > 0) {
+                            linkedCounter.addAndGet(linkedInChunk)
+                        }
+                        for ((item, _) in hashResults) {
+                            if (item.localId in missingSet) {
+                                toUpload.add(item)
                             }
                         }
-                    }.awaitAll()
+                    }
                 }
-                for (big in largeFiles) {
-                    onLog("上传大文件：${big.displayName} (${big.fileSize / (1024 * 1024)} MB)")
-                    api.uploadStreaming(context.contentResolver, cfg.deviceId, big)
+
+                if (toUpload.isNotEmpty()) {
+                    val threshold = settings.largeFileThresholdBytes
+                    val smallFiles = toUpload.filter { it.fileSize < threshold }
+                    val largeFiles = toUpload.filter { it.fileSize >= threshold }
+                    val uploadTotal = toUpload.size
+                    val uploadDone = AtomicInteger(0)
+
+                    onLog(
+                        "🚀 开始高并发双车道上传：小文件 ${smallFiles.size} 个（${settings.smallUploadConcurrency}并发），" +
+                            "大视频 ${largeFiles.size} 个（${settings.largeUploadConcurrency}并发），" +
+                            "已秒传关联 ${linkedCounter.get()} 个"
+                    )
+                    updateProgress("并发上传中", 0, uploadTotal)
+
+                    val smallSem = Semaphore(settings.smallUploadConcurrency.coerceIn(2, 16))
+                    val largeSem = Semaphore(settings.largeUploadConcurrency.coerceIn(1, 4))
+
+                    coroutineScope {
+                        val smallJobs = smallFiles.map { item ->
+                            async(Dispatchers.IO) {
+                                smallSem.withPermit {
+                                    gate("并发上传中", uploadDone.get(), uploadTotal)
+                                    try {
+                                        withRetry(settings.maxRetries, "上传 ${item.displayName}", onLog) {
+                                            api.uploadStreaming(
+                                                resolver = context.contentResolver,
+                                                deviceId = settings.deviceId,
+                                                item = item,
+                                                onBytesTransferred = { speedTracker.add(it) },
+                                            )
+                                        }
+                                        uploadedCounter.incrementAndGet()
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (t: Throwable) {
+                                        failedList.add(FailedSyncItem("上传", item.displayName, t.message ?: "上传失败"))
+                                        onLog("❌ 上传失败（已跳过）：${item.displayName} - ${t.message}")
+                                    } finally {
+                                        val done = uploadDone.incrementAndGet()
+                                        updateProgress("并发上传中", done, uploadTotal)
+                                    }
+                                }
+                            }
+                        }
+
+                        val largeJobs = largeFiles.map { big ->
+                            async(Dispatchers.IO) {
+                                largeSem.withPermit {
+                                    gate("上传大视频", uploadDone.get(), uploadTotal)
+                                    onLog("🎬 上传大文件：${big.displayName}（${formatBytes(big.fileSize)}）")
+                                    try {
+                                        withRetry(settings.maxRetries, "上传 ${big.displayName}", onLog) {
+                                            api.uploadStreaming(
+                                                resolver = context.contentResolver,
+                                                deviceId = settings.deviceId,
+                                                item = big,
+                                                onBytesTransferred = { speedTracker.add(it) },
+                                            )
+                                        }
+                                        uploadedCounter.incrementAndGet()
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (t: Throwable) {
+                                        failedList.add(FailedSyncItem("上传", big.displayName, t.message ?: "上传失败"))
+                                        onLog("❌ 大文件上传失败（已跳过）：${big.displayName} - ${t.message}")
+                                    } finally {
+                                        val done = uploadDone.incrementAndGet()
+                                        updateProgress("并发上传中", done, uploadTotal)
+                                    }
+                                }
+                            }
+                        }
+
+                        (smallJobs + largeJobs).awaitAll()
+                    }
+                    onLog("✅ 上传阶段完成：成功 ${uploadedCounter.get()}，秒传 ${linkedCounter.get()}")
+                } else {
+                    onLog("⚡ 全部 ${linkedCounter.get()} 个新增文件均已秒传关联到 Immich 现有资产")
                 }
-                onLog("上传阶段完成")
+            } else if (!options.enableUpload) {
+                onLog("⏭️ 已按选择跳过上传阶段")
             } else {
-                onLog("全部新增文件均已秒传关联到 Immich 现有资产")
+                onLog("✓ 无新增文件需要上传")
             }
-        } else {
-            onLog("3/5 无新增文件需要上传")
-        }
 
-        // 4. Check storage before full ascending pull
-        if (!manifestResp.pullSummary.storageSufficient) {
-            val needGb = manifestResp.pullSummary.missingTotalBytes / (1024 * 1024 * 1024)
-            onLog("❌ 本机剩余空间不足！待拉取 ${manifestResp.pullSummary.missingCount} 项（约 $needGb GB），已停止拉取")
-            return@withContext
-        }
+            // 3. Pipelined Concurrent Download + Strictly Ordered ASC Write + Frequent Ack Checkpoints
+            if (options.enablePull) {
+                if (!plan.manifest.pullSummary.storageSufficient) {
+                    onLog(
+                        "❌ 本机剩余空间不足！待拉取 ${plan.manifest.pullSummary.missingCount} 项" +
+                            "（约 ${formatBytes(plan.manifest.pullSummary.missingTotalBytes)}），已停止拉取"
+                    )
+                } else {
+                    val pullTotal = plan.manifest.pullSummary.missingCount.toInt().coerceAtLeast(0)
+                    onLog(
+                        "⬇️ 开始流水线升序拉取（预计 $pullTotal 项，${settings.downloadConcurrency} 并发下载 + 完整性校验 + 每 10 项断点确认）..."
+                    )
+                    updateProgress("流水线拉取中", 0, pullTotal)
 
-        onLog("4/5 开始按拍摄时间升序全量拉取（预计 ${manifestResp.pullSummary.missingCount} 项）...")
-        val dlDir = File(context.cacheDir, "pull_tmp").apply { mkdirs() }
-        val dlSem = Semaphore(4)
-        var totalPulled = 0
+                    val dlDir = File(context.cacheDir, "pull_tmp").apply { mkdirs() }
+                    // Clean up any leftover .tmp files from prior crash/kill
+                    dlDir.listFiles()?.forEach { it.delete() }
 
-        while (true) {
-            val batch = api.pullBatch(cfg.deviceId, limit = 100)
-            if (batch.items.isEmpty()) break
+                    val dlSem = Semaphore(settings.downloadConcurrency.coerceIn(2, 16))
+                    var cursorTakenAt: Long? = null
+                    var cursorAssetId: String? = null
+                    val ackBuffer = mutableListOf<AckPulledItemDto>()
+                    var lastAckedTakenAt: Long? = null
+                    var lastAckedAssetId: String? = null
 
-            // Concurrent download to cache
-            val downloaded = coroutineScope {
-                batch.items.map { asset ->
-                    async {
-                        dlSem.withPermit {
-                            val tmpFile = File(dlDir, "${asset.immichAssetId}.tmp")
-                            val dl = api.downloadToTempFile(
-                                assetId = asset.immichAssetId,
-                                patchExif = cfg.patchExifForNonExifJpeg,
-                                targetFile = tmpFile,
-                            )
-                            asset to dl
+                    suspend fun flushAckBuffer() {
+                        if (ackBuffer.isEmpty()) return
+                        val toSend = ackBuffer.toList()
+                        val ts = lastAckedTakenAt
+                        val aid = lastAckedAssetId
+                        withContext(NonCancellable) {
+                            try {
+                                api.ackPulled(
+                                    AckPulledRequest(
+                                        deviceId = settings.deviceId,
+                                        items = toSend,
+                                        cursorTakenAt = ts,
+                                        cursorAssetId = aid,
+                                    )
+                                )
+                                ackBuffer.clear()
+                            } catch (t: Throwable) {
+                                onLog("⚠️ 确认断点上报失败（下次同步会自动去重关联）：${t.message}")
+                            }
                         }
                     }
-                }.awaitAll()
-            }
 
-            // Strictly serial ASC insertion into MediaStore (preserves gallery order)
-            val ackItems = mutableListOf<AckPulledItemDto>()
-            for ((asset, dl) in downloaded) {
-                try {
-                    val newLocalId = gallery.insertPulledAsset(asset, dl.file)
-                    ackItems.add(
-                        AckPulledItemDto(
-                            immichAssetId = asset.immichAssetId,
-                            localId = newLocalId,
-                            localSha1 = dl.sha1Hex,
-                            fileSize = dl.file.length(),
-                            modifiedAt = asset.canonicalTakenAt,
-                            exifPatched = dl.exifPatched,
-                        )
-                    )
-                } finally {
-                    dl.file.delete()
+                    try {
+                        while (true) {
+                            gate("流水线拉取中", pulledCounter.get(), pullTotal) { flushAckBuffer() }
+
+                            val batch = withRetry(settings.maxRetries, "获取拉取批次", onLog) {
+                                api.pullBatch(
+                                    deviceId = settings.deviceId,
+                                    limit = settings.pullBatchSize,
+                                    cursorTakenAt = cursorTakenAt,
+                                    cursorAssetId = cursorAssetId,
+                                )
+                            }
+                            if (batch.items.isEmpty()) break
+
+                            // Pipeline: launch all downloads in this batch concurrently,
+                            // while awaiting and writing them to MediaStore strictly in ASC index order!
+                            coroutineScope {
+                                val deferreds = batch.items.map { asset ->
+                                    async(Dispatchers.IO) {
+                                        dlSem.withPermit {
+                                            controller.checkPauseOrCancel()
+                                            val tmpFile = File(dlDir, "${asset.immichAssetId}.tmp")
+                                            val result = runCatching {
+                                                withRetry(settings.maxRetries, "下载 ${asset.originalFilename}", onLog) {
+                                                    api.downloadToTempFile(
+                                                        assetId = asset.immichAssetId,
+                                                        patchExif = settings.patchExifForNonExifJpeg,
+                                                        targetFile = tmpFile,
+                                                        expectedRawSha1 = asset.rawSha1,
+                                                        onBytesTransferred = { speedTracker.add(it) },
+                                                    )
+                                                }
+                                            }
+                                            asset to result
+                                        }
+                                    }
+                                }
+
+                                for (def in deferreds) {
+                                    gate("流水线拉取中", pulledCounter.get(), pullTotal) { flushAckBuffer() }
+
+                                    val (asset, dlResult) = def.await()
+                                    val dl = dlResult.getOrNull()
+                                    if (dl == null) {
+                                        val err = dlResult.exceptionOrNull()
+                                        if (err is CancellationException) throw err
+                                        failedList.add(
+                                            FailedSyncItem("拉取", asset.originalFilename, err?.message ?: "下载/校验失败")
+                                        )
+                                        onLog("❌ 拉取跳过（已防坏图落盘）：${asset.originalFilename} - ${err?.message}")
+                                        continue
+                                    }
+
+                                    try {
+                                        val newLocalId = gallery.insertPulledAsset(asset, dl.file)
+                                        ackBuffer.add(
+                                            AckPulledItemDto(
+                                                immichAssetId = asset.immichAssetId,
+                                                localId = newLocalId,
+                                                localSha1 = dl.sha1Hex,
+                                                fileSize = dl.file.length(),
+                                                modifiedAt = asset.canonicalTakenAt,
+                                                exifPatched = dl.exifPatched,
+                                            )
+                                        )
+                                        lastAckedTakenAt = asset.canonicalTakenAt
+                                        lastAckedAssetId = asset.immichAssetId
+
+                                        val pulledNow = pulledCounter.incrementAndGet()
+                                        updateProgress("流水线拉取中", pulledNow, maxOf(pullTotal, pulledNow))
+
+                                        if (ackBuffer.size >= 10) {
+                                            flushAckBuffer()
+                                        }
+                                    } catch (t: Throwable) {
+                                        failedList.add(
+                                            FailedSyncItem("写盘", asset.originalFilename, t.message ?: "写入相册失败")
+                                        )
+                                        onLog("❌ 写入相册失败：${asset.originalFilename} - ${t.message}")
+                                    } finally {
+                                        dl.file.delete()
+                                    }
+                                }
+                            }
+
+                            flushAckBuffer()
+                            cursorTakenAt = batch.nextCursorTakenAt
+                            cursorAssetId = batch.nextCursorAssetId
+                            onLog("✓ 已按拍摄时间升序安全落盘并确认：${pulledCounter.get()} 项")
+
+                            if (!batch.hasMore) break
+                        }
+                    } finally {
+                        flushAckBuffer()
+                        dlDir.listFiles()?.forEach { it.delete() }
+                    }
                 }
+            } else {
+                onLog("⏭️ 已按选择跳过拉取阶段")
             }
 
-            api.ackPulled(
-                AckPulledRequest(
-                    deviceId = cfg.deviceId,
-                    items = ackItems,
-                    cursorTakenAt = batch.nextCursorTakenAt,
-                    cursorAssetId = batch.nextCursorAssetId,
-                )
-            )
-            totalPulled += ackItems.size
-            onLog("已按时间顺序落盘并确认：$totalPulled 项")
-
-            if (!batch.hasMore) break
+            speedTracker.resetSpeed()
+            val failCount = failedList.size
+            val summary = "🎉 同步完成！上传 ${uploadedCounter.get()} / 秒传 ${linkedCounter.get()} / 拉取 ${pulledCounter.get()} / 留存 ${archivedCounter.get()}" +
+                if (failCount > 0) " / 失败 $failCount（已跳过保护）" else ""
+            onLog(summary)
+            updateProgress(summary, pulledCounter.get() + uploadedCounter.get(), pulledCounter.get() + uploadedCounter.get(), SyncRunState.COMPLETED)
+        } catch (ce: CancellationException) {
+            speedTracker.resetSpeed()
+            onLog("🛑 同步已手动停止（已落盘项均已安全确认）")
+            updateProgress("已停止（已完成项已安全保存）", _progress.value.current, _progress.value.total, SyncRunState.CANCELLED)
+        } catch (t: Throwable) {
+            speedTracker.resetSpeed()
+            onLog("❌ 同步出错：${t.message}")
+            updateProgress("同步出错：${t.message}", _progress.value.current, _progress.value.total, SyncRunState.FAILED)
         }
-
-        onLog("5/5 同步全部完成！本次拉取 $totalPulled 项")
     }
+}
+
+fun formatBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return "%.1f KB".format(kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return "%.1f MB".format(mb)
+    val gb = mb / 1024.0
+    return "%.2f GB".format(gb)
+}
+
+fun formatSpeed(bytesPerSec: Double): String {
+    if (bytesPerSec <= 1.0) return "0 MB/s"
+    val mb = bytesPerSec / (1024.0 * 1024.0)
+    return if (mb >= 1.0) "%.1f MB/s".format(mb) else "%.0f KB/s".format(bytesPerSec / 1024.0)
 }

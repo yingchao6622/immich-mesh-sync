@@ -198,6 +198,7 @@ data class DownloadedFileResult(
 class CoordinatorApi(
     baseUrl: String,
     private val token: String,
+    maxConcurrency: Int = 16,
 ) {
     private val base = baseUrl.trimEnd('/')
     private val json = Json {
@@ -206,11 +207,20 @@ class CoordinatorApi(
     }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.MINUTES)
-        .writeTimeout(10, TimeUnit.MINUTES)
-        .build()
+    private val client: OkHttpClient = run {
+        val perHost = maxOf(16, maxConcurrency * 2)
+        val dispatcher = okhttp3.Dispatcher().apply {
+            maxRequests = maxOf(64, perHost * 2)
+            maxRequestsPerHost = perHost
+        }
+        OkHttpClient.Builder()
+            .dispatcher(dispatcher)
+            .connectionPool(okhttp3.ConnectionPool(perHost, 5, TimeUnit.MINUTES))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.MINUTES)
+            .writeTimeout(10, TimeUnit.MINUTES)
+            .build()
+    }
 
     private fun authBuilder(url: String): Request.Builder =
         Request.Builder()
@@ -289,6 +299,7 @@ class CoordinatorApi(
         resolver: ContentResolver,
         deviceId: String,
         item: LocalMediaItem,
+        onBytesTransferred: ((Long) -> Unit)? = null,
     ): UploadResponse {
         val streamBody = object : RequestBody() {
             override fun contentType() = item.mimeType.toMediaType()
@@ -302,6 +313,7 @@ class CoordinatorApi(
                         val read = stream.read(buf)
                         if (read <= 0) break
                         sink.write(buf, 0, read)
+                        onBytesTransferred?.invoke(read.toLong())
                     }
                 }
             }
@@ -326,10 +338,22 @@ class CoordinatorApi(
         }
     }
 
-    fun pullBatch(deviceId: String, limit: Int = 200): PullBatchResponse {
+    fun pullBatch(
+        deviceId: String,
+        limit: Int = 200,
+        cursorTakenAt: Long? = null,
+        cursorAssetId: String? = null,
+    ): PullBatchResponse {
         val encodedId = java.net.URLEncoder.encode(deviceId, "UTF-8")
-        val url = "$base/api/v1/sync/pull-batch?device_id=$encodedId&limit=$limit"
-        val httpReq = authBuilder(url).get().build()
+        val sb = StringBuilder("$base/api/v1/sync/pull-batch?device_id=$encodedId&limit=$limit")
+        if (cursorTakenAt != null) {
+            sb.append("&cursor_taken_at=$cursorTakenAt")
+        }
+        if (!cursorAssetId.isNullOrEmpty()) {
+            val encodedAid = java.net.URLEncoder.encode(cursorAssetId, "UTF-8")
+            sb.append("&cursor_asset_id=$encodedAid")
+        }
+        val httpReq = authBuilder(sb.toString()).get().build()
         client.newCall(httpReq).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             check(resp.isSuccessful) { "pullBatch failed (${resp.code}): $text" }
@@ -337,31 +361,83 @@ class CoordinatorApi(
         }
     }
 
+    /**
+     * Streams download to [targetFile] and performs strict integrity verification before returning:
+     * 1. Verifies byte count matches HTTP Content-Length when provided.
+     * 2. Verifies SHA-1 equals [expectedRawSha1] when server did not EXIF-patch the bytes.
+     * 3. Verifies JPEG SOI (FF D8) + EOI (FF D9) markers when server EXIF-patched a JPEG.
+     */
     fun downloadToTempFile(
         assetId: String,
         patchExif: Boolean,
         targetFile: File,
+        expectedRawSha1: String? = null,
+        onBytesTransferred: ((Long) -> Unit)? = null,
     ): DownloadedFileResult {
         val url = "$base/api/v1/sync/download/$assetId?patch_exif=$patchExif"
         val httpReq = authBuilder(url).get().build()
-        client.newCall(httpReq).execute().use { resp ->
-            check(resp.isSuccessful) { "download $assetId failed (${resp.code})" }
-            val patched = resp.header("x-exif-patched").equals("true", ignoreCase = true)
-            val digest = MessageDigest.getInstance("SHA-1")
-            val bodyStream = resp.body?.byteStream() ?: error("empty download body")
-            bodyStream.use { input ->
-                FileOutputStream(targetFile).use { out ->
-                    val buf = ByteArray(256 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        digest.update(buf, 0, n)
-                        out.write(buf, 0, n)
+        try {
+            client.newCall(httpReq).execute().use { resp ->
+                check(resp.isSuccessful) { "download $assetId failed (${resp.code})" }
+                val patched = resp.header("x-exif-patched").equals("true", ignoreCase = true)
+                val body = resp.body ?: error("empty download body")
+                val expectedLen = body.contentLength()
+                val digest = MessageDigest.getInstance("SHA-1")
+                var bytesWritten = 0L
+                var first0 = -1
+                var first1 = -1
+                var prevByte = -1
+                var lastByte = -1
+
+                body.byteStream().use { input ->
+                    FileOutputStream(targetFile).use { out ->
+                        val buf = ByteArray(256 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            if (bytesWritten == 0L && n >= 1) first0 = buf[0].toInt() and 0xFF
+                            if (bytesWritten == 0L && n >= 2) first1 = buf[1].toInt() and 0xFF
+                            if (bytesWritten == 1L && first1 == -1) first1 = buf[0].toInt() and 0xFF
+                            if (n >= 2) {
+                                prevByte = buf[n - 2].toInt() and 0xFF
+                                lastByte = buf[n - 1].toInt() and 0xFF
+                            } else {
+                                prevByte = lastByte
+                                lastByte = buf[0].toInt() and 0xFF
+                            }
+                            digest.update(buf, 0, n)
+                            out.write(buf, 0, n)
+                            bytesWritten += n
+                            onBytesTransferred?.invoke(n.toLong())
+                        }
+                        out.fd.sync()
                     }
                 }
+
+                if (bytesWritten <= 0L) {
+                    throw java.io.IOException("Downloaded 0 bytes for $assetId")
+                }
+                if (expectedLen > 0L && bytesWritten != expectedLen) {
+                    throw java.io.IOException(
+                        "Truncated download for $assetId: expected $expectedLen bytes, got $bytesWritten"
+                    )
+                }
+
+                val sha1Hex = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!patched && !expectedRawSha1.isNullOrBlank() && !sha1Hex.equals(expectedRawSha1, ignoreCase = true)) {
+                    throw java.io.IOException(
+                        "SHA-1 mismatch for $assetId: expected $expectedRawSha1, got $sha1Hex"
+                    )
+                }
+                if (patched && (first0 != 0xFF || first1 != 0xD8 || prevByte != 0xFF || lastByte != 0xD9)) {
+                    throw java.io.IOException("Corrupted EXIF-patched JPEG framing for $assetId")
+                }
+
+                return DownloadedFileResult(targetFile, sha1Hex, patched)
             }
-            val sha1Hex = digest.digest().joinToString("") { "%02x".format(it) }
-            return DownloadedFileResult(targetFile, sha1Hex, patched)
+        } catch (t: Throwable) {
+            targetFile.delete()
+            throw t
         }
     }
 
