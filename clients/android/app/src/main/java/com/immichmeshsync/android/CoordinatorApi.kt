@@ -199,6 +199,23 @@ data class AckPulledResponse(
     @SerialName("last_pull_asset_id") val lastPullAssetId: String,
 )
 
+@Serializable
+data class DeviceTimestampItemDto(
+    @SerialName("local_id") val localId: String,
+    @SerialName("immich_asset_id") val immichAssetId: String,
+    @SerialName("local_sha1") val localSha1: String,
+    @SerialName("file_size") val fileSize: Long,
+    @SerialName("canonical_taken_at") val canonicalTakenAt: Long,
+    @SerialName("media_type") val mediaType: String,
+    @SerialName("mime_type") val mimeType: String,
+    @SerialName("original_filename") val originalFilename: String,
+)
+
+@Serializable
+data class DeviceTimestampsResponse(
+    val items: List<DeviceTimestampItemDto> = emptyList(),
+)
+
 data class DownloadedFileResult(
     val file: File,
     val sha1Hex: String,
@@ -497,6 +514,16 @@ class CoordinatorApi(
             val text = resp.body?.string().orEmpty()
             check(resp.isSuccessful) { "ackCleaned failed (${resp.code}): $text" }
             return Regex("\"cleaned\"\\s*:\\s*(\\d+)").find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        }
+    }
+
+    fun getDeviceTimestamps(deviceId: String): DeviceTimestampsResponse {
+        val encodedId = java.net.URLEncoder.encode(deviceId, "UTF-8")
+        val httpReq = authBuilder("$base/api/v1/sync/device-timestamps?device_id=$encodedId").get().build()
+        client.newCall(httpReq).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            check(resp.isSuccessful) { "getDeviceTimestamps failed (${resp.code}): $text" }
+            return json.decodeFromString(text)
         }
     }
 }

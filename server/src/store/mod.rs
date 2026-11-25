@@ -721,4 +721,39 @@ impl Store {
         tx.commit()?;
         Ok((items.len(), last_ts, last_aid))
     }
+
+    pub fn list_device_asset_timestamps(
+        &self,
+        device_id: &str,
+    ) -> AppResult<Vec<crate::models::DeviceTimestampItem>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT da.local_id, da.immich_asset_id, da.local_sha1, da.file_size,
+                   a.canonical_taken_at, a.media_type, a.mime_type, a.original_filename
+            FROM device_assets da
+            JOIN assets a ON a.immich_asset_id = da.immich_asset_id
+            WHERE da.device_id = ?1
+              AND da.state = 'PRESENT'
+              AND a.canonical_taken_at > 0
+            ORDER BY a.canonical_taken_at ASC
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![device_id], |r| {
+                let mt: String = r.get(5)?;
+                Ok(crate::models::DeviceTimestampItem {
+                    local_id: r.get(0)?,
+                    immich_asset_id: r.get(1)?,
+                    local_sha1: r.get(2)?,
+                    file_size: r.get(3)?,
+                    canonical_taken_at: r.get(4)?,
+                    media_type: MediaType::from_db(&mt),
+                    mime_type: r.get(6)?,
+                    original_filename: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }

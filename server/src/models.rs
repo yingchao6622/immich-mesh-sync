@@ -423,3 +423,25 @@ pub struct AckCleanedRequest {
 pub struct AckCleanedResponse {
     pub cleaned: usize,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct DeviceTimestampsQuery {
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceTimestampItem {
+    pub local_id: String,
+    pub immich_asset_id: String,
+    pub local_sha1: String,
+    pub file_size: i64,
+    pub canonical_taken_at: i64,
+    pub media_type: MediaType,
+    pub mime_type: String,
+    pub original_filename: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeviceTimestampsResponse {
+    pub items: Vec<DeviceTimestampItem>,
+}

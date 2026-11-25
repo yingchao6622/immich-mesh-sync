@@ -42,6 +42,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/sync/pull-batch", get(handle_pull_batch))
         .route("/api/v1/sync/download/{asset_id}", get(handle_download))
         .route("/api/v1/sync/thumbnail/{asset_id}", get(handle_thumbnail))
+        .route("/api/v1/sync/device-timestamps", get(handle_device_timestamps))
         .route("/api/v1/sync/ack-pulled", post(handle_ack_pulled))
         .route("/api/v1/sync/ack-cleaned", post(handle_ack_cleaned))
         .route_layer(middleware::from_fn_with_state(
@@ -416,6 +417,17 @@ async fn handle_thumbnail(
         HeaderValue::from_static("private, max-age=86400"),
     );
     Ok(resp)
+}
+
+async fn handle_device_timestamps(
+    State(state): State<AppState>,
+    Query(query): Query<crate::models::DeviceTimestampsQuery>,
+) -> AppResult<Json<crate::models::DeviceTimestampsResponse>> {
+    let store = state.engine.store.clone();
+    let items = tokio::task::spawn_blocking(move || store.list_device_asset_timestamps(&query.device_id))
+        .await
+        .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+    Ok(Json(crate::models::DeviceTimestampsResponse { items }))
 }
 
 async fn handle_ack_pulled(

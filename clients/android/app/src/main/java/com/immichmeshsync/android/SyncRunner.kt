@@ -564,8 +564,13 @@ class SyncRunner(
                     val pullTotal = targetMissingCount.toInt().coerceAtLeast(0)
                     val selectedList = if (useAlbumFilter) selectedSet?.toList() else null
                     val filterDesc = if (selectedList != null) "，已选 ${selectedList.size} 个相册" else ""
+                    val mtimeMode = if (gallery.hasAllFilesAccess()) {
+                        "直写模式：精准保留文件原修改时间"
+                    } else {
+                        "Scoped Storage 兼容模式（建议先授予所有文件权限以保留原始 mtime）"
+                    }
                     onLog(
-                        "⬇️ 开始流水线升序拉取（预计 $pullTotal 项$filterDesc，${settings.downloadConcurrency} 并发下载 + 完整性校验 + 每 10 项断点确认）..."
+                        "⬇️ 开始流水线升序拉取（预计 $pullTotal 项$filterDesc，${settings.downloadConcurrency} 并发下载，$mtimeMode）..."
                     )
                     updateProgress("流水线拉取中", 0, pullTotal)
 
@@ -657,7 +662,7 @@ class SyncRunner(
                                     }
 
                                     try {
-                                        val newLocalId = gallery.insertPulledAsset(
+                                        val inserted = gallery.insertPulledAsset(
                                             item = asset,
                                             downloadedFile = dl.file,
                                             defaultAlbumName = settings.defaultUnassignedAlbum,
@@ -665,10 +670,10 @@ class SyncRunner(
                                         ackBuffer.add(
                                             AckPulledItemDto(
                                                 immichAssetId = asset.immichAssetId,
-                                                localId = newLocalId,
+                                                localId = inserted.localId,
                                                 localSha1 = dl.sha1Hex,
                                                 fileSize = dl.file.length(),
-                                                modifiedAt = asset.canonicalTakenAt,
+                                                modifiedAt = inserted.actualModifiedAtSeconds,
                                                 exifPatched = dl.exifPatched,
                                             )
                                         )
@@ -723,6 +728,102 @@ class SyncRunner(
             onLog("❌ 同步出错：${t.message}")
             updateProgress("同步出错：${t.message}", _progress.value.current, _progress.value.total, SyncRunState.FAILED)
         }
+    }
+
+    /**
+     * Repairs filesystem `mtime` and MediaStore `DATE_TAKEN` for already-synced local files
+     * without re-downloading any bytes, then updates coordinator `modified_at` so next sync stays fast.
+     */
+    suspend fun repairSyncedTimestamps(
+        settings: SyncSettings,
+        onLog: (String) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val api = CoordinatorApi(settings.serverUrl, settings.syncToken, maxConcurrency = 8)
+        if (!gallery.hasAllFilesAccess()) {
+            onLog("⚠️ 尚未授予「所有文件访问权限」，Android 11+ 禁止修改文件真实修改时间（mtime），请先点击授权后再校准")
+        }
+        _progress.value = SyncProgress(
+            runState = SyncRunState.RUNNING,
+            phase = "读取云端原始拍摄时间...",
+        )
+        onLog("🕒 正在拉取本机已同步文件的云端原始拍摄时间...")
+        val resp = api.getDeviceTimestamps(settings.deviceId)
+        val total = resp.items.size
+        if (total == 0) {
+            onLog("ℹ️ 本机暂无已同步记录需要校准")
+            _progress.value = SyncProgress(runState = SyncRunState.COMPLETED, phase = "无需校准")
+            return@withContext
+        }
+
+        onLog("🕒 开始校准本机 $total 项文件的真实修改时间（mtime）与相册拍摄时间...")
+        var repaired = 0
+        var checked = 0
+        val ackBatch = mutableListOf<AckPulledItemDto>()
+
+        for (item in resp.items) {
+            checked += 1
+            val newModSec = gallery.repairLocalAssetTimestamp(
+                localId = item.localId,
+                canonicalTakenAtSec = item.canonicalTakenAt,
+                mimeType = item.mimeType,
+            )
+            if (newModSec != null) {
+                repaired += 1
+                ackBatch.add(
+                    AckPulledItemDto(
+                        immichAssetId = item.immichAssetId,
+                        localId = item.localId,
+                        localSha1 = item.localSha1,
+                        fileSize = item.fileSize,
+                        modifiedAt = newModSec,
+                        exifPatched = false,
+                    )
+                )
+                if (ackBatch.size >= 200) {
+                    runCatching {
+                        api.ackPulled(
+                            AckPulledRequest(
+                                deviceId = settings.deviceId,
+                                items = ackBatch.toList(),
+                                cursorTakenAt = null,
+                                cursorAssetId = null,
+                            )
+                        )
+                    }
+                    ackBatch.clear()
+                }
+            }
+            if (checked % 50 == 0 || checked == total) {
+                _progress.value = SyncProgress(
+                    runState = SyncRunState.RUNNING,
+                    phase = "校准文件时间中（已修复 $repaired / 检查 $checked）",
+                    current = checked,
+                    total = total,
+                )
+            }
+        }
+
+        if (ackBatch.isNotEmpty()) {
+            runCatching {
+                api.ackPulled(
+                    AckPulledRequest(
+                        deviceId = settings.deviceId,
+                        items = ackBatch.toList(),
+                        cursorTakenAt = null,
+                        cursorAssetId = null,
+                    )
+                )
+            }
+        }
+
+        val doneMsg = "✅ 时间校准完成：共检查 $total 项，修复 $repaired 项文件真实修改时间与相册日期"
+        onLog(doneMsg)
+        _progress.value = SyncProgress(
+            runState = SyncRunState.COMPLETED,
+            phase = doneMsg,
+            current = total,
+            total = total,
+        )
     }
 }
 

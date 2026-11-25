@@ -4,8 +4,12 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -13,6 +17,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -333,6 +341,64 @@ private fun ImmichMeshSyncApp(
         }
     }
 
+    val appContext = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hasAllFilesAccess by remember {
+        mutableStateOf(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager())
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasAllFilesAccess =
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun requestAllFilesPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val intent = runCatching {
+                Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:${appContext.packageName}"),
+                )
+            }.getOrElse {
+                Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { appContext.startActivity(intent) }.onFailure {
+                val fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                appContext.startActivity(fallback)
+            }
+            appendLog("📂 请在系统设置中开启「授予管理所有文件的权限」，开启后拉取的照片/视频将精准保留原始修改时间与拍摄时间")
+        }
+    }
+
+    fun triggerRepairTimestamps() {
+        if (isBusy) return
+        if (!hasAllFilesAccess) {
+            appendLog("⚠️ 需先开启「所有文件访问权限」才能修改文件真实修改时间（mtime），正在跳转授权页...")
+            requestAllFilesPermission()
+            return
+        }
+        toolBusy = true
+        if (settings.keepScreenOn) onKeepScreenOn(true)
+        scope.launch {
+            try {
+                runner.repairSyncedTimestamps(settings = settings, onLog = ::appendLog)
+            } catch (t: Throwable) {
+                appendLog("❌ 时间校准失败：${t.message}")
+            } finally {
+                toolBusy = false
+                onKeepScreenOn(false)
+            }
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -392,6 +458,7 @@ private fun ImmichMeshSyncApp(
                     isSyncActive = isSyncActive,
                     isPausedRequested = isPausedRequested,
                     isBusy = isBusy,
+                    hasAllFilesAccess = hasAllFilesAccess,
                     recentLogs = logs.takeLast(6),
                     onScanPreview = { triggerScanPreview(jumpToPreview = true) },
                     onQuickSync = { triggerExecuteSync(useExistingPlan = syncPlan, options = syncOptions) },
@@ -407,6 +474,8 @@ private fun ImmichMeshSyncApp(
                     onHealthCheck = ::triggerHealthCheck,
                     onBootstrap = ::triggerBootstrap,
                     onRequestPermission = ::requestGalleryPermissions,
+                    onRequestAllFilesPermission = ::requestAllFilesPermission,
+                    onRepairTimestamps = ::triggerRepairTimestamps,
                     onOpenLogs = { currentTab = AppTab.LOGS },
                     onOpenPreview = { currentTab = AppTab.PREVIEW },
                 )
@@ -470,6 +539,7 @@ private fun SyncDashboardTab(
     isSyncActive: Boolean,
     isPausedRequested: Boolean,
     isBusy: Boolean,
+    hasAllFilesAccess: Boolean,
     recentLogs: List<String>,
     onScanPreview: () -> Unit,
     onQuickSync: () -> Unit,
@@ -479,6 +549,8 @@ private fun SyncDashboardTab(
     onHealthCheck: () -> Unit,
     onBootstrap: () -> Unit,
     onRequestPermission: () -> Unit,
+    onRequestAllFilesPermission: () -> Unit,
+    onRepairTimestamps: () -> Unit,
     onOpenLogs: () -> Unit,
     onOpenPreview: () -> Unit,
 ) {
@@ -733,6 +805,51 @@ private fun SyncDashboardTab(
                     Icon(Icons.Rounded.History, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("导入 Immich 历史图库索引（保留真实文件名与 EXIF）")
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onRequestAllFilesPermission,
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                    ) {
+                        Icon(
+                            if (hasAllFilesAccess) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+                            null,
+                            Modifier.size(16.dp),
+                            tint = if (hasAllFilesAccess) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            },
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            if (hasAllFilesAccess) "所有文件权限已开" else "授权保留原时间",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onRepairTimestamps,
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                    ) {
+                        Icon(Icons.Rounded.History, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("校准已拉取时间", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (!hasAllFilesAccess) {
+                    Text(
+                        "提示：Android 11+ 默认限制修改文件真实修改时间（mtime），导致 PNG/视频落盘时间变成下载时间。请先点击「授权保留原时间」开启所有文件访问权限，再用「校准已拉取时间」一键修复已有文件。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
