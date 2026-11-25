@@ -398,7 +398,7 @@ private fun AlbumOverviewScreen(
                             color = MaterialTheme.colorScheme.primary,
                         )
                         Text(
-                            text = "共 $selectedPullCount 项 · ${formatBytes(selectedPullBytes)} · 落盘 DCIM/<相册名>",
+                            text = "共 $selectedPullCount 项 · ${formatBytes(selectedPullBytes)} · 非相机落盘 Pictures/<相册名>",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -522,7 +522,7 @@ private fun CloudAlbumCoverCard(
     onClick: () -> Unit,
 ) {
     val displayName = album.albumName?.takeIf { it.isNotBlank() } ?: "未归类 → $defaultAlbumName"
-    val targetDir = "DCIM/${album.albumName?.takeIf { it.isNotBlank() } ?: defaultAlbumName}"
+    val targetDir = formatTargetAlbumDir(album.albumName, defaultAlbumName)
 
     OutlinedCard(
         modifier = Modifier
@@ -708,7 +708,7 @@ private fun CloudAlbumDetailScreen(
     onItemClick: (PullAssetItemDto, String) -> Unit,
 ) {
     val displayName = album.albumName?.takeIf { it.isNotBlank() } ?: "未归类 → $defaultAlbumName"
-    val targetDir = "DCIM/${album.albumName?.takeIf { it.isNotBlank() } ?: defaultAlbumName}"
+    val targetDir = formatTargetAlbumDir(album.albumName, defaultAlbumName)
 
     val items = remember(album.albumName) { mutableStateListOf<PullAssetItemDto>() }
     var isLoading by remember(album.albumName) { mutableStateOf(false) }

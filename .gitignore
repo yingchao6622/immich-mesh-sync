@@ -20,6 +20,8 @@ clients/android/.gradle/
 clients/android/local.properties
 clients/android/build/
 clients/android/app/build/
+*.keystore
+*.jks
 
 # iOS
 clients/ios/.build/

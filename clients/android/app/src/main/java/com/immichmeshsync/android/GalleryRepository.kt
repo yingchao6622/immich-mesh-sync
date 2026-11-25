@@ -188,16 +188,15 @@ class GalleryRepository(private val context: Context) {
     }
 
     /**
-     * Atomically writes a downloaded file into `DCIM/<CloudAlbumName>` while preserving original
-     * capture timestamp (`canonicalTakenAt`):
+     * Atomically writes a downloaded file into `Pictures/<CloudAlbumName>` (or `DCIM/<Album>` for
+     * Camera albums) while preserving original capture timestamp (`canonicalTakenAt`):
      *
+     * - Non-camera albums (`微信`, `QQ`, `截屏`, `抖音`, etc.) MUST go under `Pictures/<Album>`
+     *   because Google Photos merges every subfolder under `DCIM/` into its single "Camera" folder.
      * - When `MANAGE_EXTERNAL_STORAGE` is granted: performs an atomic direct POSIX write into
-     *   `/storage/emulated/0/DCIM/<AlbumName>`, calls `File.setLastModified(takenMs)` BEFORE
-     *   indexing via `MediaScannerConnection.scanFile(...)`, and updates MediaStore `DATE_TAKEN`.
-     *   This ensures BOTH file managers (MT Manager) AND OEM galleries (Xiaomi HyperOS / MIUI)
-     *   show the exact original date for PNG/WebP/HEIC/JPEG/MP4 without modifying file bytes!
-     * - Fallback without all-files access: uses Scoped Storage `MediaStore.insert` + post-commit
-     *   `DATE_TAKEN` update + best-effort `setLastModified`.
+     *   `/storage/emulated/0/<DCIM|Pictures>/<AlbumName>`, allowing BOTH images and videos in one
+     *   single folder, calls `File.setLastModified(takenMs)` BEFORE `MediaScannerConnection.scanFile`,
+     *   and updates MediaStore `DATE_TAKEN`.
      */
     fun insertPulledAsset(
         item: PullAssetItemDto,
@@ -211,16 +210,14 @@ class GalleryRepository(private val context: Context) {
             MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         }
         val prefix = if (isVideo) "vid:" else "img:"
-        val targetAlbum = sanitizeAlbumFolder(item.albumName)
-            ?: sanitizeAlbumFolder(defaultAlbumName)
-            ?: "Camera"
+        val (rootDir, targetAlbum) = resolveTargetAlbumDir(item.albumName, defaultAlbumName)
         val takenSec = item.canonicalTakenAt.takeIf { it > 0L } ?: (System.currentTimeMillis() / 1000L)
         val takenMs = takenSec * 1000L
 
         // Path A: Direct POSIX write with exact kernel mtime when All Files Access is granted
         if (hasAllFilesAccess()) {
-            val dcimRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
-            val albumDir = File(dcimRoot, targetAlbum)
+            val publicRoot = Environment.getExternalStoragePublicDirectory(rootDir)
+            val albumDir = File(publicRoot, targetAlbum)
             if (albumDir.exists() || albumDir.mkdirs()) {
                 val destFile = chooseUniqueDestFile(albumDir, item.originalFilename)
                 val tmpFile = File(albumDir, ".sync_tmp_${System.nanoTime()}_${destFile.name}")
@@ -274,7 +271,13 @@ class GalleryRepository(private val context: Context) {
         }
 
         // Path B: Scoped Storage MediaStore fallback
-        val relPath = "${Environment.DIRECTORY_DCIM}/$targetAlbum"
+        // Note: Scoped Storage MediaStore.Video only allows Movies/ or DCIM/ (not Pictures/)
+        val scopedRoot = if (isVideo && rootDir == Environment.DIRECTORY_PICTURES) {
+            Environment.DIRECTORY_MOVIES
+        } else {
+            rootDir
+        }
+        val relPath = "$scopedRoot/$targetAlbum"
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, item.originalFilename)
             put(MediaStore.MediaColumns.MIME_TYPE, item.mimeType)
@@ -447,4 +450,38 @@ class GalleryRepository(private val context: Context) {
         }
         return null
     }
+}
+
+private fun sanitizeAlbumFolderTopLevel(raw: String?): String? {
+    val cleaned = raw
+        ?.trim()
+        ?.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        ?.trim('.')
+        ?.trim()
+        ?.take(80)
+    return cleaned?.takeIf { it.isNotEmpty() }
+}
+
+/**
+ * Resolves `(rootPublicDir, folderName)` for a cloud album:
+ * - Camera-class albums (`Camera`, `相机`, `由我拍摄`, `DCIM`) -> `DCIM/<folderName>`
+ * - All other albums (`微信`, `QQ`, `截屏`, `抖音`, `小红书`, etc.) -> `Pictures/<folderName>`
+ *   so Google Photos and OEM galleries keep each album independent instead of merging into Camera.
+ */
+fun resolveTargetAlbumDir(
+    albumName: String?,
+    defaultAlbumName: String = "Camera",
+): Pair<String, String> {
+    val cleanAlbum = sanitizeAlbumFolderTopLevel(albumName)
+        ?: sanitizeAlbumFolderTopLevel(defaultAlbumName)
+        ?: "Camera"
+    val lower = cleanAlbum.lowercase()
+    val isCamera = lower in setOf("camera", "相机", "由我拍摄", "dcim")
+    val root = if (isCamera) Environment.DIRECTORY_DCIM else Environment.DIRECTORY_PICTURES
+    return root to cleanAlbum
+}
+
+fun formatTargetAlbumDir(albumName: String?, defaultAlbumName: String = "Camera"): String {
+    val (root, folder) = resolveTargetAlbumDir(albumName, defaultAlbumName)
+    return "$root/$folder"
 }
