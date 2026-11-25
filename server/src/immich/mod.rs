@@ -10,7 +10,7 @@ use tokio::fs::File;
 use tokio_util::io::ReaderStream;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{GlobalStatus, MediaType};
+use crate::models::{ExifStatus, GlobalStatus, MediaType};
 
 #[derive(Debug, Clone)]
 pub struct ImmichServerInfo {
@@ -28,6 +28,7 @@ pub struct ImmichAssetSummary {
     pub file_size: i64,
     pub taken_at: i64,
     pub tz_offset_seconds: i32,
+    pub exif_status: ExifStatus,
     pub global_status: GlobalStatus,
     pub live_photo_video_id: Option<String>,
 }
@@ -421,6 +422,8 @@ impl ImmichClient {
         struct ExifInfoDto {
             #[serde(default)]
             file_size_in_byte: Option<i64>,
+            #[serde(default)]
+            date_time_original: Option<String>,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -456,15 +459,30 @@ impl ImmichClient {
             .map_err(|e| AppError::Immich(format!("parse asset info failed: {e}")))?;
 
         let raw_sha1 = normalize_immich_checksum(&dto.checksum);
-        let taken_at = dto
-            .file_created_at
-            .as_deref()
+        let media_type = MediaType::from_db(&dto.asset_type);
+        let exif_dto = dto
+            .exif_info
+            .as_ref()
+            .and_then(|e| e.date_time_original.as_deref());
+        let has_exif_dt = exif_dto
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_some();
+        let taken_at = exif_dto
+            .or(dto.file_created_at.as_deref())
             .or(dto.local_date_time.as_deref())
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.timestamp())
             .unwrap_or_else(|| Utc::now().timestamp());
+        let exif_status = if media_type == MediaType::Image && !has_exif_dt {
+            ExifStatus::MissingExif
+        } else {
+            ExifStatus::Ok
+        };
 
-        let is_archived = dto.visibility.as_deref().map(|v| v.eq_ignore_ascii_case("archive"))
+        let is_archived = dto
+            .visibility
+            .as_deref()
+            .map(|v| v.eq_ignore_ascii_case("archive"))
             .or(dto.is_archived)
             .unwrap_or(false);
         let global_status = if dto.is_trashed.unwrap_or(false) {
@@ -475,13 +493,16 @@ impl ImmichClient {
             GlobalStatus::Active
         };
 
+        let mime_type = dto
+            .original_mime_type
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| infer_mime_type(&dto.original_file_name, media_type));
+
         Ok(Some(ImmichAssetSummary {
             id: dto.id,
             raw_sha1,
-            media_type: MediaType::from_db(&dto.asset_type),
-            mime_type: dto
-                .original_mime_type
-                .unwrap_or_else(|| "application/octet-stream".to_string()),
+            media_type,
+            mime_type,
             original_filename: dto.original_file_name,
             file_size: dto
                 .exif_info
@@ -489,6 +510,7 @@ impl ImmichClient {
                 .unwrap_or(0),
             taken_at,
             tz_offset_seconds: 28800,
+            exif_status,
             global_status,
             live_photo_video_id: dto.live_photo_video_id,
         }))
@@ -516,8 +538,213 @@ impl ImmichClient {
         Ok(resp)
     }
 
-    /// Bootstrap all existing assets from Immich timeline buckets (both timeline & archive).
+    /// Bootstrap all existing assets from Immich with full metadata (filename, MIME, size, SHA-1, EXIF).
+    /// Uses paginated `POST /api/search/metadata`, falling back to `/api/timeline/buckets` if unsupported.
     pub async fn fetch_all_timeline_assets(&self) -> AppResult<Vec<ImmichAssetSummary>> {
+        match self.fetch_all_assets_via_search_metadata().await {
+            Ok(Some(assets)) => Ok(assets),
+            Ok(None) => self.fetch_all_assets_via_timeline_buckets().await,
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn fetch_all_assets_via_search_metadata(
+        &self,
+    ) -> AppResult<Option<Vec<ImmichAssetSummary>>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SearchExifDto {
+            #[serde(default)]
+            file_size_in_byte: Option<i64>,
+            #[serde(default)]
+            date_time_original: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SearchAssetItemDto {
+            id: String,
+            #[serde(default)]
+            checksum: String,
+            #[serde(rename = "type", default)]
+            asset_type: String,
+            #[serde(default)]
+            original_mime_type: Option<String>,
+            #[serde(default)]
+            original_file_name: String,
+            #[serde(default)]
+            file_created_at: Option<String>,
+            #[serde(default)]
+            local_date_time: Option<String>,
+            #[serde(default)]
+            is_archived: Option<bool>,
+            #[serde(default)]
+            visibility: Option<String>,
+            #[serde(default)]
+            is_trashed: Option<bool>,
+            #[serde(default)]
+            live_photo_video_id: Option<String>,
+            #[serde(default)]
+            exif_info: Option<SearchExifDto>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SearchAssetsPageDto {
+            #[serde(default)]
+            items: Vec<SearchAssetItemDto>,
+            #[serde(default)]
+            next_page: Option<serde_json::Value>,
+        }
+        #[derive(Deserialize)]
+        struct SearchMetadataResp {
+            assets: SearchAssetsPageDto,
+        }
+
+        let info = self.detect_server_info().await?;
+        let url = format!("{}/api/search/metadata", self.base_url);
+        let mut out = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+
+        for is_archive in [false, true] {
+            let mut page: u64 = 1;
+            loop {
+                let payload = if info.uses_visibility_api {
+                    json!({
+                        "page": page,
+                        "size": 1000,
+                        "withExif": true,
+                        "withDeleted": false,
+                        "visibility": if is_archive { "archive" } else { "timeline" }
+                    })
+                } else {
+                    json!({
+                        "page": page,
+                        "size": 1000,
+                        "withExif": true,
+                        "withDeleted": false,
+                        "isArchived": is_archive
+                    })
+                };
+
+                let resp = self
+                    .http
+                    .post(&url)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| AppError::Immich(format!("POST /api/search/metadata failed: {e}")))?;
+
+                if resp.status() == StatusCode::NOT_FOUND
+                    || resp.status() == StatusCode::METHOD_NOT_ALLOWED
+                {
+                    return Ok(None);
+                }
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(AppError::Immich(format!(
+                        "POST /api/search/metadata returned {status}: {body}"
+                    )));
+                }
+
+                let parsed: SearchMetadataResp = resp.json().await.map_err(|e| {
+                    AppError::Immich(format!("parse /api/search/metadata failed: {e}"))
+                })?;
+
+                let item_count = parsed.assets.items.len();
+                for dto in parsed.assets.items {
+                    if dto.is_trashed.unwrap_or(false) || !seen_ids.insert(dto.id.clone()) {
+                        continue;
+                    }
+                    let raw_sha1 = normalize_immich_checksum(&dto.checksum);
+                    let media_type = MediaType::from_db(&dto.asset_type);
+                    let exif_dt_str = dto
+                        .exif_info
+                        .as_ref()
+                        .and_then(|e| e.date_time_original.as_deref());
+                    let exif_parsed = exif_dt_str.and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+                    let fallback_parsed = dto
+                        .file_created_at
+                        .as_deref()
+                        .or(dto.local_date_time.as_deref())
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+
+                    let taken_at = exif_parsed
+                        .or(fallback_parsed)
+                        .map(|d| d.timestamp())
+                        .unwrap_or(0);
+                    let tz_offset_seconds = exif_parsed
+                        .or(fallback_parsed)
+                        .map(|d| d.offset().local_minus_utc())
+                        .unwrap_or(28800);
+                    let exif_status = if media_type == MediaType::Image && exif_parsed.is_none() {
+                        ExifStatus::MissingExif
+                    } else {
+                        ExifStatus::Ok
+                    };
+
+                    let archived = dto
+                        .visibility
+                        .as_deref()
+                        .map(|v| v.eq_ignore_ascii_case("archive"))
+                        .or(dto.is_archived)
+                        .unwrap_or(is_archive);
+                    let global_status = if archived {
+                        GlobalStatus::ArchivedRetention
+                    } else {
+                        GlobalStatus::Active
+                    };
+
+                    let filename = if dto.original_file_name.trim().is_empty() {
+                        format!(
+                            "{}.{}",
+                            dto.id,
+                            if media_type == MediaType::Video { "mp4" } else { "jpg" }
+                        )
+                    } else {
+                        dto.original_file_name
+                    };
+                    let mime_type = dto
+                        .original_mime_type
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| infer_mime_type(&filename, media_type));
+
+                    out.push(ImmichAssetSummary {
+                        id: dto.id,
+                        raw_sha1,
+                        media_type,
+                        mime_type,
+                        original_filename: filename,
+                        file_size: dto
+                            .exif_info
+                            .and_then(|e| e.file_size_in_byte)
+                            .unwrap_or(0),
+                        taken_at,
+                        tz_offset_seconds,
+                        exif_status,
+                        global_status,
+                        live_photo_video_id: dto.live_photo_video_id,
+                    });
+                }
+
+                let next = parsed.assets.next_page.and_then(|v| match v {
+                    serde_json::Value::Number(n) => n.as_u64(),
+                    serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+                    _ => None,
+                });
+
+                match next {
+                    Some(next_p) if next_p > page && item_count > 0 && page < 10_000 => {
+                        page = next_p;
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        Ok(Some(out))
+    }
+
+    async fn fetch_all_assets_via_timeline_buckets(&self) -> AppResult<Vec<ImmichAssetSummary>> {
         let mut out = Vec::new();
         for visibility in ["timeline", "archive"] {
             let buckets_url = format!(
@@ -616,10 +843,15 @@ impl ImmichClient {
                         } else {
                             "video/mp4".to_string()
                         },
-                        original_filename: format!("{}.bin", col.id[idx]),
+                        original_filename: format!(
+                            "{}.{}",
+                            col.id[idx],
+                            if is_img { "jpg" } else { "mp4" }
+                        ),
                         file_size: 0,
                         taken_at,
                         tz_offset_seconds: tz_secs,
+                        exif_status: ExifStatus::Ok,
                         global_status: status,
                         live_photo_video_id: lp,
                     });
@@ -628,6 +860,29 @@ impl ImmichClient {
         }
 
         Ok(out)
+    }
+}
+
+fn infer_mime_type(filename: &str, media_type: MediaType) -> String {
+    let lower = filename.to_lowercase();
+    if lower.ends_with(".png") {
+        "image/png".to_string()
+    } else if lower.ends_with(".heic") || lower.ends_with(".heif") {
+        "image/heic".to_string()
+    } else if lower.ends_with(".webp") {
+        "image/webp".to_string()
+    } else if lower.ends_with(".gif") {
+        "image/gif".to_string()
+    } else if lower.ends_with(".mov") {
+        "video/quicktime".to_string()
+    } else if lower.ends_with(".mkv") {
+        "video/x-matroska".to_string()
+    } else if lower.ends_with(".webm") {
+        "video/webm".to_string()
+    } else if media_type == MediaType::Video {
+        "video/mp4".to_string()
+    } else {
+        "image/jpeg".to_string()
     }
 }
 

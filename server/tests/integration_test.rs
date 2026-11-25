@@ -1203,3 +1203,118 @@ async fn test_bootstrap_then_check_hashes_enriches_metadata() {
         .is_some());
 }
 
+#[tokio::test]
+async fn test_bootstrap_immich_search_metadata_full() {
+    let app_mock = Router::new()
+        .route(
+            "/api/server/version",
+            get(|| async { Json(json!({ "major": 3, "minor": 0, "patch": 0 })) }),
+        )
+        .route(
+            "/api/search/metadata",
+            post(|Json(body): Json<Value>| async move {
+                let vis = body["visibility"].as_str().unwrap_or("timeline");
+                let page = body["page"].as_u64().unwrap_or(1);
+                if vis == "timeline" && page == 1 {
+                    Json(json!({
+                        "assets": {
+                            "items": [
+                                {
+                                    "id": "meta-img-1",
+                                    "checksum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                    "type": "IMAGE",
+                                    "originalMimeType": "image/png",
+                                    "originalFileName": "Screenshot_20250601.png",
+                                    "fileCreatedAt": "2025-06-01T08:00:00Z",
+                                    "visibility": "timeline",
+                                    "isTrashed": false,
+                                    "exifInfo": { "fileSizeInByte": 234567 }
+                                }
+                            ],
+                            "nextPage": "2"
+                        }
+                    }))
+                } else if vis == "timeline" && page == 2 {
+                    Json(json!({
+                        "assets": {
+                            "items": [
+                                {
+                                    "id": "meta-img-2",
+                                    "checksum": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                                    "type": "IMAGE",
+                                    "originalMimeType": "image/jpeg",
+                                    "originalFileName": "DSC_0001.jpg",
+                                    "fileCreatedAt": "2025-06-02T08:00:00Z",
+                                    "visibility": "timeline",
+                                    "isTrashed": false,
+                                    "exifInfo": {
+                                        "fileSizeInByte": 5432100,
+                                        "dateTimeOriginal": "2025-06-02T16:00:00+08:00"
+                                    }
+                                }
+                            ],
+                            "nextPage": null
+                        }
+                    }))
+                } else {
+                    Json(json!({
+                        "assets": {
+                            "items": [
+                                {
+                                    "id": "meta-arch-1",
+                                    "checksum": "cccccccccccccccccccccccccccccccccccccccc",
+                                    "type": "VIDEO",
+                                    "originalMimeType": "video/mp4",
+                                    "originalFileName": "VID_20250603.mp4",
+                                    "fileCreatedAt": "2025-06-03T08:00:00Z",
+                                    "visibility": "archive",
+                                    "isTrashed": false,
+                                    "exifInfo": { "fileSizeInByte": 98765432 }
+                                }
+                            ],
+                            "nextPage": null
+                        }
+                    }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app_mock).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(format!("http://{addr}"), &tmp);
+
+    let (st, val) = send_json(&app, "POST", "/api/v1/admin/bootstrap-immich", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let boot: BootstrapResponse = serde_json::from_value(val).unwrap();
+    assert_eq!(boot.imported_or_updated, 3);
+    assert_eq!(boot.active_count, 2);
+    assert_eq!(boot.archived_count, 1);
+
+    let img1 = engine.store.get_asset("meta-img-1").unwrap().unwrap();
+    assert_eq!(img1.original_filename, "Screenshot_20250601.png");
+    assert_eq!(img1.mime_type, "image/png");
+    assert_eq!(img1.file_size, 234567);
+    assert_eq!(img1.exif_status, ExifStatus::MissingExif);
+    assert!(engine
+        .store
+        .lookup_asset_by_sha1("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .unwrap()
+        .is_some());
+
+    let img2 = engine.store.get_asset("meta-img-2").unwrap().unwrap();
+    assert_eq!(img2.original_filename, "DSC_0001.jpg");
+    assert_eq!(img2.file_size, 5432100);
+    assert_eq!(img2.exif_status, ExifStatus::Ok);
+
+    let arch1 = engine.store.get_asset("meta-arch-1").unwrap().unwrap();
+    assert_eq!(arch1.global_status, GlobalStatus::ArchivedRetention);
+    assert_eq!(arch1.media_type, MediaType::Video);
+    assert_eq!(arch1.file_size, 98765432);
+}
+
+

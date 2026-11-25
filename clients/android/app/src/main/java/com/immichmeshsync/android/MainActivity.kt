@@ -8,6 +8,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -24,6 +25,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -39,11 +41,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("immich_mesh_sync", Context.MODE_PRIVATE)
         val defaultDeviceId = prefs.getString("device_id", null) ?: run {
@@ -218,6 +223,63 @@ private fun SyncScreen(
                 },
             ) {
                 Text(if (syncing) "同步中（屏幕常亮）..." else "一键同步")
+            }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedButton(
+                enabled = !syncing,
+                onClick = {
+                    onSaveConfig(serverUrl.trim(), syncToken.trim(), deviceName.trim())
+                    syncing = true
+                    logs.add("正在检测 Coordinator 与 Immich 连接...")
+                    scope.launch {
+                        try {
+                            val h = withContext(Dispatchers.IO) {
+                                CoordinatorApi(serverUrl.trim(), syncToken.trim()).healthCheck()
+                            }
+                            logs.add(
+                                "✅ 连接正常：Immich ${if (h.immichReachable) "在线 (${h.immichVersion ?: "?"})" else "不可达"}，" +
+                                    "已索引资产 ${h.trackedAssets} 项，" +
+                                    "留存相册 ${if (h.retentionAlbumId != null) "已就绪" else "未就绪"}"
+                            )
+                        } catch (t: Throwable) {
+                            logs.add("❌ 连接检测失败：${t.message}")
+                        } finally {
+                            syncing = false
+                        }
+                    }
+                },
+            ) {
+                Text("连接检测")
+            }
+
+            OutlinedButton(
+                enabled = !syncing,
+                onClick = {
+                    onSaveConfig(serverUrl.trim(), syncToken.trim(), deviceName.trim())
+                    syncing = true
+                    onKeepScreenOn(true)
+                    logs.add("正在从 Immich 导入历史图库索引（不改动原图）...")
+                    scope.launch {
+                        try {
+                            val b = withContext(Dispatchers.IO) {
+                                CoordinatorApi(serverUrl.trim(), syncToken.trim()).bootstrapImmich()
+                            }
+                            logs.add(
+                                "✅ 历史库导入完成：共处理 ${b.importedOrUpdated} 项" +
+                                    "（活跃 ${b.activeCount} / 归档留存 ${b.archivedCount}），现在可点「一键同步」拉取"
+                            )
+                        } catch (t: Throwable) {
+                            logs.add("❌ 导入历史库失败：${t.message}")
+                        } finally {
+                            syncing = false
+                            onKeepScreenOn(false)
+                        }
+                    }
+                },
+            ) {
+                Text("导入 Immich 历史库")
             }
         }
 

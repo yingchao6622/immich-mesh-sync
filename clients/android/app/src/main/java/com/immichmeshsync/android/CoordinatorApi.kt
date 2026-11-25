@@ -22,6 +22,23 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPOutputStream
 
 @Serializable
+data class HealthResponse(
+    val status: String,
+    @SerialName("immich_reachable") val immichReachable: Boolean,
+    @SerialName("immich_version") val immichVersion: String? = null,
+    @SerialName("immich_uses_visibility_api") val immichUsesVisibilityApi: Boolean = false,
+    @SerialName("retention_album_id") val retentionAlbumId: String? = null,
+    @SerialName("tracked_assets") val trackedAssets: Long = 0,
+)
+
+@Serializable
+data class BootstrapResponse(
+    @SerialName("imported_or_updated") val importedOrUpdated: Int,
+    @SerialName("active_count") val activeCount: Int,
+    @SerialName("archived_count") val archivedCount: Int,
+)
+
+@Serializable
 data class RegisterDeviceRequest(
     @SerialName("device_id") val deviceId: String,
     val platform: String = "android",
@@ -199,6 +216,25 @@ class CoordinatorApi(
         Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $token")
+
+    fun healthCheck(): HealthResponse {
+        val httpReq = authBuilder("$base/api/v1/health").get().build()
+        client.newCall(httpReq).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            check(resp.isSuccessful) { "healthCheck failed (${resp.code}): $text" }
+            return json.decodeFromString(text)
+        }
+    }
+
+    fun bootstrapImmich(): BootstrapResponse {
+        val body = "{}".toRequestBody(jsonMediaType)
+        val httpReq = authBuilder("$base/api/v1/admin/bootstrap-immich").post(body).build()
+        client.newCall(httpReq).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            check(resp.isSuccessful) { "bootstrapImmich failed (${resp.code}): $text" }
+            return json.decodeFromString(text)
+        }
+    }
 
     fun registerDevice(req: RegisterDeviceRequest): RegisterDeviceResponse {
         val body = json.encodeToString(req).toRequestBody(jsonMediaType)
