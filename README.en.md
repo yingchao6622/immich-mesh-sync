@@ -1,0 +1,168 @@
+# immich-mesh-sync
+
+**[中文](README.md) | English**
+
+Cross-platform (**Android / iOS / HarmonyOS 7**) full-mirror photo & video sync system designed for **100k+ media assets**, built on top of an existing **Immich** server.
+
+## Table of Contents
+
+- [Key Features](#key-features)
+- [Component Status](#component-status)
+- [Repository Layout](#repository-layout)
+- [Quick Start](#quick-start)
+  - [1. Configure environment variables](#1-configure-environment-variables)
+  - [2. Run with Docker Compose (recommended, amd64 & arm64)](#2-run-with-docker-compose-recommended-amd64--arm64)
+  - [3. Run locally with Cargo](#3-run-locally-with-cargo)
+  - [4. Health check & bootstrap existing Immich library](#4-health-check--bootstrap-existing-immich-library)
+  - [5. Run the Android client](#5-run-the-android-client)
+- [Environment Variables](#environment-variables)
+- [Testing & Verification](#testing--verification)
+- [Documentation](#documentation)
+
+---
+
+## Key Features
+
+- **Immich as the Single Source of Truth**: Reuses your existing Immich deployment for original media storage, SHA-1 deduplication, thumbnails, transcoding, search, and Web UI review.
+- **Lightweight Coordinator (`server/`, Rust + Axum + SQLite WAL)**: Companion server-side brain running alongside Immich:
+  - Tracks global asset lifecycle (`ACTIVE`, `ARCHIVED_RETENTION`, `DELETED_PERMANENT`) and per-device mappings (`(device_id, local_id) <-> immich_asset_id`).
+  - Supports Gzip-compressed manifests and completes **100k-asset manifest diffs in under 1 second**.
+  - **Non-Destructive Retention + Deletion Circuit Breaker**: Local deletions on a phone never hard-delete originals; assets are archived into a dedicated Immich retention album (default `本地已删-待复核`). Exceeding the safety threshold (`> 50` items or `> 5%`, or an empty manifest) forces explicit user confirmation. Unarchiving in Immich Web UI automatically restores assets back to `ACTIVE`.
+  - **Immich Version Auto-Adaptation**: Automatically detects server version — uses `visibility: "archive"` on Immich v1.132+ / v2+, and falls back to `isArchived: true` on legacy versions.
+  - **Canonical Capture Time & EXIF Normalization**: Resolves `canonical_taken_at` from valid EXIF, filename timestamps, and 8-hour video UTC-shift calibration; supports on-demand lossless APP1/EXIF injection for non-EXIF JPEGs (`?patch_exif=true`) with `hash_aliases` double-hash tracking to prevent re-upload loops.
+  - **Strictly Ordered Ascending Pulls**: Pulls missing `ACTIVE` assets ordered by `(canonical_taken_at ASC, immich_asset_id ASC)` for consistent gallery timelines across devices, automatically catching older backdated uploads and restored assets.
+  - **Constant-Memory Streaming**: Streams uploads and downloads end-to-end to handle multi-GB 4K videos safely.
+- **Native Thin Shells (`clients/`)**: Foreground manual-trigger apps with zero complex local state machines.
+
+---
+
+## Component Status
+
+| Component | Path | Tech Stack | Status |
+| --- | --- | --- | --- |
+| Coordinator Server (M1) | [`server/`](server/) | Rust 2024 + Axum + SQLite WAL | ✅ Implemented & tested on x86_64 and ARM64 |
+| Android Client (M2) | [`clients/android/`](clients/android/) | Kotlin + Jetpack Compose + `MediaStore` + OkHttp | ✅ Core sync flow implemented (open in Android Studio) |
+| iOS Client (M3) | [`clients/ios/`](clients/ios/) | Swift + SwiftUI + `PhotoKit` | 🚧 Planned (see client README) |
+| HarmonyOS 7 Client (M3) | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` | 🚧 Planned (see client README) |
+
+---
+
+## Repository Layout
+
+```text
+immich-mesh-sync/
+├── README.md                 # 中文文档
+├── README.en.md              # English Documentation (this file)
+├── .env.example              # Environment variable template
+├── docker-compose.yml        # Docker Compose deployment
+├── docs/
+│   ├── protocol.md           # Sync protocol v1 specification
+│   └── exif-strategy.md      # EXIF & timestamp normalization strategy
+├── server/                   # Rust Coordinator server
+│   ├── Cargo.toml
+│   ├── Dockerfile
+│   ├── src/
+│   │   ├── api/              # HTTP routes, Bearer auth, Gzip decompression, streaming I/O
+│   │   ├── exifnorm/         # EXIF parsing, filename timestamps, 8h video fix, lossless JPEG EXIF patch
+│   │   ├── immich/           # Immich REST client with automatic version adaptation
+│   │   ├── store/            # SQLite WAL persistence & schema.sql
+│   │   └── syncengine/       # 100k diff, circuit breaker, hash dedup, pull & retention reconciliation
+│   └── tests/                # Mock-Immich E2E integration & 100k performance tests
+└── clients/
+    ├── android/              # Android native thin shell
+    ├── ios/                  # iOS native thin shell plan (M3)
+    └── harmonyos/            # HarmonyOS 7 native thin shell plan (M3)
+```
+
+---
+
+## Quick Start
+
+### 1. Configure environment variables
+
+```bash
+cp .env.example .env
+# Edit .env and set at least SYNC_TOKEN, IMMICH_BASE_URL, and IMMICH_API_KEY
+```
+
+### 2. Run with Docker Compose (recommended, amd64 & arm64)
+
+```bash
+docker compose up -d --build
+```
+
+> **Linux / Rockchip ARM tips**:
+> - When Immich runs on the same Linux/ARM host (e.g., RK3588 / RK3568), set `IMMICH_BASE_URL` to `http://host.docker.internal:2283` or your host LAN IP instead of `127.0.0.1`.
+> - On 2–4 GB RAM ARM boards, set `CARGO_BUILD_JOBS=2` in `.env` to avoid OOM during compilation.
+
+### 3. Run locally with Cargo
+
+Requires latest stable Rust (`edition = "2024"`, recommended Rust `1.89+`):
+
+```bash
+export SYNC_TOKEN="replace-with-strong-secret"
+export IMMICH_BASE_URL="http://127.0.0.1:2283"
+export IMMICH_API_KEY="your-immich-api-key"
+
+cd server
+cargo run --release
+```
+
+### 4. Health check & bootstrap existing Immich library
+
+```bash
+# Verify coordinator health, Immich connectivity, detected version, and retention album
+curl http://127.0.0.1:8090/api/v1/health \
+  -H "Authorization: Bearer $SYNC_TOKEN"
+
+# Import existing Immich library (timeline + archive) into coordinator SQLite
+curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
+  -H "Authorization: Bearer $SYNC_TOKEN"
+```
+
+### 5. Run the Android client
+
+1. Open [`clients/android`](clients/android/) in **Android Studio**.
+2. Connect an Android device over USB and run directly (no paid signing required).
+3. Enter `Coordinator URL` (e.g. `http://192.168.x.x:8090`), `SYNC_TOKEN`, and `Device Name`, grant gallery permissions, and tap **一键同步**.
+
+---
+
+## Environment Variables
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `SYNC_TOKEN` | Yes | — | Bearer token required for all `/api/v1/*` endpoints |
+| `IMMICH_BASE_URL` | Yes | — | Base URL of your Immich server (`http://host.docker.internal:2283` on same Docker host) |
+| `IMMICH_API_KEY` | Yes | — | Immich API key with asset, album, and timeline permissions |
+| `BIND_ADDR` | No | `0.0.0.0:8090` | Listen address for the coordinator server |
+| `COORDINATOR_PORT` | No | `8090` | Host port mapping in `docker-compose.yml` |
+| `DATA_DIR` | No | `./data` | Directory for SQLite database (`coordinator.db`) and temp files |
+| `RETENTION_ALBUM_NAME` | No | `本地已删-待复核` | Immich album name used to hold locally deleted assets |
+| `RETENTION_ALBUM_ID` | No | empty | Optional pre-existing Immich retention album UUID |
+| `DELETE_CIRCUIT_BREAKER_ABS` | No | `50` | Max unconfirmed local deletions before tripping circuit breaker |
+| `DELETE_CIRCUIT_BREAKER_RATIO` | No | `0.05` | Max unconfirmed deletion ratio (`0.05` = 5%) |
+| `DEFAULT_TZ_OFFSET_SECONDS` | No | `28800` | Default timezone offset in seconds (`28800` = `UTC+08:00`) |
+| `CARGO_BUILD_JOBS` | No | auto | Optional Cargo build job limit for Docker builds (set `2` on low-RAM ARM boards) |
+| `RUST_LOG` | No | `coordinator=info,tower_http=info` | Tracing log filter |
+
+---
+
+## Testing & Verification
+
+```bash
+cd server
+cargo test -- --nocapture
+cargo clippy --all-targets
+```
+
+---
+
+## Documentation
+
+- [中文文档 (`README.md`)](README.md)
+- [Sync Protocol Specification (`docs/protocol.md`)](docs/protocol.md)
+- [EXIF & Timestamp Normalization Strategy (`docs/exif-strategy.md`)](docs/exif-strategy.md)
+- [Android Client Guide (`clients/android/README.md`)](clients/android/README.md)
+- [iOS Client Plan (`clients/ios/README.md`)](clients/ios/README.md)
+- [HarmonyOS 7 Client Plan (`clients/harmonyos/README.md`)](clients/harmonyos/README.md)
