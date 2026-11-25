@@ -1421,4 +1421,153 @@ async fn test_bootstrap_immich_search_metadata_full() {
     assert_eq!(filtered.items[0].immich_asset_id, "meta-img-1");
 }
 
+#[tokio::test]
+async fn test_immich_v3_album_mapping_via_timeline_buckets() {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AlbumTimelineQuery {
+        album_id: Option<String>,
+        time_bucket: Option<String>,
+    }
+
+    // Simulate Immich v3.1.0:
+    // - GET /api/albums/{id} returns metadata ONLY (NO embedded `assets` array!)
+    // - Album contents come from GET /api/timeline/buckets?albumId=... & GET /api/timeline/bucket?albumId=...&timeBucket=...
+    let app_mock = Router::new()
+        .route(
+            "/api/server/version",
+            get(|| async { Json(json!({ "major": 3, "minor": 1, "patch": 0 })) }),
+        )
+        .route(
+            "/api/albums",
+            get(|| async {
+                Json(json!([
+                    { "id": "alb-cam", "albumName": "Camera", "assetCount": 2 },
+                    { "id": "alb-ss", "albumName": "Screenshots", "assetCount": 1 },
+                    { "id": "alb-wx", "albumName": "WeiXin", "assetCount": 1 }
+                ]))
+            }),
+        )
+        .route(
+            "/api/albums/{id}",
+            get(|AxumPath(id): AxumPath<String>| async move {
+                // Immich v3: NO `assets` key!
+                Json(json!({ "id": id, "albumName": "metadata-only" }))
+            }),
+        )
+        .route(
+            "/api/timeline/buckets",
+            get(|Query(q): Query<AlbumTimelineQuery>| async move {
+                match q.album_id.as_deref() {
+                    Some("alb-cam") => Json(json!([
+                        { "timeBucket": "2026-03-01T00:00:00.000Z", "count": 2 }
+                    ])),
+                    Some("alb-ss") => Json(json!([
+                        { "timeBucket": "2026-03-01T00:00:00.000Z", "count": 1 }
+                    ])),
+                    Some("alb-wx") => Json(json!([
+                        { "timeBucket": "2026-02-01T00:00:00.000Z", "count": 1 }
+                    ])),
+                    _ => Json(json!([])),
+                }
+            }),
+        )
+        .route(
+            "/api/timeline/bucket",
+            get(|Query(q): Query<AlbumTimelineQuery>| async move {
+                match (q.album_id.as_deref(), q.time_bucket.as_deref()) {
+                    (Some("alb-cam"), Some("2026-03-01T00:00:00.000Z")) => {
+                        Json(json!({ "id": ["v3-shot-1", "v3-cam-1"] }))
+                    }
+                    (Some("alb-ss"), Some("2026-03-01T00:00:00.000Z")) => {
+                        Json(json!({ "id": ["v3-shot-1"] }))
+                    }
+                    (Some("alb-wx"), Some("2026-02-01T00:00:00.000Z")) => {
+                        Json(json!({ "id": ["v3-wx-1"] }))
+                    }
+                    _ => Json(json!({ "id": [] })),
+                }
+            }),
+        )
+        .route(
+            "/api/search/metadata",
+            post(|Json(body): Json<Value>| async move {
+                let vis = body["visibility"].as_str().unwrap_or("timeline");
+                if vis == "timeline" {
+                    Json(json!({
+                        "assets": {
+                            "items": [
+                                {
+                                    "id": "v3-shot-1",
+                                    "checksum": "1111111111111111111111111111111111111111",
+                                    "type": "IMAGE",
+                                    "originalMimeType": "image/png",
+                                    "originalFileName": "Screenshot_2026-03-14.png",
+                                    "fileCreatedAt": "2026-03-14T10:00:00Z",
+                                    "visibility": "timeline",
+                                    "isTrashed": false,
+                                    "exifInfo": { "fileSizeInByte": 500000 }
+                                },
+                                {
+                                    "id": "v3-cam-1",
+                                    "checksum": "2222222222222222222222222222222222222222",
+                                    "type": "IMAGE",
+                                    "originalMimeType": "image/jpeg",
+                                    "originalFileName": "IMG_20260314.jpg",
+                                    "fileCreatedAt": "2026-03-14T11:00:00Z",
+                                    "visibility": "timeline",
+                                    "isTrashed": false,
+                                    "exifInfo": { "fileSizeInByte": 3000000 }
+                                },
+                                {
+                                    "id": "v3-wx-1",
+                                    "checksum": "3333333333333333333333333333333333333333",
+                                    "type": "IMAGE",
+                                    "originalMimeType": "image/jpeg",
+                                    "originalFileName": "mmexport_1.jpg",
+                                    "fileCreatedAt": "2026-02-10T10:00:00Z",
+                                    "visibility": "timeline",
+                                    "isTrashed": false,
+                                    "exifInfo": { "fileSizeInByte": 400000 }
+                                }
+                            ],
+                            "nextPage": null
+                        }
+                    }))
+                } else {
+                    Json(json!({ "assets": { "items": [], "nextPage": null } }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app_mock).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(format!("http://{addr}"), &tmp);
+
+    let (st, val) = send_json(&app, "POST", "/api/v1/admin/bootstrap-immich", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let boot: BootstrapResponse = serde_json::from_value(val).unwrap();
+    assert_eq!(boot.imported_or_updated, 3);
+
+    // Screenshot belongs to both Camera & Screenshots -> MUST map to Screenshots via timeline buckets!
+    assert_eq!(
+        engine.store.get_asset("v3-shot-1").unwrap().unwrap().album_name.as_deref(),
+        Some("Screenshots")
+    );
+    assert_eq!(
+        engine.store.get_asset("v3-cam-1").unwrap().unwrap().album_name.as_deref(),
+        Some("Camera")
+    );
+    assert_eq!(
+        engine.store.get_asset("v3-wx-1").unwrap().unwrap().album_name.as_deref(),
+        Some("WeiXin")
+    );
+}
+
+
 

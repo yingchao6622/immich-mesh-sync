@@ -16,6 +16,7 @@ use crate::models::{ExifStatus, GlobalStatus, MediaType};
 pub struct ImmichServerInfo {
     pub version: String,
     pub uses_visibility_api: bool,
+    pub is_v3: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -122,9 +123,11 @@ impl ImmichClient {
 
         // Immich replaced isArchived with AssetVisibility ("archive" | "timeline") in v1.132+ / v2+ / v3+
         let uses_visibility_api = v.major >= 2 || (v.major == 1 && v.minor >= 132);
+        let is_v3 = v.major >= 3;
         let info = ImmichServerInfo {
             version: format!("v{}.{}.{}", v.major, v.minor, v.patch),
             uses_visibility_api,
+            is_v3,
         };
         if let Ok(mut guard) = self.server_info.write() {
             *guard = Some(info.clone());
@@ -416,57 +419,27 @@ impl ImmichClient {
             {
                 continue;
             }
-            let detail_url = format!("{}/api/albums/{}?withoutAssets=false", self.base_url, album.id);
-            let detail_resp = match self.http.get(&detail_url).send().await {
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => {
-                    tracing::warn!(
-                        "GET /api/albums/{} ('{}') returned {}",
-                        album.id,
-                        album.album_name,
-                        r.status()
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!("GET /api/albums/{} ('{}') failed: {e}", album.id, album.album_name);
-                    continue;
-                }
-            };
 
-            #[derive(Deserialize)]
-            struct AlbumAssetRef {
-                id: String,
-            }
-            #[derive(Deserialize)]
-            struct AlbumDetail {
-                #[serde(default)]
-                assets: Vec<AlbumAssetRef>,
-            }
-            match detail_resp.json::<AlbumDetail>().await {
-                Ok(detail) => {
-                    let mut assigned = 0usize;
-                    for a in detail.assets {
-                        if let std::collections::hash_map::Entry::Vacant(e) = map.entry(a.id) {
-                            e.insert(album.album_name.clone());
-                            assigned += 1;
-                        }
-                    }
-                    album_count += 1;
-                    tracing::info!(
-                        "bootstrap album '{}' assigned {} assets",
-                        album.album_name,
-                        assigned
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "failed to parse album detail '{}' ({}): {e}",
-                        album.album_name,
-                        album.id
-                    );
+            let asset_ids = self
+                .fetch_album_asset_ids(&album.id, &album.album_name)
+                .await;
+
+            let mut assigned = 0usize;
+            let total_in_album = asset_ids.len();
+            for aid in asset_ids {
+                if let std::collections::hash_map::Entry::Vacant(e) = map.entry(aid) {
+                    e.insert(album.album_name.clone());
+                    assigned += 1;
                 }
             }
+            album_count += 1;
+            tracing::info!(
+                "bootstrap album '{}' (reported={}, fetched={}) assigned {} assets",
+                album.album_name,
+                album.asset_count,
+                total_in_album,
+                assigned
+            );
         }
 
         tracing::info!(
@@ -475,6 +448,180 @@ impl ImmichClient {
             map.len()
         );
         Ok(map)
+    }
+
+    /// Fetch all asset IDs belonging to an album across Immich v1/v2/v3.
+    ///
+    /// Immich v3 removed the embedded `assets` array and `withoutAssets` query param from
+    /// `GET /api/albums/{id}`; instead, album contents are enumerated via album-scoped timeline
+    /// buckets (`GET /api/timeline/buckets?albumId={id}` + `GET /api/timeline/bucket`).
+    /// Falls back to `GET /api/albums/{id}` for older Immich servers that embed `assets`.
+    async fn fetch_album_asset_ids(&self, album_id: &str, album_name: &str) -> Vec<String> {
+        // 1. Primary path (Immich v3 & v1.133+/v2): album-scoped timeline buckets
+        if let Some(ids) = self
+            .fetch_album_asset_ids_via_timeline(album_id, album_name)
+            .await
+        {
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
+
+        // 2. Fallback path (Immich v1/v2): embedded `assets` array on GET /api/albums/{id}
+        let detail_url = format!("{}/api/albums/{}", self.base_url, album_id);
+        let detail_resp = match self.http.get(&detail_url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                tracing::warn!(
+                    "GET /api/albums/{} ('{}') returned {}",
+                    album_id,
+                    album_name,
+                    r.status()
+                );
+                return Vec::new();
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "GET /api/albums/{} ('{}') failed: {e}",
+                    album_id,
+                    album_name
+                );
+                return Vec::new();
+            }
+        };
+
+        #[derive(Deserialize)]
+        struct AlbumAssetRef {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        struct AlbumDetail {
+            #[serde(default)]
+            assets: Vec<AlbumAssetRef>,
+        }
+        match detail_resp.json::<AlbumDetail>().await {
+            Ok(detail) => detail.assets.into_iter().map(|a| a.id).collect(),
+            Err(e) => {
+                tracing::warn!(
+                    "failed to parse album detail '{}' ({}): {e}",
+                    album_name,
+                    album_id
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    async fn fetch_album_asset_ids_via_timeline(
+        &self,
+        album_id: &str,
+        album_name: &str,
+    ) -> Option<Vec<String>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct BucketMeta {
+            time_bucket: String,
+        }
+
+        // Try v3 format first (no `size` param), then v1/v2 format (`size=MONTH`).
+        let mut use_size_month = false;
+        let v3_buckets_url = format!("{}/api/timeline/buckets?albumId={}", self.base_url, album_id);
+        let buckets_resp = match self.http.get(&v3_buckets_url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => {
+                use_size_month = true;
+                let legacy_buckets_url = format!(
+                    "{}/api/timeline/buckets?size=MONTH&albumId={}",
+                    self.base_url, album_id
+                );
+                match self.http.get(&legacy_buckets_url).send().await {
+                    Ok(r) if r.status().is_success() => r,
+                    _ => return None,
+                }
+            }
+        };
+
+        let buckets: Vec<BucketMeta> = match buckets_resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    "failed to parse album timeline buckets '{}' ({}): {e}",
+                    album_name,
+                    album_id
+                );
+                return None;
+            }
+        };
+
+        if buckets.is_empty() {
+            return Some(Vec::new());
+        }
+
+        let mut ids = Vec::new();
+        for b in buckets {
+            let encoded_tb = b.time_bucket.replace('+', "%2B");
+            let bucket_url = if use_size_month {
+                format!(
+                    "{}/api/timeline/bucket?size=MONTH&albumId={}&timeBucket={}",
+                    self.base_url, album_id, encoded_tb
+                )
+            } else {
+                format!(
+                    "{}/api/timeline/bucket?albumId={}&timeBucket={}",
+                    self.base_url, album_id, encoded_tb
+                )
+            };
+
+            let resp = match self.http.get(&bucket_url).send().await {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    tracing::warn!(
+                        "GET /api/timeline/bucket album='{}' bucket='{}' returned {}",
+                        album_name,
+                        b.time_bucket,
+                        r.status()
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "GET /api/timeline/bucket album='{}' bucket='{}' failed: {e}",
+                        album_name,
+                        b.time_bucket
+                    );
+                    continue;
+                }
+            };
+
+            match resp.json::<serde_json::Value>().await {
+                Ok(val) => {
+                    if let Some(arr) = val.as_array() {
+                        // Legacy array of asset objects: [{ "id": "..." }, ...]
+                        for item in arr {
+                            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                                ids.push(id.to_string());
+                            }
+                        }
+                    } else if let Some(id_arr) = val.get("id").and_then(|v| v.as_array()) {
+                        // Columnar object (Immich v1.133+ / v2 / v3): { "id": ["...", ...] }
+                        for id in id_arr {
+                            if let Some(s) = id.as_str() {
+                                ids.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "failed to parse album timeline bucket '{}' ({}): {e}",
+                        album_name,
+                        b.time_bucket
+                    );
+                }
+            }
+        }
+
+        Some(ids)
     }
 
     pub async fn bulk_upload_check(
@@ -574,12 +721,26 @@ impl ImmichClient {
                     .file_name(filename.to_string())
             });
 
-        let form = multipart::Form::new()
-            .text("deviceAssetId", device_asset_id.to_string())
-            .text("deviceId", device_id.to_string())
-            .text("fileCreatedAt", file_created_at.to_rfc3339())
-            .text("fileModifiedAt", file_modified_at.to_rfc3339())
-            .part("assetData", file_part);
+        let is_v3 = self
+            .detect_server_info()
+            .await
+            .map(|i| i.is_v3)
+            .unwrap_or(false);
+
+        let form = if is_v3 {
+            multipart::Form::new()
+                .text("filename", filename.to_string())
+                .text("fileCreatedAt", file_created_at.to_rfc3339())
+                .text("fileModifiedAt", file_modified_at.to_rfc3339())
+                .part("assetData", file_part)
+        } else {
+            multipart::Form::new()
+                .text("deviceAssetId", device_asset_id.to_string())
+                .text("deviceId", device_id.to_string())
+                .text("fileCreatedAt", file_created_at.to_rfc3339())
+                .text("fileModifiedAt", file_modified_at.to_rfc3339())
+                .part("assetData", file_part)
+        };
 
         let url = format!("{}/api/assets", self.base_url);
         let resp = self
