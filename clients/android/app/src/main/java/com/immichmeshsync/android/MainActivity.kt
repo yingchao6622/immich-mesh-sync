@@ -185,6 +185,8 @@ private fun ImmichMeshSyncApp(
     var syncOptions by remember { mutableStateOf(SyncOptions()) }
     var healthInfo by remember { mutableStateOf<HealthResponse?>(null) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
+    var isScanning by remember { mutableStateOf(false) }
+    var isSyncRunning by remember { mutableStateOf(false) }
     var toolBusy by remember { mutableStateOf(false) }
     var pendingDialog by remember { mutableStateOf<PendingDeleteDialog?>(null) }
     val logs = remember { mutableStateListOf<String>() }
@@ -192,8 +194,8 @@ private fun ImmichMeshSyncApp(
     val isPausedRequested by runner.controller.isPaused.collectAsState()
     val scope = rememberCoroutineScope()
 
-    val isSyncActive = activeJob?.isActive == true
-    val isBusy = isSyncActive || toolBusy
+    val isSyncActive = isSyncRunning
+    val isBusy = isSyncRunning || isScanning || toolBusy
 
     fun appendLog(msg: String) {
         scope.launch(Dispatchers.Main) {
@@ -225,6 +227,7 @@ private fun ImmichMeshSyncApp(
 
     fun triggerScanPreview(jumpToPreview: Boolean) {
         if (isBusy) return
+        isScanning = true
         activeJob = scope.launch {
             if (settings.keepScreenOn) onKeepScreenOn(true)
             try {
@@ -236,6 +239,8 @@ private fun ImmichMeshSyncApp(
             } catch (t: Throwable) {
                 appendLog("❌ 扫描预览失败：${t.message}")
             } finally {
+                isScanning = false
+                activeJob = null
                 onKeepScreenOn(false)
             }
         }
@@ -243,6 +248,7 @@ private fun ImmichMeshSyncApp(
 
     fun triggerExecuteSync(useExistingPlan: SyncPlan?, options: SyncOptions) {
         if (isBusy) return
+        isSyncRunning = true
         currentTab = AppTab.SYNC
         activeJob = scope.launch {
             if (settings.keepScreenOn) onKeepScreenOn(true)
@@ -271,6 +277,8 @@ private fun ImmichMeshSyncApp(
                 // Clear stale plan after completion so next preview reflects latest state
                 syncPlan = null
             } finally {
+                isSyncRunning = false
+                activeJob = null
                 onKeepScreenOn(false)
             }
         }
