@@ -1004,6 +1004,35 @@ impl ImmichClient {
         Ok(resp)
     }
 
+    /// Stream thumbnail bytes (`thumbnail` or `preview`) directly from Immich for fast gallery previews.
+    pub async fn download_thumbnail(&self, asset_id: &str, size: &str) -> AppResult<Response> {
+        let clean_size = match size {
+            "preview" => "preview",
+            _ => "thumbnail",
+        };
+        let url = format!(
+            "{}/api/assets/{}/thumbnail?size={}",
+            self.base_url, asset_id, clean_size
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("GET thumbnail failed: {e}")))?;
+
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Err(AppError::NotFound(format!("immich thumbnail {asset_id} not found")));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Immich(format!(
+                "GET /api/assets/{asset_id}/thumbnail returned {}",
+                resp.status()
+            )));
+        }
+        Ok(resp)
+    }
+
     /// Bootstrap all existing assets from Immich with full metadata (filename, MIME, size, SHA-1, EXIF, album_name).
     /// Uses paginated `POST /api/search/metadata`, falling back to `/api/timeline/buckets` if unsupported.
     pub async fn fetch_all_timeline_assets(&self) -> AppResult<Vec<ImmichAssetSummary>> {

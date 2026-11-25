@@ -45,6 +45,8 @@ data class LocalAlbumSummary(
     val albumName: String?,
     val count: Int,
     val totalBytes: Long,
+    val coverUri: android.net.Uri? = null,
+    val items: List<LocalMediaItem> = emptyList(),
 )
 
 data class SyncPlan(
@@ -238,10 +240,13 @@ class SyncRunner(
             val uploadAlbums = uploadCandidates
                 .groupBy { it.bucketName?.trim()?.ifEmpty { null } }
                 .map { (name, list) ->
+                    val sortedNewest = list.sortedByDescending { it.takenAtSeconds }
                     LocalAlbumSummary(
                         albumName = name,
-                        count = list.size,
-                        totalBytes = list.sumOf { it.fileSize },
+                        count = sortedNewest.size,
+                        totalBytes = sortedNewest.sumOf { it.fileSize },
+                        coverUri = sortedNewest.firstOrNull()?.contentUri,
+                        items = sortedNewest,
                     )
                 }
                 .sortedByDescending { it.count }

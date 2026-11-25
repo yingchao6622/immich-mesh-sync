@@ -91,6 +91,7 @@ data class PullAlbumSummaryDto(
     @SerialName("album_name") val albumName: String? = null,
     @SerialName("missing_count") val missingCount: Long,
     @SerialName("missing_bytes") val missingBytes: Long,
+    @SerialName("cover_asset_id") val coverAssetId: String? = null,
 )
 
 @Serializable
@@ -359,6 +360,7 @@ class CoordinatorApi(
         cursorTakenAt: Long? = null,
         cursorAssetId: String? = null,
         selectedAlbums: List<String?>? = null,
+        order: String? = null,
     ): PullBatchResponse {
         val encodedId = java.net.URLEncoder.encode(deviceId, "UTF-8")
         val sb = StringBuilder("$base/api/v1/sync/pull-batch?device_id=$encodedId&limit=$limit")
@@ -374,11 +376,26 @@ class CoordinatorApi(
             val encodedAlbums = java.net.URLEncoder.encode(arrJson, "UTF-8")
             sb.append("&albums_json=$encodedAlbums")
         }
+        if (!order.isNullOrBlank()) {
+            val encodedOrder = java.net.URLEncoder.encode(order, "UTF-8")
+            sb.append("&order=$encodedOrder")
+        }
         val httpReq = authBuilder(sb.toString()).get().build()
         client.newCall(httpReq).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             check(resp.isSuccessful) { "pullBatch failed (${resp.code}): $text" }
             return json.decodeFromString(text)
+        }
+    }
+
+    fun fetchThumbnailBytes(assetId: String, size: String = "thumbnail"): ByteArray? {
+        val encodedAid = java.net.URLEncoder.encode(assetId, "UTF-8")
+        val cleanSize = if (size == "preview") "preview" else "thumbnail"
+        val url = "$base/api/v1/sync/thumbnail/$encodedAid?size=$cleanSize"
+        val httpReq = authBuilder(url).get().build()
+        client.newCall(httpReq).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            return resp.body?.bytes()
         }
     }
 

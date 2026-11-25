@@ -281,6 +281,8 @@ pub struct PullAlbumSummary {
     pub album_name: Option<String>,
     pub missing_count: i64,
     pub missing_bytes: i64,
+    #[serde(default)]
+    pub cover_asset_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -359,6 +361,7 @@ pub struct PullBatchQuery {
     pub cursor_taken_at: Option<i64>,
     pub cursor_asset_id: Option<String>,
     pub albums_json: Option<String>,
+    pub order: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

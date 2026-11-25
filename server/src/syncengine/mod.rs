@@ -604,6 +604,12 @@ impl SyncEngine {
             _ => None,
         };
 
+        let descending = query
+            .order
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("DESC"))
+            .unwrap_or(false);
+
         tokio::task::spawn_blocking(move || {
             let dev = store.get_device(&query.device_id)?.ok_or_else(|| {
                 AppError::NotFound(format!("device '{}' not registered", query.device_id))
@@ -620,6 +626,7 @@ impl SyncEngine {
                     .as_ref()
                     .map(|(ts, aid)| (*ts, aid.as_str())),
                 albums_filter.as_deref(),
+                descending,
                 limit,
             )?;
 

@@ -1,0 +1,1063 @@
+package com.immichmeshsync.android
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PlayCircleFilled
+import androidx.compose.material.icons.rounded.Preview
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private sealed class OpenedAlbum {
+    data class Cloud(val album: PullAlbumSummaryDto) : OpenedAlbum()
+    data class Local(val album: LocalAlbumSummary) : OpenedAlbum()
+}
+
+private sealed class LightboxTarget {
+    data class Remote(val item: PullAssetItemDto, val targetDir: String) : LightboxTarget()
+    data class Local(val item: LocalMediaItem) : LightboxTarget()
+}
+
+@Composable
+fun VisualPreviewTab(
+    plan: SyncPlan?,
+    settings: SyncSettings,
+    options: SyncOptions,
+    isBusy: Boolean,
+    onOptionsChange: (SyncOptions) -> Unit,
+    onRescan: () -> Unit,
+    onStartSync: () -> Unit,
+) {
+    if (plan == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Preview,
+                    contentDescription = null,
+                    modifier = Modifier.size(56.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Text("尚未生成同步预览", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "扫描预览是完全只读操作，不会修改手机相册或 Immich 中的任何照片。扫描后可直观浏览每个云端相册的封面与照片缩略图网格，再按相册勾选执行。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button(onClick = onRescan, enabled = !isBusy) {
+                    Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("立即扫描预览")
+                }
+            }
+        }
+        return
+    }
+
+    val context = LocalContext.current
+    val previewApi = remember(settings.serverUrl, settings.syncToken) {
+        CoordinatorApi(
+            baseUrl = settings.serverUrl,
+            token = settings.syncToken,
+            maxConcurrency = 12,
+        )
+    }
+    val thumbLoader = remember(context, previewApi) {
+        ThumbnailLoader(context.applicationContext, previewApi)
+    }
+
+    var openedAlbum by remember(plan.scannedAtMillis) { mutableStateOf<OpenedAlbum?>(null) }
+    var lightbox by remember { mutableStateOf<LightboxTarget?>(null) }
+
+    val cloudAlbums = plan.manifest.pullSummary.albums
+    val allAlbumKeys = remember(cloudAlbums) { cloudAlbums.map { it.albumName }.toSet() }
+    val effectiveSelected = options.selectedPullAlbums ?: allAlbumKeys
+
+    BackHandler(enabled = openedAlbum != null) {
+        openedAlbum = null
+    }
+
+    when (val opened = openedAlbum) {
+        is OpenedAlbum.Cloud -> {
+            CloudAlbumDetailScreen(
+                album = opened.album,
+                deviceId = settings.deviceId,
+                defaultAlbumName = settings.defaultUnassignedAlbum,
+                api = previewApi,
+                thumbLoader = thumbLoader,
+                isChecked = opened.album.albumName in effectiveSelected,
+                onToggleChecked = { checked ->
+                    val next = effectiveSelected.toMutableSet()
+                    if (checked) next.add(opened.album.albumName) else next.remove(opened.album.albumName)
+                    onOptionsChange(
+                        options.copy(
+                            enablePull = next.isNotEmpty() || options.enablePull,
+                            selectedPullAlbums = next,
+                        )
+                    )
+                },
+                onBack = { openedAlbum = null },
+                onItemClick = { item, dir -> lightbox = LightboxTarget.Remote(item, dir) },
+            )
+        }
+
+        is OpenedAlbum.Local -> {
+            LocalAlbumDetailScreen(
+                album = opened.album,
+                thumbLoader = thumbLoader,
+                onBack = { openedAlbum = null },
+                onItemClick = { item -> lightbox = LightboxTarget.Local(item) },
+            )
+        }
+
+        null -> {
+            AlbumOverviewScreen(
+                plan = plan,
+                defaultAlbumName = settings.defaultUnassignedAlbum,
+                options = options,
+                effectiveSelected = effectiveSelected,
+                allAlbumKeys = allAlbumKeys,
+                isBusy = isBusy,
+                thumbLoader = thumbLoader,
+                onOptionsChange = onOptionsChange,
+                onRescan = onRescan,
+                onStartSync = onStartSync,
+                onOpenCloudAlbum = { openedAlbum = OpenedAlbum.Cloud(it) },
+                onOpenLocalAlbum = { openedAlbum = OpenedAlbum.Local(it) },
+            )
+        }
+    }
+
+    lightbox?.let { target ->
+        AssetLightboxDialog(
+            target = target,
+            thumbLoader = thumbLoader,
+            onDismiss = { lightbox = null },
+        )
+    }
+}
+
+@Composable
+private fun AlbumOverviewScreen(
+    plan: SyncPlan,
+    defaultAlbumName: String,
+    options: SyncOptions,
+    effectiveSelected: Set<String?>,
+    allAlbumKeys: Set<String?>,
+    isBusy: Boolean,
+    thumbLoader: ThumbnailLoader,
+    onOptionsChange: (SyncOptions) -> Unit,
+    onRescan: () -> Unit,
+    onStartSync: () -> Unit,
+    onOpenCloudAlbum: (PullAlbumSummaryDto) -> Unit,
+    onOpenLocalAlbum: (LocalAlbumSummary) -> Unit,
+) {
+    val cloudAlbums = plan.manifest.pullSummary.albums
+    val selectedAlbumCount = cloudAlbums.count { it.albumName in effectiveSelected }
+    val selectedPullCount = if (cloudAlbums.isEmpty()) {
+        plan.manifest.pullSummary.missingCount
+    } else {
+        cloudAlbums.filter { it.albumName in effectiveSelected }.sumOf { it.missingCount }
+    }
+    val selectedPullBytes = if (cloudAlbums.isEmpty()) {
+        plan.manifest.pullSummary.missingTotalBytes
+    } else {
+        cloudAlbums.filter { it.albumName in effectiveSelected }.sumOf { it.missingBytes }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // 1. Compact Header + Phase Toggle Chips
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "相册同步预览",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    "本机 ${plan.localItems.size} 项 · 剩余空间 ${formatBytes(plan.availableStorageBytes)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    "点击任意相册卡片即可浏览照片缩略图网格",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            IconButton(onClick = onRescan, enabled = !isBusy) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "重新扫描")
+                            }
+                        }
+
+                        if (plan.availableStorageBytes < selectedPullBytes && options.enablePull) {
+                            Text(
+                                "⚠️ 剩余空间不足以拉取已选 ${formatBytes(selectedPullBytes)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = options.enableUpload,
+                                onClick = { onOptionsChange(options.copy(enableUpload = !options.enableUpload)) },
+                                label = {
+                                    Text(
+                                        "上传 ${plan.uploadCandidates.size}",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (options.enableUpload) Icons.Rounded.Check else Icons.Rounded.CloudUpload,
+                                        null,
+                                        Modifier.size(16.dp),
+                                    )
+                                },
+                            )
+                            FilterChip(
+                                selected = options.enablePull,
+                                onClick = { onOptionsChange(options.copy(enablePull = !options.enablePull)) },
+                                label = {
+                                    Text(
+                                        "拉取 $selectedPullCount",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (options.enablePull) Icons.Rounded.Check else Icons.Rounded.CloudDownload,
+                                        null,
+                                        Modifier.size(16.dp),
+                                    )
+                                },
+                            )
+                            if (plan.manifest.deletedCandidates.isNotEmpty()) {
+                                FilterChip(
+                                    selected = options.enableArchiveDeletes,
+                                    onClick = {
+                                        onOptionsChange(
+                                            options.copy(enableArchiveDeletes = !options.enableArchiveDeletes)
+                                        )
+                                    },
+                                    label = { Text("留存 ${plan.manifest.deletedCandidates.size}") },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.DeleteOutline, null, Modifier.size(16.dp))
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Local Upload Albums Section
+            if (plan.uploadAlbums.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "本机待上传相册（${plan.uploadAlbums.size} 个 · ${plan.uploadCandidates.size} 项 · ${formatBytes(plan.uploadCandidateBytes)}）",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+
+                items(plan.uploadAlbums, key = { "local:${it.albumName ?: "__null__"}" }) { alb ->
+                    LocalAlbumCoverCard(
+                        album = alb,
+                        thumbLoader = thumbLoader,
+                        enabled = options.enableUpload,
+                        onClick = { onOpenLocalAlbum(alb) },
+                    )
+                }
+            }
+
+            // 3. Cloud Pull Albums Section
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "云端相册（已选 $selectedAlbumCount / ${cloudAlbums.size} 个）",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = "共 $selectedPullCount 项 · ${formatBytes(selectedPullBytes)} · 落盘 DCIM/<相册名>",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (cloudAlbums.isNotEmpty()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            TextButton(
+                                onClick = {
+                                    onOptionsChange(
+                                        options.copy(
+                                            enablePull = true,
+                                            selectedPullAlbums = allAlbumKeys,
+                                        )
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) {
+                                Text("全选", style = MaterialTheme.typography.labelMedium)
+                            }
+                            TextButton(
+                                onClick = {
+                                    onOptionsChange(options.copy(selectedPullAlbums = emptySet()))
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) {
+                                Text("全不选", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (cloudAlbums.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = if (plan.manifest.pullSummary.missingCount == 0L) {
+                                "✅ 所有云端相册均已同步到本机，暂无待拉取项。"
+                            } else {
+                                "待拉取 ${plan.manifest.pullSummary.missingCount} 项（约 ${formatBytes(plan.manifest.pullSummary.missingTotalBytes)}），请更新服务端镜像以启用按相册封面预览。"
+                            },
+                            modifier = Modifier.padding(16.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            } else {
+                items(cloudAlbums, key = { "cloud:${it.albumName ?: "__unassigned__"}" }) { alb ->
+                    val isChecked = alb.albumName in effectiveSelected
+                    CloudAlbumCoverCard(
+                        album = alb,
+                        defaultAlbumName = defaultAlbumName,
+                        thumbLoader = thumbLoader,
+                        isChecked = isChecked,
+                        onToggleChecked = { checked ->
+                            val next = effectiveSelected.toMutableSet()
+                            if (checked) next.add(alb.albumName) else next.remove(alb.albumName)
+                            onOptionsChange(
+                                options.copy(
+                                    enablePull = next.isNotEmpty() || options.enablePull,
+                                    selectedPullAlbums = next,
+                                )
+                            )
+                        },
+                        onClick = { onOpenCloudAlbum(alb) },
+                    )
+                }
+            }
+        }
+
+        // Fixed Bottom Start Sync Bar
+        Surface(
+            tonalElevation = 3.dp,
+            shadowElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            ) {
+                val canStart = !isBusy && (
+                    options.enableUpload ||
+                        (options.enablePull && (cloudAlbums.isEmpty() || selectedAlbumCount > 0)) ||
+                        options.enableArchiveDeletes
+                    )
+                Button(
+                    onClick = onStartSync,
+                    enabled = canStart,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    val summaryLabel = buildString {
+                        append("按已勾选项开始同步")
+                        if (options.enablePull && selectedPullCount > 0) {
+                            append("（拉取 $selectedPullCount 项 · ${formatBytes(selectedPullBytes)}）")
+                        }
+                    }
+                    Text(
+                        text = summaryLabel,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudAlbumCoverCard(
+    album: PullAlbumSummaryDto,
+    defaultAlbumName: String,
+    thumbLoader: ThumbnailLoader,
+    isChecked: Boolean,
+    onToggleChecked: (Boolean) -> Unit,
+    onClick: () -> Unit,
+) {
+    val displayName = album.albumName?.takeIf { it.isNotBlank() } ?: "未归类 → $defaultAlbumName"
+    val targetDir = "DCIM/${album.albumName?.takeIf { it.isNotBlank() } ?: defaultAlbumName}"
+
+    OutlinedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1.15f),
+            ) {
+                RemoteThumbnailImage(
+                    loader = thumbLoader,
+                    assetId = album.coverAssetId,
+                    contentDescription = displayName,
+                    size = "thumbnail",
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                // Subtle bottom scrim for count pill readability
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f))
+                            )
+                        ),
+                )
+
+                // Top-right selection checkbox pill
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.45f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Checkbox(
+                        checked = isChecked,
+                        onCheckedChange = onToggleChecked,
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = MaterialTheme.colorScheme.primary,
+                            uncheckedColor = Color.White,
+                            checkmarkColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                    )
+                }
+
+                // Bottom-right count & size badge
+                Text(
+                    text = "${album.missingCount} 项 · ${formatBytes(album.missingBytes)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
+
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = targetDir,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalAlbumCoverCard(
+    album: LocalAlbumSummary,
+    thumbLoader: ThumbnailLoader,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val displayName = album.albumName?.takeIf { it.isNotBlank() } ?: "未分类"
+
+    OutlinedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1.25f),
+            ) {
+                LocalThumbnailImage(
+                    loader = thumbLoader,
+                    uri = album.coverUri,
+                    contentDescription = displayName,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f))
+                            )
+                        ),
+                )
+                Text(
+                    text = "${album.count} 项 · ${formatBytes(album.totalBytes)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (enabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                            else Color.Black.copy(alpha = 0.55f)
+                        )
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = if (enabled) "待上传" else "已跳过",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudAlbumDetailScreen(
+    album: PullAlbumSummaryDto,
+    deviceId: String,
+    defaultAlbumName: String,
+    api: CoordinatorApi,
+    thumbLoader: ThumbnailLoader,
+    isChecked: Boolean,
+    onToggleChecked: (Boolean) -> Unit,
+    onBack: () -> Unit,
+    onItemClick: (PullAssetItemDto, String) -> Unit,
+) {
+    val displayName = album.albumName?.takeIf { it.isNotBlank() } ?: "未归类 → $defaultAlbumName"
+    val targetDir = "DCIM/${album.albumName?.takeIf { it.isNotBlank() } ?: defaultAlbumName}"
+
+    val items = remember(album.albumName) { mutableStateListOf<PullAssetItemDto>() }
+    var isLoading by remember(album.albumName) { mutableStateOf(false) }
+    var hasMore by remember(album.albumName) { mutableStateOf(true) }
+    var cursorTakenAt by remember(album.albumName) { mutableStateOf<Long?>(null) }
+    var cursorAssetId by remember(album.albumName) { mutableStateOf<String?>(null) }
+    var loadError by remember(album.albumName) { mutableStateOf<String?>(null) }
+
+    val gridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+
+    fun loadNextPage() {
+        if (isLoading || !hasMore) return
+        isLoading = true
+        loadError = null
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    api.pullBatch(
+                        deviceId = deviceId,
+                        limit = 90,
+                        cursorTakenAt = cursorTakenAt,
+                        cursorAssetId = cursorAssetId,
+                        selectedAlbums = listOf(album.albumName),
+                        order = "DESC",
+                    )
+                }
+            }
+            result.onSuccess { batch ->
+                items.addAll(batch.items)
+                cursorTakenAt = batch.nextCursorTakenAt
+                cursorAssetId = batch.nextCursorAssetId
+                hasMore = batch.hasMore && batch.items.isNotEmpty()
+            }.onFailure { err ->
+                loadError = err.message ?: "加载相册照片失败"
+                hasMore = false
+            }
+            isLoading = false
+        }
+    }
+
+    LaunchedEffect(album.albumName) {
+        loadNextPage()
+    }
+
+    val shouldLoadMore by remember {
+        derivedStateOf {
+            val layoutInfo = gridState.layoutInfo
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            hasMore && !isLoading && items.isNotEmpty() && lastVisible >= items.size - 18
+        }
+    }
+    LaunchedEffect(shouldLoadMore) {
+        if (shouldLoadMore) loadNextPage()
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Detail Top Header
+        Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回相册列表")
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${album.missingCount} 项 · ${formatBytes(album.missingBytes)} · $targetDir",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(end = 4.dp),
+                ) {
+                    Text("同步", style = MaterialTheme.typography.labelMedium)
+                    Checkbox(checked = isChecked, onCheckedChange = onToggleChecked)
+                }
+            }
+        }
+
+        if (loadError != null && items.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("加载失败：$loadError", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    Button(onClick = {
+                        hasMore = true
+                        loadNextPage()
+                    }) { Text("重试") }
+                }
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                state = gridState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                items(items, key = { it.immichAssetId }) { item ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1f)
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { onItemClick(item, targetDir) },
+                    ) {
+                        RemoteThumbnailImage(
+                            loader = thumbLoader,
+                            assetId = item.immichAssetId,
+                            contentDescription = item.originalFilename,
+                            size = "thumbnail",
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        if (item.mediaType.equals("VIDEO", ignoreCase = true)) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayCircleFilled,
+                                contentDescription = "视频",
+                                tint = Color.White.copy(alpha = 0.9f),
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(4.dp)
+                                    .size(22.dp),
+                            )
+                        }
+                    }
+                }
+
+                if (isLoading) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
+                        }
+                    }
+                } else if (!hasMore && items.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Text(
+                            text = "已加载全部 ${items.size} 项",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp),
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalAlbumDetailScreen(
+    album: LocalAlbumSummary,
+    thumbLoader: ThumbnailLoader,
+    onBack: () -> Unit,
+    onItemClick: (LocalMediaItem) -> Unit,
+) {
+    val displayName = album.albumName?.takeIf { it.isNotBlank() } ?: "未分类"
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回相册列表")
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "本机 · $displayName",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "待上传 ${album.count} 项 · ${formatBytes(album.totalBytes)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(3),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            items(album.items, key = { it.localId }) { item ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1f)
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { onItemClick(item) },
+                ) {
+                    LocalThumbnailImage(
+                        loader = thumbLoader,
+                        uri = item.contentUri,
+                        contentDescription = item.displayName,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (item.mediaType.equals("VIDEO", ignoreCase = true)) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayCircleFilled,
+                            contentDescription = "视频",
+                            tint = Color.White.copy(alpha = 0.9f),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(4.dp)
+                                .size(22.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AssetLightboxDialog(
+    target: LightboxTarget,
+    thumbLoader: ThumbnailLoader,
+    onDismiss: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .clip(RoundedCornerShape(20.dp)),
+            tonalElevation = 6.dp,
+        ) {
+            Column {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 240.dp, max = 460.dp)
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when (target) {
+                        is LightboxTarget.Remote -> RemoteThumbnailImage(
+                            loader = thumbLoader,
+                            assetId = target.item.immichAssetId,
+                            contentDescription = target.item.originalFilename,
+                            size = "preview",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+
+                        is LightboxTarget.Local -> LocalThumbnailImage(
+                            loader = thumbLoader,
+                            uri = target.item.contentUri,
+                            contentDescription = target.item.displayName,
+                            targetPx = 1080,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.5f)),
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = Color.White)
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    when (target) {
+                        is LightboxTarget.Remote -> {
+                            Text(
+                                text = target.item.originalFilename,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "目标目录：${target.targetDir}  ·  ${formatBytes(target.item.fileSize)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = "拍摄时间：${formatPreviewDateTime(target.item.canonicalTakenAt)}  ·  ${target.item.mediaType}  ·  EXIF: ${target.item.exifStatus}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        is LightboxTarget.Local -> {
+                            Text(
+                                text = target.item.displayName,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "本机相册：${target.item.bucketName ?: "未分类"}  ·  ${formatBytes(target.item.fileSize)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = "拍摄时间：${formatPreviewDateTime(target.item.takenAtSeconds)}  ·  ${target.item.mediaType}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatPreviewDateTime(epochSec: Long): String {
+    if (epochSec <= 0L) return "-"
+    return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(epochSec * 1000L))
+}

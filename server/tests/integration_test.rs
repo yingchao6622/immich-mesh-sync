@@ -1318,6 +1318,15 @@ async fn test_bootstrap_immich_search_metadata_full() {
                     }))
                 }
             }),
+        )
+        .route(
+            "/api/assets/{id}/thumbnail",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/webp")],
+                    b"FAKE-WEBP-THUMB".to_vec(),
+                )
+            }),
         );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1400,6 +1409,7 @@ async fn test_bootstrap_immich_search_metadata_full() {
     assert_eq!(st, StatusCode::OK);
     let albums_arr = m_val["pull_summary"]["albums"].as_array().unwrap();
     assert_eq!(albums_arr.len(), 2);
+    assert!(albums_arr.iter().all(|a| a["cover_asset_id"].as_str().is_some()));
 
     // Verify albums_json filters pull-batch to only selected albums
     let filtered_resp = app
@@ -1419,6 +1429,46 @@ async fn test_bootstrap_immich_search_metadata_full() {
             .unwrap();
     assert_eq!(filtered.items.len(), 1);
     assert_eq!(filtered.items[0].immich_asset_id, "meta-img-1");
+
+    // Verify order=DESC returns newest item first (for gallery preview)
+    let desc_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sync/pull-batch?device_id=alb-phone&limit=50&order=DESC")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(desc_resp.status(), StatusCode::OK);
+    let desc_pulled: PullBatchResponse =
+        serde_json::from_slice(&desc_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(desc_pulled.items.len(), 2);
+    assert_eq!(desc_pulled.items[0].immich_asset_id, "meta-img-2");
+    assert_eq!(desc_pulled.items[1].immich_asset_id, "meta-img-1");
+
+    // Verify thumbnail proxy endpoint streams Immich thumbnail with content-type
+    let thumb_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sync/thumbnail/meta-img-1?size=thumbnail")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(thumb_resp.status(), StatusCode::OK);
+    assert_eq!(
+        thumb_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/webp"
+    );
+    let thumb_bytes = thumb_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&thumb_bytes[..], b"FAKE-WEBP-THUMB");
 }
 
 #[tokio::test]

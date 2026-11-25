@@ -41,6 +41,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/sync/pull-batch", get(handle_pull_batch))
         .route("/api/v1/sync/download/{asset_id}", get(handle_download))
+        .route("/api/v1/sync/thumbnail/{asset_id}", get(handle_thumbnail))
         .route("/api/v1/sync/ack-pulled", post(handle_ack_pulled))
         .route("/api/v1/sync/ack-cleaned", post(handle_ack_cleaned))
         .route_layer(middleware::from_fn_with_state(
@@ -385,6 +386,35 @@ async fn handle_download(
     resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
     resp.headers_mut()
         .insert("x-exif-patched", HeaderValue::from_static("false"));
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct ThumbnailQuery {
+    size: Option<String>,
+}
+
+async fn handle_thumbnail(
+    State(state): State<AppState>,
+    Path(asset_id): Path<String>,
+    Query(query): Query<ThumbnailQuery>,
+) -> AppResult<Response> {
+    let size = query.size.as_deref().unwrap_or("thumbnail");
+    let upstream = state.engine.immich.download_thumbnail(&asset_id, size).await?;
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("image/webp"));
+
+    let stream = upstream.bytes_stream();
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=86400"),
+    );
     Ok(resp)
 }
 

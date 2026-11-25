@@ -484,17 +484,28 @@ impl Store {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             r#"
-            SELECT a.album_name, COUNT(*) AS cnt, COALESCE(SUM(a.file_size), 0) AS bytes
-            FROM assets a
-            WHERE a.global_status = 'ACTIVE'
-              AND NOT EXISTS (
-                  SELECT 1 FROM device_assets da
-                  WHERE da.device_id = ?1
-                    AND da.immich_asset_id = a.immich_asset_id
-                    AND da.state = 'PRESENT'
-              )
-            GROUP BY a.album_name
-            ORDER BY cnt DESC, a.album_name ASC
+            WITH missing AS (
+                SELECT a.immich_asset_id, a.album_name, a.file_size,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY a.album_name
+                           ORDER BY a.canonical_taken_at DESC, a.immich_asset_id DESC
+                       ) AS rn
+                FROM assets a
+                WHERE a.global_status = 'ACTIVE'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM device_assets da
+                      WHERE da.device_id = ?1
+                        AND da.immich_asset_id = a.immich_asset_id
+                        AND da.state = 'PRESENT'
+                  )
+            )
+            SELECT album_name,
+                   COUNT(*) AS cnt,
+                   COALESCE(SUM(file_size), 0) AS bytes,
+                   MAX(CASE WHEN rn = 1 THEN immich_asset_id END) AS cover_asset_id
+            FROM missing
+            GROUP BY album_name
+            ORDER BY cnt DESC, album_name ASC
             "#,
         )?;
         let rows = stmt
@@ -503,6 +514,7 @@ impl Store {
                     album_name: r.get(0)?,
                     missing_count: r.get(1)?,
                     missing_bytes: r.get(2)?,
+                    cover_asset_id: r.get(3)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -514,6 +526,7 @@ impl Store {
         device_id: &str,
         cursor: Option<(i64, &str)>,
         albums_filter: Option<&[Option<String>]>,
+        descending: bool,
         limit: usize,
     ) -> AppResult<(Vec<PullAssetItem>, bool)> {
         if let Some(filter) = albums_filter {
@@ -563,8 +576,9 @@ impl Store {
         if let Some((cursor_taken_at, cursor_asset_id)) = cursor {
             let p_ts = dyn_params.len() + 1;
             let p_aid = dyn_params.len() + 2;
+            let op = if descending { "<" } else { ">" };
             sql.push_str(&format!(
-                " AND (a.canonical_taken_at > ?{p_ts} OR (a.canonical_taken_at = ?{p_ts} AND a.immich_asset_id > ?{p_aid}))"
+                " AND (a.canonical_taken_at {op} ?{p_ts} OR (a.canonical_taken_at = ?{p_ts} AND a.immich_asset_id {op} ?{p_aid}))"
             ));
             dyn_params.push(rusqlite::types::Value::Integer(cursor_taken_at));
             dyn_params.push(rusqlite::types::Value::Text(cursor_asset_id.to_string()));
@@ -598,8 +612,9 @@ impl Store {
         }
 
         let p_lim = dyn_params.len() + 1;
+        let dir = if descending { "DESC" } else { "ASC" };
         sql.push_str(&format!(
-            " ORDER BY a.canonical_taken_at ASC, a.immich_asset_id ASC LIMIT ?{p_lim}"
+            " ORDER BY a.canonical_taken_at {dir}, a.immich_asset_id {dir} LIMIT ?{p_lim}"
         ));
         dyn_params.push(rusqlite::types::Value::Integer(fetch_limit));
 
