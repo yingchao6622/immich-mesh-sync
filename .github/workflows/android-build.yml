@@ -36,8 +36,9 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode release keystore from Secrets (when configured)
+      - name: Decode release keystore from Secrets (non-PR builds only)
         id: keystore
+        if: github.event_name != 'pull_request'
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
@@ -50,7 +51,8 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build Debug & Release APKs
+      - name: Build Signed Release & Debug APKs
+        if: github.event_name != 'pull_request' && steps.keystore.outputs.signed == 'true'
         working-directory: clients/android
         env:
           ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
@@ -59,7 +61,14 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug assembleRelease --stacktrace
+          ./gradlew assembleDebug assembleRelease
+
+      - name: Build Unsigned APKs (PR / contributor fallback without Secrets)
+        if: github.event_name == 'pull_request' || steps.keystore.outputs.signed != 'true'
+        working-directory: clients/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug assembleRelease
 
       - name: Clean up temporary keystore
         if: always()
