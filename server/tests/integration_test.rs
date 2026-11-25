@@ -1458,15 +1458,16 @@ async fn test_immich_v3_album_mapping_via_timeline_buckets() {
         .route(
             "/api/timeline/buckets",
             get(|Query(q): Query<AlbumTimelineQuery>| async move {
+                // Immich v3.3+/v3.4 returns date-only YYYY-MM-DD bucket IDs
                 match q.album_id.as_deref() {
                     Some("alb-cam") => Json(json!([
-                        { "timeBucket": "2026-03-01T00:00:00.000Z", "count": 2 }
+                        { "timeBucket": "2026-03-01", "count": 2 }
                     ])),
                     Some("alb-ss") => Json(json!([
-                        { "timeBucket": "2026-03-01T00:00:00.000Z", "count": 1 }
+                        { "timeBucket": "2026-03-01", "count": 1 }
                     ])),
                     Some("alb-wx") => Json(json!([
-                        { "timeBucket": "2026-02-01T00:00:00.000Z", "count": 1 }
+                        { "timeBucket": "2026-02-01", "count": 1 }
                     ])),
                     _ => Json(json!([])),
                 }
@@ -1475,6 +1476,7 @@ async fn test_immich_v3_album_mapping_via_timeline_buckets() {
         .route(
             "/api/timeline/bucket",
             get(|Query(q): Query<AlbumTimelineQuery>| async move {
+                // Immich v3.4 getTimeBucket requires YYYY-MM-DDT00:00:00.000Z (bare date yields empty on non-UTC TZ)
                 match (q.album_id.as_deref(), q.time_bucket.as_deref()) {
                     (Some("alb-cam"), Some("2026-03-01T00:00:00.000Z")) => {
                         Json(json!({ "id": ["v3-shot-1", "v3-cam-1"] }))

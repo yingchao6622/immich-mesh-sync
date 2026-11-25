@@ -450,12 +450,13 @@ impl ImmichClient {
         Ok(map)
     }
 
-    /// Fetch all asset IDs belonging to an album across Immich v1/v2/v3.
+    /// Fetch all asset IDs belonging to an album across Immich v1/v2/v3 (including v3.4+).
     ///
-    /// Immich v3 removed the embedded `assets` array and `withoutAssets` query param from
-    /// `GET /api/albums/{id}`; instead, album contents are enumerated via album-scoped timeline
-    /// buckets (`GET /api/timeline/buckets?albumId={id}` + `GET /api/timeline/bucket`).
-    /// Falls back to `GET /api/albums/{id}` for older Immich servers that embed `assets`.
+    /// - Strategy 1: Album-scoped timeline (`GET /api/timeline/buckets?albumId={id}` +
+    ///   `GET /api/timeline/bucket`), normalizing date-only `YYYY-MM-DD` bucket IDs returned by
+    ///   Immich v3.3+/v3.4 to `YYYY-MM-DDT00:00:00.000Z` (with fallback to raw value).
+    /// - Strategy 2: Paginated `POST /api/search/metadata` filtered by `albumIds`.
+    /// - Strategy 3: Embedded `assets` array on `GET /api/albums/{id}` (Immich v1/v2).
     async fn fetch_album_asset_ids(&self, album_id: &str, album_name: &str) -> Vec<String> {
         // 1. Primary path (Immich v3 & v1.133+/v2): album-scoped timeline buckets
         if let Some(ids) = self
@@ -467,49 +468,38 @@ impl ImmichClient {
             }
         }
 
-        // 2. Fallback path (Immich v1/v2): embedded `assets` array on GET /api/albums/{id}
+        // 2. Fallback path: GET /api/albums/{id} embedded `assets` (Immich v1/v2)
         let detail_url = format!("{}/api/albums/{}", self.base_url, album_id);
-        let detail_resp = match self.http.get(&detail_url).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                tracing::warn!(
-                    "GET /api/albums/{} ('{}') returned {}",
-                    album_id,
-                    album_name,
-                    r.status()
-                );
-                return Vec::new();
+        if let Ok(r) = self.http.get(&detail_url).send().await {
+            if r.status().is_success() {
+                #[derive(Deserialize)]
+                struct AlbumAssetRef {
+                    id: String,
+                }
+                #[derive(Deserialize)]
+                struct AlbumDetail {
+                    #[serde(default)]
+                    assets: Vec<AlbumAssetRef>,
+                }
+                if let Ok(detail) = r.json::<AlbumDetail>().await {
+                    if !detail.assets.is_empty() {
+                        return detail.assets.into_iter().map(|a| a.id).collect();
+                    }
+                }
             }
-            Err(e) => {
-                tracing::warn!(
-                    "GET /api/albums/{} ('{}') failed: {e}",
-                    album_id,
-                    album_name
-                );
-                return Vec::new();
-            }
-        };
+        }
 
-        #[derive(Deserialize)]
-        struct AlbumAssetRef {
-            id: String,
-        }
-        #[derive(Deserialize)]
-        struct AlbumDetail {
-            #[serde(default)]
-            assets: Vec<AlbumAssetRef>,
-        }
-        match detail_resp.json::<AlbumDetail>().await {
-            Ok(detail) => detail.assets.into_iter().map(|a| a.id).collect(),
-            Err(e) => {
-                tracing::warn!(
-                    "failed to parse album detail '{}' ({}): {e}",
-                    album_name,
-                    album_id
-                );
-                Vec::new()
+        // 3. Final fallback: POST /api/search/metadata filtered by albumIds
+        if let Some(ids) = self
+            .fetch_album_asset_ids_via_search(album_id, album_name)
+            .await
+        {
+            if !ids.is_empty() {
+                return ids;
             }
         }
+
+        Vec::new()
     }
 
     async fn fetch_album_asset_ids_via_timeline(
@@ -528,7 +518,18 @@ impl ImmichClient {
         let v3_buckets_url = format!("{}/api/timeline/buckets?albumId={}", self.base_url, album_id);
         let buckets_resp = match self.http.get(&v3_buckets_url).send().await {
             Ok(r) if r.status().is_success() => r,
-            _ => {
+            first_err => {
+                if let Ok(r) = first_err {
+                    let st = r.status();
+                    let body = r.text().await.unwrap_or_default();
+                    tracing::debug!(
+                        "GET /api/timeline/buckets?albumId={} ('{}') returned {}: {}, retrying with size=MONTH",
+                        album_id,
+                        album_name,
+                        st,
+                        &body[..body.len().min(200)]
+                    );
+                }
                 use_size_month = true;
                 let legacy_buckets_url = format!(
                     "{}/api/timeline/buckets?size=MONTH&albumId={}",
@@ -536,7 +537,21 @@ impl ImmichClient {
                 );
                 match self.http.get(&legacy_buckets_url).send().await {
                     Ok(r) if r.status().is_success() => r,
-                    _ => return None,
+                    Ok(r) => {
+                        let st = r.status();
+                        let body = r.text().await.unwrap_or_default();
+                        tracing::warn!(
+                            "GET /api/timeline/buckets ('{}') returned {}: {}",
+                            album_name,
+                            st,
+                            &body[..body.len().min(200)]
+                        );
+                        return None;
+                    }
+                    Err(e) => {
+                        tracing::warn!("GET /api/timeline/buckets ('{}') failed: {e}", album_name);
+                        return None;
+                    }
                 }
             }
         };
@@ -559,69 +574,135 @@ impl ImmichClient {
 
         let mut ids = Vec::new();
         for b in buckets {
-            let encoded_tb = b.time_bucket.replace('+', "%2B");
-            let bucket_url = if use_size_month {
-                format!(
-                    "{}/api/timeline/bucket?size=MONTH&albumId={}&timeBucket={}",
-                    self.base_url, album_id, encoded_tb
-                )
-            } else {
-                format!(
-                    "{}/api/timeline/bucket?albumId={}&timeBucket={}",
-                    self.base_url, album_id, encoded_tb
-                )
-            };
+            let candidates = candidate_time_buckets(&b.time_bucket);
+            let mut bucket_ids = Vec::new();
+            let mut last_err: Option<String> = None;
 
-            let resp = match self.http.get(&bucket_url).send().await {
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => {
-                    tracing::warn!(
-                        "GET /api/timeline/bucket album='{}' bucket='{}' returned {}",
-                        album_name,
-                        b.time_bucket,
-                        r.status()
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "GET /api/timeline/bucket album='{}' bucket='{}' failed: {e}",
-                        album_name,
-                        b.time_bucket
-                    );
-                    continue;
-                }
-            };
+            for tb in &candidates {
+                let encoded_tb = tb.replace('+', "%2B");
+                let bucket_url = if use_size_month {
+                    format!(
+                        "{}/api/timeline/bucket?size=MONTH&albumId={}&timeBucket={}",
+                        self.base_url, album_id, encoded_tb
+                    )
+                } else {
+                    format!(
+                        "{}/api/timeline/bucket?albumId={}&timeBucket={}",
+                        self.base_url, album_id, encoded_tb
+                    )
+                };
 
-            match resp.json::<serde_json::Value>().await {
-                Ok(val) => {
-                    if let Some(arr) = val.as_array() {
-                        // Legacy array of asset objects: [{ "id": "..." }, ...]
-                        for item in arr {
-                            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                                ids.push(id.to_string());
+                match self.http.get(&bucket_url).send().await {
+                    Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
+                        Ok(val) => {
+                            let extracted = extract_ids_from_bucket_json(&val);
+                            if !extracted.is_empty() {
+                                bucket_ids = extracted;
+                                break;
                             }
+                            last_err = Some(format!("200 OK but 0 IDs for timeBucket={tb}"));
                         }
-                    } else if let Some(id_arr) = val.get("id").and_then(|v| v.as_array()) {
-                        // Columnar object (Immich v1.133+ / v2 / v3): { "id": ["...", ...] }
-                        for id in id_arr {
-                            if let Some(s) = id.as_str() {
-                                ids.push(s.to_string());
-                            }
+                        Err(e) => {
+                            last_err = Some(format!("parse error for timeBucket={tb}: {e}"));
                         }
+                    },
+                    Ok(r) => {
+                        let st = r.status();
+                        let body = r.text().await.unwrap_or_default();
+                        last_err = Some(format!(
+                            "HTTP {st} for timeBucket={tb}: {}",
+                            &body[..body.len().min(160)]
+                        ));
+                    }
+                    Err(e) => {
+                        last_err = Some(format!("request error for timeBucket={tb}: {e}"));
                     }
                 }
-                Err(e) => {
+            }
+
+            if bucket_ids.is_empty() {
+                if let Some(err) = last_err {
                     tracing::warn!(
-                        "failed to parse album timeline bucket '{}' ({}): {e}",
+                        "GET /api/timeline/bucket album='{}' raw_bucket='{}' yielded 0 IDs ({err})",
                         album_name,
                         b.time_bucket
                     );
                 }
+            } else {
+                ids.extend(bucket_ids);
             }
         }
 
         Some(ids)
+    }
+
+    async fn fetch_album_asset_ids_via_search(
+        &self,
+        album_id: &str,
+        album_name: &str,
+    ) -> Option<Vec<String>> {
+        #[derive(Deserialize)]
+        struct SearchIdItem {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SearchPage {
+            #[serde(default)]
+            items: Vec<SearchIdItem>,
+            #[serde(default)]
+            next_page: Option<serde_json::Value>,
+        }
+        #[derive(Deserialize)]
+        struct SearchResp {
+            assets: SearchPage,
+        }
+
+        let url = format!("{}/api/search/metadata", self.base_url);
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut page: u64 = 1;
+
+        loop {
+            let payload = json!({
+                "albumIds": [album_id],
+                "page": page,
+                "size": 1000,
+                "withDeleted": false
+            });
+            let resp = match self.http.post(&url).json(&payload).send().await {
+                Ok(r) if r.status().is_success() => r,
+                _ => return None,
+            };
+            let parsed: SearchResp = match resp.json().await {
+                Ok(p) => p,
+                Err(_) => return None,
+            };
+            let count = parsed.assets.items.len();
+            for item in parsed.assets.items {
+                if seen.insert(item.id.clone()) {
+                    out.push(item.id);
+                }
+            }
+            let next = parsed.assets.next_page.and_then(|v| match v {
+                serde_json::Value::Number(n) => n.as_u64(),
+                serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+                _ => None,
+            });
+            match next {
+                Some(np) if np > page && count > 0 && page < 10_000 => page = np,
+                _ => break,
+            }
+        }
+
+        if !out.is_empty() {
+            tracing::info!(
+                "bootstrap album '{}' resolved {} assets via /api/search/metadata fallback",
+                album_name,
+                out.len()
+            );
+        }
+        Some(out)
     }
 
     pub async fn bulk_upload_check(
@@ -1283,6 +1364,39 @@ fn infer_mime_type(filename: &str, media_type: MediaType) -> String {
     } else {
         "image/jpeg".to_string()
     }
+}
+
+/// Immich v3.3+/v3.4 `GET /api/timeline/buckets` returns date-only IDs (`YYYY-MM-DD`),
+/// whereas `GET /api/timeline/bucket` expects a UTC midnight timestamp (`YYYY-MM-DDT00:00:00.000Z`)
+/// (passing a bare date can return 400 or empty rows when Postgres TZ != UTC).
+/// Return normalized ISO timestamp first, then raw fallback.
+fn candidate_time_buckets(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 10 && !trimmed.contains('T') {
+        vec![format!("{trimmed}T00:00:00.000Z"), trimmed.to_string()]
+    } else if trimmed.len() >= 10 && trimmed.contains('T') {
+        vec![trimmed.to_string(), trimmed[..10].to_string()]
+    } else {
+        vec![trimmed.to_string()]
+    }
+}
+
+fn extract_ids_from_bucket_json(val: &serde_json::Value) -> Vec<String> {
+    if let Some(arr) = val.as_array() {
+        // Legacy array of asset objects: [{ "id": "..." }, ...]
+        return arr
+            .iter()
+            .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+    }
+    if let Some(id_arr) = val.get("id").and_then(|v| v.as_array()) {
+        // Columnar object (Immich v1.133+ / v2 / v3): { "id": ["...", ...] }
+        return id_arr
+            .iter()
+            .filter_map(|id| id.as_str().map(String::from))
+            .collect();
+    }
+    Vec::new()
 }
 
 /// Immich returns checksums either as Base64 (20 bytes -> 28 chars) or 40-char Hex.
