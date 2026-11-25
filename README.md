@@ -66,11 +66,13 @@ cp .env.example .env
 # 编辑 .env，至少填写 SYNC_TOKEN、IMMICH_BASE_URL、IMMICH_API_KEY
 ```
 
-#### 2. 方式 A：使用 Docker Compose 运行（推荐）
+#### 2. 方式 A：使用 Docker Compose 运行（推荐，支持 `amd64` / `arm64`）
 
 ```bash
 docker compose up -d --build
 ```
+
+> 提示：若 Immich 与本服务在同一台 Linux / ARM（如 RK3588 / RK3568）宿主机上，`IMMICH_BASE_URL` 请填 `http://host.docker.internal:2283` 或宿主机局域网 IP（不要填 `127.0.0.1`）。2GB～4GB 内存的 ARM 板卡建议在 `.env` 中设置 `CARGO_BUILD_JOBS=2` 避免编译 OOM。
 
 #### 2. 方式 B：使用 Cargo 本地运行
 
@@ -200,11 +202,13 @@ cp .env.example .env
 # Edit .env and set at least SYNC_TOKEN, IMMICH_BASE_URL, and IMMICH_API_KEY
 ```
 
-#### 2. Option A: Run with Docker Compose (recommended)
+#### 2. Option A: Run with Docker Compose (recommended, `amd64` & `arm64`)
 
 ```bash
 docker compose up -d --build
 ```
+
+> Tip: When Immich runs on the same Linux/ARM host (e.g., Rockchip RK3588/RK3568), set `IMMICH_BASE_URL` to `http://host.docker.internal:2283` or your host LAN IP instead of `127.0.0.1`. On 2–4 GB RAM ARM boards, set `CARGO_BUILD_JOBS=2` in `.env` to avoid OOM during compilation.
 
 #### 2. Option B: Run locally with Cargo
 

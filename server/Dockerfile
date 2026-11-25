@@ -1,13 +1,14 @@
 FROM rust:1-bookworm AS builder
+ARG CARGO_BUILD_JOBS=""
 WORKDIR /app
 
 COPY Cargo.toml ./
 RUN mkdir -p src && echo 'fn main() {}' > src/main.rs
-RUN cargo build --release || true
+RUN cargo build --release ${CARGO_BUILD_JOBS:+-j "$CARGO_BUILD_JOBS"} || true
 RUN rm -rf src
 
 COPY src ./src
-RUN touch src/lib.rs src/main.rs && cargo build --release
+RUN touch src/lib.rs src/main.rs && cargo build --release ${CARGO_BUILD_JOBS:+-j "$CARGO_BUILD_JOBS"}
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*

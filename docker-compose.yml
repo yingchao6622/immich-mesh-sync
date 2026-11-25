@@ -3,8 +3,12 @@ services:
     build:
       context: ./server
       dockerfile: Dockerfile
+      args:
+        CARGO_BUILD_JOBS: "${CARGO_BUILD_JOBS:-}"
     container_name: immich-mesh-coordinator
     restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "${COORDINATOR_PORT:-8090}:8090"
     environment:
