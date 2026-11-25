@@ -1,0 +1,23 @@
+services:
+  coordinator:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: immich-mesh-coordinator
+    restart: unless-stopped
+    ports:
+      - "${COORDINATOR_PORT:-8090}:8090"
+    environment:
+      BIND_ADDR: "0.0.0.0:8090"
+      DATA_DIR: "/data"
+      SYNC_TOKEN: "${SYNC_TOKEN:?SYNC_TOKEN is required}"
+      IMMICH_BASE_URL: "${IMMICH_BASE_URL:?IMMICH_BASE_URL is required}"
+      IMMICH_API_KEY: "${IMMICH_API_KEY:?IMMICH_API_KEY is required}"
+      RETENTION_ALBUM_NAME: "${RETENTION_ALBUM_NAME:-本地已删-待复核}"
+      RETENTION_ALBUM_ID: "${RETENTION_ALBUM_ID:-}"
+      DELETE_CIRCUIT_BREAKER_ABS: "${DELETE_CIRCUIT_BREAKER_ABS:-50}"
+      DELETE_CIRCUIT_BREAKER_RATIO: "${DELETE_CIRCUIT_BREAKER_RATIO:-0.05}"
+      DEFAULT_TZ_OFFSET_SECONDS: "${DEFAULT_TZ_OFFSET_SECONDS:-28800}"
+      RUST_LOG: "${RUST_LOG:-coordinator=info,tower_http=info}"
+    volumes:
+      - ./data:/data

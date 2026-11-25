@@ -1,0 +1,993 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::extract::{Multipart, Path as AxumPath, Query, State};
+use axum::http::{header, Request, StatusCode};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use chrono::Utc;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use http_body_util::BodyExt;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+use coordinator::api::{build_router, AppState};
+use coordinator::config::Config;
+use coordinator::immich::ImmichClient;
+use coordinator::models::{
+    AckCleanedResponse, AckPulledResponse, AssetOrigin, AssetRecord, BootstrapResponse,
+    CheckHashesResponse, ConfirmDeletesResponse, DeviceAssetRecord, DeviceAssetState, ExifStatus,
+    GlobalStatus, ManifestItem, ManifestRequest, MediaType, Platform, PullBatchResponse,
+    UploadResponse,
+};
+use coordinator::store::Store;
+use coordinator::syncengine::SyncEngine;
+
+#[derive(Clone)]
+struct MockImmichAsset {
+    id: String,
+    sha1_hex: String,
+    bytes: Vec<u8>,
+    filename: String,
+    mime_type: String,
+    created_at_rfc3339: String,
+    visibility: String, // "timeline" | "archive"
+    is_archived: bool,
+    is_trashed: bool,
+}
+
+struct MockImmichState {
+    major: u32,
+    minor: u32,
+    patch: u32,
+    assets: HashMap<String, MockImmichAsset>,
+    albums: HashMap<String, (String, HashSet<String>)>, // album_id -> (name, asset_ids)
+    last_update_payload: Option<Value>,
+    next_id: usize,
+}
+
+impl MockImmichState {
+    fn new(major: u32, minor: u32, patch: u32) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+            assets: HashMap::new(),
+            albums: HashMap::new(),
+            last_update_payload: None,
+            next_id: 1,
+        }
+    }
+}
+
+async fn start_mock_immich(state: Arc<Mutex<MockImmichState>>) -> String {
+    let app = Router::new()
+        .route("/api/server/version", get(mock_version))
+        .route("/api/albums", get(mock_list_albums).post(mock_create_album))
+        .route("/api/albums/{id}/assets", put(mock_add_album_assets))
+        .route("/api/assets", post(mock_upload_asset).put(mock_update_assets))
+        .route("/api/assets/bulk-upload-check", post(mock_bulk_check))
+        .route("/api/assets/{id}", get(mock_get_asset))
+        .route("/api/assets/{id}/original", get(mock_download_original))
+        .route("/api/timeline/buckets", get(mock_timeline_buckets))
+        .route("/api/timeline/bucket", get(mock_timeline_bucket))
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{}", addr)
+}
+
+async fn mock_version(State(s): State<Arc<Mutex<MockImmichState>>>) -> Json<Value> {
+    let st = s.lock().unwrap();
+    Json(json!({ "major": st.major, "minor": st.minor, "patch": st.patch }))
+}
+
+async fn mock_list_albums(State(s): State<Arc<Mutex<MockImmichState>>>) -> Json<Value> {
+    let st = s.lock().unwrap();
+    let list: Vec<Value> = st
+        .albums
+        .iter()
+        .map(|(id, (name, _))| json!({ "id": id, "albumName": name }))
+        .collect();
+    Json(Value::Array(list))
+}
+
+async fn mock_create_album(
+    State(s): State<Arc<Mutex<MockImmichState>>>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let mut st = s.lock().unwrap();
+    let name = body["albumName"].as_str().unwrap_or("unnamed").to_string();
+    let id = format!("album-{}", st.albums.len() + 1);
+    st.albums.insert(id.clone(), (name.clone(), HashSet::new()));
+    (
+        StatusCode::CREATED,
+        Json(json!({ "id": id, "albumName": name })),
+    )
+}
+
+async fn mock_add_album_assets(
+    State(s): State<Arc<Mutex<MockImmichState>>>,
+    AxumPath(album_id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    let mut st = s.lock().unwrap();
+    if let Some((_, set)) = st.albums.get_mut(&album_id) {
+        if let Some(ids) = body["ids"].as_array() {
+            for id in ids {
+                if let Some(id_str) = id.as_str() {
+                    set.insert(id_str.to_string());
+                }
+            }
+        }
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn mock_upload_asset(
+    State(s): State<Arc<Mutex<MockImmichState>>>,
+    mut multipart: Multipart,
+) -> (StatusCode, Json<Value>) {
+    let mut filename = "file.jpg".to_string();
+    let mut mime = "image/jpeg".to_string();
+    let mut created_at = Utc::now().to_rfc3339();
+    let mut data = Vec::new();
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        match field.name().unwrap_or_default() {
+            "fileCreatedAt" => {
+                created_at = field.text().await.unwrap_or(created_at);
+            }
+            "assetData" => {
+                if let Some(f) = field.file_name() {
+                    filename = f.to_string();
+                }
+                if let Some(ct) = field.content_type() {
+                    mime = ct.to_string();
+                }
+                data = field.bytes().await.unwrap().to_vec();
+            }
+            _ => {}
+        }
+    }
+
+    let sha1_hex = hex::encode(Sha1::digest(&data));
+    let mut st = s.lock().unwrap();
+    if let Some(existing) = st.assets.values().find(|a| a.sha1_hex == sha1_hex) {
+        return (
+            StatusCode::OK,
+            Json(json!({ "id": existing.id, "status": "duplicate", "duplicate": true })),
+        );
+    }
+
+    let id = format!("immich-asset-{:04}", st.next_id);
+    st.next_id += 1;
+    st.assets.insert(
+        id.clone(),
+        MockImmichAsset {
+            id: id.clone(),
+            sha1_hex,
+            bytes: data,
+            filename,
+            mime_type: mime,
+            created_at_rfc3339: created_at,
+            visibility: "timeline".to_string(),
+            is_archived: false,
+            is_trashed: false,
+        },
+    );
+
+    (
+        StatusCode::CREATED,
+        Json(json!({ "id": id, "status": "created", "duplicate": false })),
+    )
+}
+
+async fn mock_update_assets(
+    State(s): State<Arc<Mutex<MockImmichState>>>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    let mut st = s.lock().unwrap();
+    st.last_update_payload = Some(body.clone());
+    if let Some(ids) = body["ids"].as_array() {
+        for id in ids {
+            if let Some(id_str) = id.as_str() {
+                if let Some(asset) = st.assets.get_mut(id_str) {
+                    if let Some(vis) = body["visibility"].as_str() {
+                        asset.visibility = vis.to_string();
+                        asset.is_archived = vis == "archive";
+                    }
+                    if let Some(arch) = body["isArchived"].as_bool() {
+                        asset.is_archived = arch;
+                        asset.visibility = if arch { "archive" } else { "timeline" }.to_string();
+                    }
+                }
+            }
+        }
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn mock_bulk_check(
+    State(s): State<Arc<Mutex<MockImmichState>>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let st = s.lock().unwrap();
+    let mut results = Vec::new();
+    if let Some(arr) = body["assets"].as_array() {
+        for entry in arr {
+            let lid = entry["id"].as_str().unwrap_or_default();
+            let sha = entry["checksum"].as_str().unwrap_or_default().to_lowercase();
+            if let Some(found) = st.assets.values().find(|a| a.sha1_hex == sha) {
+                results.push(json!({
+                    "id": lid,
+                    "action": "reject",
+                    "reason": "duplicate",
+                    "assetId": found.id
+                }));
+            } else {
+                results.push(json!({
+                    "id": lid,
+                    "action": "accept"
+                }));
+            }
+        }
+    }
+    Json(json!({ "results": results }))
+}
+
+async fn mock_get_asset(
+    State(s): State<Arc<Mutex<MockImmichState>>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let st = s.lock().unwrap();
+    let a = st.assets.get(&id).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(json!({
+        "id": a.id,
+        "checksum": a.sha1_hex,
+        "type": if a.mime_type.starts_with("video/") { "VIDEO" } else { "IMAGE" },
+        "originalMimeType": a.mime_type,
+        "originalFileName": a.filename,
+        "fileCreatedAt": a.created_at_rfc3339,
+        "visibility": a.visibility,
+        "isArchived": a.is_archived,
+        "isTrashed": a.is_trashed,
+        "exifInfo": { "fileSizeInByte": a.bytes.len() }
+    })))
+}
+
+async fn mock_download_original(
+    State(s): State<Arc<Mutex<MockImmichState>>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<([(header::HeaderName, String); 1], Vec<u8>), StatusCode> {
+    let st = s.lock().unwrap();
+    let a = st.assets.get(&id).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(([(header::CONTENT_TYPE, a.mime_type.clone())], a.bytes.clone()))
+}
+
+#[derive(Deserialize)]
+struct BucketQuery {
+    visibility: Option<String>,
+}
+
+async fn mock_timeline_buckets(
+    State(s): State<Arc<Mutex<MockImmichState>>>,
+    Query(q): Query<BucketQuery>,
+) -> Json<Value> {
+    let st = s.lock().unwrap();
+    let vis = q.visibility.unwrap_or_else(|| "timeline".to_string());
+    let has_any = st
+        .assets
+        .values()
+        .any(|a| !a.is_trashed && a.visibility == vis);
+    if has_any {
+        Json(json!([{ "timeBucket": "2025-06-01T00:00:00.000Z" }]))
+    } else {
+        Json(json!([]))
+    }
+}
+
+async fn mock_timeline_bucket(
+    State(s): State<Arc<Mutex<MockImmichState>>>,
+    Query(q): Query<BucketQuery>,
+) -> Json<Value> {
+    let st = s.lock().unwrap();
+    let vis = q.visibility.unwrap_or_else(|| "timeline".to_string());
+    let matched: Vec<&MockImmichAsset> = st
+        .assets
+        .values()
+        .filter(|a| !a.is_trashed && a.visibility == vis)
+        .collect();
+    Json(json!({
+        "id": matched.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
+        "fileCreatedAt": matched.iter().map(|a| a.created_at_rfc3339.clone()).collect::<Vec<_>>(),
+        "isImage": matched.iter().map(|a| !a.mime_type.starts_with("video/")).collect::<Vec<_>>(),
+        "localOffsetHours": matched.iter().map(|_| 8).collect::<Vec<_>>(),
+        "livePhotoVideoId": matched.iter().map(|_| Value::Null).collect::<Vec<_>>()
+    }))
+}
+
+fn build_test_app(
+    immich_url: String,
+    temp_dir: &tempfile::TempDir,
+) -> (Router, Arc<SyncEngine>) {
+    let cfg = Config {
+        bind_addr: "127.0.0.1:0".to_string(),
+        data_dir: temp_dir.path().to_path_buf(),
+        sync_token: "secret-sync-token".to_string(),
+        immich_base_url: immich_url,
+        immich_api_key: "test-immich-key".to_string(),
+        retention_album_name: "本地已删-待复核".to_string(),
+        retention_album_id: None,
+        delete_circuit_breaker_abs: 50,
+        delete_circuit_breaker_ratio: 0.05,
+        default_tz_offset_seconds: 28800,
+    };
+    let store = Arc::new(Store::open(&cfg.db_path()).unwrap());
+    let immich = Arc::new(
+        ImmichClient::new(
+            cfg.immich_base_url.clone(),
+            cfg.immich_api_key.clone(),
+            cfg.retention_album_name.clone(),
+            cfg.retention_album_id.clone(),
+        )
+        .unwrap(),
+    );
+    let engine = Arc::new(SyncEngine::new(cfg, store, immich));
+    let router = build_router(AppState {
+        engine: engine.clone(),
+    });
+    (router, engine)
+}
+
+async fn send_json(app: &Router, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, val)
+}
+
+fn build_multipart_upload(
+    device_id: &str,
+    local_id: &str,
+    filename: &str,
+    taken_at: i64,
+    bytes: &[u8],
+) -> (String, Vec<u8>) {
+    let boundary = "----SyncTestBoundary7MA4YWxkTrZu0gW";
+    let mut body = Vec::new();
+    for (k, v) in [
+        ("device_id", device_id.to_string()),
+        ("local_id", local_id.to_string()),
+        ("original_filename", filename.to_string()),
+        ("media_type", "IMAGE".to_string()),
+        ("taken_at", taken_at.to_string()),
+        ("modified_at", taken_at.to_string()),
+    ] {
+        write!(
+            body,
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+        )
+        .unwrap();
+    }
+    write!(
+        body,
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: image/jpeg\r\n\r\n"
+    )
+    .unwrap();
+    body.extend_from_slice(bytes);
+    write!(body, "\r\n--{boundary}--\r\n").unwrap();
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+#[tokio::test]
+async fn test_end_to_end_full_mirror_lifecycle() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(2, 1, 0)));
+    let immich_url = start_mock_immich(mock_state.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _) = build_test_app(immich_url, &tmp);
+
+    // 0. Health check detects modern v2.1.0 visibility API
+    let req = Request::builder()
+        .uri("/api/v1/health")
+        .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let health: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(health["immich_reachable"], true);
+    assert_eq!(health["immich_uses_visibility_api"], true);
+
+    // 1. Register Device A (Android) and Device B (iOS)
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/devices/register",
+        json!({"device_id": "android-a", "platform": "android", "device_name": "Pixel 9"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/devices/register",
+        json!({"device_id": "ios-b", "platform": "ios", "device_name": "iPhone 17"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Device A uploads 2 JPEGs (newer first, older screenshot second, to test ASC pull order!)
+    let newer_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xD9];
+    let (ct1, mp1) = build_multipart_upload(
+        "android-a",
+        "and-local-newer",
+        "IMG_20251010_120000.jpg",
+        1760068800,
+        &newer_jpeg,
+    );
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/upload")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .header(header::CONTENT_TYPE, ct1)
+                .body(Body::from(mp1))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let up1: UploadResponse =
+        serde_json::from_slice(&resp1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(up1.exif_status, ExifStatus::MissingExif);
+
+    let older_screenshot = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x02, 0xFF, 0xD9];
+    let (ct2, mp2) = build_multipart_upload(
+        "android-a",
+        "and-local-older",
+        "Screenshot_20250615_143022.jpg",
+        1750000000,
+        &older_screenshot,
+    );
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/upload")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .header(header::CONTENT_TYPE, ct2)
+                .body(Body::from(mp2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let up2: UploadResponse =
+        serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(up2.canonical_taken_at < up1.canonical_taken_at);
+
+    // 3. Device B pulls full batch -> MUST come back strictly oldest-first (up2 before up1)
+    let pull_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sync/pull-batch?device_id=ios-b&limit=50")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pull_resp.status(), StatusCode::OK);
+    let pulled: PullBatchResponse =
+        serde_json::from_slice(&pull_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(pulled.items.len(), 2);
+    assert_eq!(pulled.items[0].immich_asset_id, up2.immich_asset_id);
+    assert_eq!(pulled.items[1].immich_asset_id, up1.immich_asset_id);
+    assert!(!pulled.has_more);
+
+    // 4. Download older screenshot with ?patch_exif=true -> lossless APP1 EXIF injected!
+    let dl_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/sync/download/{}?patch_exif=true",
+                    up2.immich_asset_id
+                ))
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    assert_eq!(
+        dl_resp.headers().get("x-exif-patched").unwrap(),
+        "true"
+    );
+    let patched_bytes = dl_resp.into_body().collect().await.unwrap().to_bytes();
+    let patched_sha1 = hex::encode(Sha1::digest(&patched_bytes));
+    assert_ne!(patched_sha1, up2.raw_sha1);
+
+    // Verify injected EXIF is valid and readable
+    let mut cur = Cursor::new(patched_bytes.as_ref());
+    let parsed_exif = exif::Reader::new().read_from_container(&mut cur).unwrap();
+    assert!(parsed_exif
+        .get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)
+        .is_some());
+
+    // 5. Device B acks both pulled assets (with patched SHA-1 for up2!)
+    let (st, ack_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/ack-pulled",
+        json!({
+            "device_id": "ios-b",
+            "items": [
+                {
+                    "immich_asset_id": up2.immich_asset_id,
+                    "local_id": "ios-local-older",
+                    "local_sha1": patched_sha1,
+                    "file_size": patched_bytes.len(),
+                    "modified_at": up2.canonical_taken_at,
+                    "exif_patched": true
+                },
+                {
+                    "immich_asset_id": up1.immich_asset_id,
+                    "local_id": "ios-local-newer",
+                    "local_sha1": up1.raw_sha1,
+                    "file_size": newer_jpeg.len(),
+                    "modified_at": up1.canonical_taken_at,
+                    "exif_patched": false
+                }
+            ],
+            "cursor_taken_at": pulled.next_cursor_taken_at,
+            "cursor_asset_id": pulled.next_cursor_asset_id
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ack: AckPulledResponse = serde_json::from_value(ack_val).unwrap();
+    assert_eq!(ack.acknowledged, 2);
+
+    // 6. Double-hash anti-loop check: even if patched file appears under a brand-new local_id,
+    // check-hashes recognizes EXIF_PATCHED alias and NEVER asks to re-upload!
+    let (st, chk_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/check-hashes",
+        json!({
+            "device_id": "ios-b",
+            "items": [{
+                "local_id": "ios-local-older-copy",
+                "sha1": patched_sha1,
+                "file_size": patched_bytes.len(),
+                "modified_at": up2.canonical_taken_at
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let chk: CheckHashesResponse = serde_json::from_value(chk_val).unwrap();
+    assert!(chk.missing_local_ids.is_empty());
+    assert_eq!(chk.linked.len(), 1);
+    assert_eq!(chk.linked[0].immich_asset_id, up2.immich_asset_id);
+
+    // 7. Device B deletes `ios-local-newer` locally -> manifest reports deleted_candidates
+    let (st, m_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/manifest",
+        json!({
+            "device_id": "ios-b",
+            "items": [
+                {"local_id": "ios-local-older", "file_size": patched_bytes.len(), "modified_at": up2.canonical_taken_at, "taken_at": up2.canonical_taken_at},
+                {"local_id": "ios-local-older-copy", "file_size": patched_bytes.len(), "modified_at": up2.canonical_taken_at, "taken_at": up2.canonical_taken_at}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(m_val["deleted_candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        m_val["deleted_candidates"][0]["immich_asset_id"],
+        up1.immich_asset_id
+    );
+
+    // Confirm delete -> archives in Immich (visibility="archive") & adds to retention album
+    let (st, del_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/confirm-deletes",
+        json!({
+            "device_id": "ios-b",
+            "local_ids": ["ios-local-newer"]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let del: ConfirmDeletesResponse = serde_json::from_value(del_val).unwrap();
+    assert_eq!(del.archived_count, 1);
+
+    {
+        let st = mock_state.lock().unwrap();
+        assert_eq!(st.assets[&up1.immich_asset_id].visibility, "archive");
+        let (_, album_set) = st.albums.get(&del.retention_album_id).unwrap();
+        assert!(album_set.contains(&up1.immich_asset_id));
+    }
+
+    // 8. Device A syncs while still holding `and-local-newer` -> NO resurrection,
+    // coordinator returns it in `pending_local_cleanup`!
+    let (st, m_a) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/manifest",
+        json!({
+            "device_id": "android-a",
+            "items": [
+                {"local_id": "and-local-newer", "file_size": newer_jpeg.len(), "modified_at": 1760068800, "taken_at": 1760068800},
+                {"local_id": "and-local-older", "file_size": older_screenshot.len(), "modified_at": 1750000000, "taken_at": 1750000000}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(m_a["need_hash_local_ids"].as_array().unwrap().is_empty());
+    assert_eq!(m_a["pending_local_cleanup"].as_array().unwrap().len(), 1);
+    assert_eq!(m_a["pending_local_cleanup"][0]["local_id"], "and-local-newer");
+
+    let (st, clean_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/ack-cleaned",
+        json!({
+            "device_id": "android-a",
+            "local_ids": ["and-local-newer"]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cleaned: AckCleanedResponse = serde_json::from_value(clean_val).unwrap();
+    assert_eq!(cleaned.cleaned, 1);
+
+    // 9. User unarchives up1 in Immich Web UI -> coordinator automatically restores it to ACTIVE
+    {
+        let mut st = mock_state.lock().unwrap();
+        let a = st.assets.get_mut(&up1.immich_asset_id).unwrap();
+        a.visibility = "timeline".to_string();
+        a.is_archived = false;
+    }
+    let (st, m_restore) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/manifest",
+        json!({
+            "device_id": "android-a",
+            "items": [
+                {"local_id": "and-local-older", "file_size": older_screenshot.len(), "modified_at": 1750000000, "taken_at": 1750000000}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(m_restore["restored_from_retention_count"], 1);
+    assert_eq!(m_restore["pull_summary"]["missing_count"], 1);
+}
+
+#[tokio::test]
+async fn test_delete_circuit_breaker_and_gzip_manifest() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(2, 1, 0)));
+    let immich_url = start_mock_immich(mock_state).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(immich_url, &tmp);
+
+    engine
+        .store
+        .register_device("dev-cb", Platform::Android, "CB Phone")
+        .unwrap();
+
+    // Seed 100 synced assets
+    let now = Utc::now().timestamp();
+    let mut assets = Vec::with_capacity(100);
+    for i in 0..100 {
+        assets.push(AssetRecord {
+            immich_asset_id: format!("a-{i:04}"),
+            raw_sha1: format!("{i:040x}"),
+            media_type: MediaType::Image,
+            mime_type: "image/jpeg".to_string(),
+            original_filename: format!("IMG_{i:04}.jpg"),
+            file_size: 1024,
+            canonical_taken_at: 1700000000 + i as i64,
+            tz_offset_seconds: 28800,
+            exif_status: ExifStatus::Ok,
+            global_status: GlobalStatus::Active,
+            live_photo_video_id: None,
+            updated_at: now,
+        });
+    }
+    engine.store.upsert_assets_batch(&assets).unwrap();
+    for i in 0..100 {
+        engine
+            .store
+            .upsert_device_asset(&DeviceAssetRecord {
+                device_id: "dev-cb".to_string(),
+                local_id: format!("loc-{i:04}"),
+                immich_asset_id: format!("a-{i:04}"),
+                local_sha1: format!("{i:040x}"),
+                file_size: 1024,
+                modified_at: 1700000000 + i as i64,
+                origin: AssetOrigin::LocalCapture,
+                state: DeviceAssetState::Present,
+                last_seen_at: now,
+            })
+            .unwrap();
+    }
+
+    // Send GZIP-compressed manifest missing 10 items (10% > 5% threshold) -> must trip circuit breaker
+    let kept_items: Vec<Value> = (10..100)
+        .map(|i| {
+            json!({
+                "local_id": format!("loc-{i:04}"),
+                "file_size": 1024,
+                "modified_at": 1700000000 + i as i64,
+                "taken_at": 1700000000 + i as i64
+            })
+        })
+        .collect();
+    let raw_json = json!({ "device_id": "dev-cb", "items": kept_items }).to_string();
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw_json.as_bytes()).unwrap();
+    let gz_bytes = enc.finish().unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/manifest")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_ENCODING, "gzip")
+                .body(Body::from(gz_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let val: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(val["deleted_candidates"].as_array().unwrap().len(), 10);
+    assert_eq!(val["requires_delete_confirm"], true);
+    assert!(val["delete_confirm_reason"].as_str().unwrap().contains("10.0%"));
+
+    // Empty manifest (simulated permission revocation) -> MUST also trip circuit breaker
+    let (st, empty_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/manifest",
+        json!({ "device_id": "dev-cb", "items": [] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(empty_val["requires_delete_confirm"], true);
+}
+
+#[tokio::test]
+async fn test_legacy_immich_v1_archive_compatibility() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(1, 125, 0)));
+    let immich_url = start_mock_immich(mock_state.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _) = build_test_app(immich_url, &tmp);
+
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/devices/register",
+        json!({"device_id": "legacy-dev", "platform": "android", "device_name": "Test"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let jpeg = vec![0xFF, 0xD8, 0xFF, 0xD9];
+    let (ct, mp) = build_multipart_upload("legacy-dev", "loc-1", "a.jpg", 1732360000, &jpeg);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/upload")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .header(header::CONTENT_TYPE, ct)
+                .body(Body::from(mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/confirm-deletes",
+        json!({"device_id": "legacy-dev", "local_ids": ["loc-1"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Verify legacy payload used `isArchived: true` instead of `visibility`
+    let st = mock_state.lock().unwrap();
+    let payload = st.last_update_payload.as_ref().unwrap();
+    assert_eq!(payload["isArchived"], true);
+    assert!(payload.get("visibility").is_none());
+}
+
+#[tokio::test]
+async fn test_bootstrap_immich_timeline_buckets() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(2, 2, 0)));
+    {
+        let mut st = mock_state.lock().unwrap();
+        st.assets.insert(
+            "boot-1".to_string(),
+            MockImmichAsset {
+                id: "boot-1".to_string(),
+                sha1_hex: "1111111111111111111111111111111111111111".to_string(),
+                bytes: vec![1, 2, 3],
+                filename: "boot1.jpg".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                created_at_rfc3339: "2025-06-01T10:00:00Z".to_string(),
+                visibility: "timeline".to_string(),
+                is_archived: false,
+                is_trashed: false,
+            },
+        );
+        st.assets.insert(
+            "boot-2".to_string(),
+            MockImmichAsset {
+                id: "boot-2".to_string(),
+                sha1_hex: "2222222222222222222222222222222222222222".to_string(),
+                bytes: vec![4, 5, 6],
+                filename: "boot2.jpg".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                created_at_rfc3339: "2025-06-02T10:00:00Z".to_string(),
+                visibility: "archive".to_string(),
+                is_archived: true,
+                is_trashed: false,
+            },
+        );
+    }
+
+    let immich_url = start_mock_immich(mock_state).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _) = build_test_app(immich_url, &tmp);
+
+    let (st, val) = send_json(&app, "POST", "/api/v1/admin/bootstrap-immich", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let boot: BootstrapResponse = serde_json::from_value(val).unwrap();
+    assert_eq!(boot.imported_or_updated, 2);
+    assert_eq!(boot.active_count, 1);
+    assert_eq!(boot.archived_count, 1);
+}
+
+#[tokio::test]
+async fn test_100k_manifest_diff_performance() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(2, 1, 0)));
+    let immich_url = start_mock_immich(mock_state).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_app, engine) = build_test_app(immich_url, &tmp);
+
+    engine
+        .store
+        .register_device("perf-100k", Platform::Android, "1TB Flagship")
+        .unwrap();
+
+    // Seed 100,000 synced assets directly using SQLite batch transaction
+    const N: usize = 100_000;
+    let now = Utc::now().timestamp();
+    let assets: Vec<AssetRecord> = (0..N)
+        .map(|i| AssetRecord {
+            immich_asset_id: format!("id-{i:06}"),
+            raw_sha1: format!("{i:040x}"),
+            media_type: MediaType::Image,
+            mime_type: "image/jpeg".to_string(),
+            original_filename: format!("IMG_{i:06}.jpg"),
+            file_size: 4_000_000,
+            canonical_taken_at: 1600000000 + i as i64,
+            tz_offset_seconds: 28800,
+            exif_status: ExifStatus::Ok,
+            global_status: GlobalStatus::Active,
+            live_photo_video_id: None,
+            updated_at: now,
+        })
+        .collect();
+    let t0 = Instant::now();
+    engine.store.upsert_assets_batch(&assets).unwrap();
+    eprintln!("seed 100k assets: {:?}", t0.elapsed());
+
+    let t1 = Instant::now();
+    let ack_items: Vec<coordinator::models::AckPulledItem> = (0..N)
+        .map(|i| coordinator::models::AckPulledItem {
+            immich_asset_id: format!("id-{i:06}"),
+            local_id: format!("loc-{i:06}"),
+            local_sha1: format!("{i:040x}"),
+            file_size: 4_000_000,
+            modified_at: 1600000000 + i as i64,
+            exif_patched: false,
+        })
+        .collect();
+    engine
+        .store
+        .ack_pulled_batch("perf-100k", &ack_items, None, None)
+        .unwrap();
+    eprintln!("seed 100k device_assets: {:?}", t1.elapsed());
+
+    // Build 100k manifest: omit 3 items (local deletions) and add 20 new items
+    let mut manifest_items: Vec<ManifestItem> = (3..N)
+        .map(|i| ManifestItem {
+            local_id: format!("loc-{i:06}"),
+            file_size: 4_000_000,
+            modified_at: 1600000000 + i as i64,
+            taken_at: 1600000000 + i as i64,
+        })
+        .collect();
+    for j in 0..20 {
+        manifest_items.push(ManifestItem {
+            local_id: format!("new-loc-{j:03}"),
+            file_size: 3_500_000,
+            modified_at: now,
+            taken_at: now,
+        });
+    }
+
+    let start = Instant::now();
+    let res = engine
+        .process_manifest(ManifestRequest {
+            device_id: "perf-100k".to_string(),
+            available_storage_bytes: Some(500_000_000_000),
+            items: manifest_items,
+        })
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    eprintln!("100,000-asset manifest diff completed in {:?}", elapsed);
+
+    assert_eq!(res.need_hash_local_ids.len(), 20);
+    assert_eq!(res.deleted_candidates.len(), 3);
+    assert!(!res.requires_delete_confirm);
+    assert_eq!(res.pull_summary.missing_count, 0);
+    assert!(res.pull_summary.storage_sufficient);
+    // Even in debug mode, 100k diff should finish comfortably under 3 seconds
+    assert!(
+        elapsed.as_secs_f64() < 3.0,
+        "100k manifest diff took too long: {:?}",
+        elapsed
+    );
+}

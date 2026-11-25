@@ -1,0 +1,393 @@
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use sha1::{Digest, Sha1};
+use tokio::io::AsyncWriteExt;
+use tower_http::decompression::RequestDecompressionLayer;
+use tower_http::trace::TraceLayer;
+
+use crate::error::{AppError, AppResult};
+use crate::exifnorm::inject_jpeg_exif_lossless;
+use crate::models::{
+    AckCleanedRequest, AckPulledRequest, CheckHashesRequest, ConfirmDeletesRequest, ExifStatus,
+    HealthResponse, ManifestRequest, MediaType, PullBatchQuery, RegisterDeviceRequest,
+    RegisterDeviceResponse,
+};
+use crate::syncengine::SyncEngine;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: Arc<SyncEngine>,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let protected = Router::new()
+        .route("/api/v1/health", get(handle_health))
+        .route("/api/v1/admin/bootstrap-immich", post(handle_bootstrap))
+        .route("/api/v1/devices/register", post(handle_register_device))
+        .route("/api/v1/sync/manifest", post(handle_manifest))
+        .route("/api/v1/sync/confirm-deletes", post(handle_confirm_deletes))
+        .route("/api/v1/sync/check-hashes", post(handle_check_hashes))
+        .route(
+            "/api/v1/sync/upload",
+            post(handle_upload).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/v1/sync/pull-batch", get(handle_pull_batch))
+        .route("/api/v1/sync/download/{asset_id}", get(handle_download))
+        .route("/api/v1/sync/ack-pulled", post(handle_ack_pulled))
+        .route("/api/v1/sync/ack-cleaned", post(handle_ack_cleaned))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            bearer_auth_middleware,
+        ));
+
+    Router::new()
+        .merge(protected)
+        .layer(RequestDecompressionLayer::new())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn bearer_auth_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let expected = format!("Bearer {}", state.engine.config.sync_token);
+    let provided = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+
+    if provided != Some(expected.as_str()) {
+        return Err(AppError::Unauthorized);
+    }
+    Ok(next.run(req).await)
+}
+
+async fn handle_health(State(state): State<AppState>) -> AppResult<Json<HealthResponse>> {
+    let store = state.engine.store.clone();
+    let tracked_assets = tokio::task::spawn_blocking(move || store.count_assets())
+        .await
+        .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+    let (immich_reachable, immich_version, immich_uses_visibility_api, retention_album_id) =
+        match state.engine.immich.detect_server_info().await {
+            Ok(info) => {
+                let album_id = state.engine.immich.ensure_retention_album().await.ok();
+                (true, Some(info.version), info.uses_visibility_api, album_id)
+            }
+            Err(_) => (
+                false,
+                None,
+                false,
+                state.engine.immich.cached_retention_album_id(),
+            ),
+        };
+
+    Ok(Json(HealthResponse {
+        status: "ok",
+        immich_reachable,
+        immich_version,
+        immich_uses_visibility_api,
+        retention_album_id,
+        tracked_assets,
+    }))
+}
+
+async fn handle_bootstrap(
+    State(state): State<AppState>,
+) -> AppResult<Json<crate::models::BootstrapResponse>> {
+    let res = state.engine.bootstrap_from_immich().await?;
+    Ok(Json(res))
+}
+
+async fn handle_register_device(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterDeviceRequest>,
+) -> AppResult<Json<RegisterDeviceResponse>> {
+    if req.device_id.trim().is_empty() {
+        return Err(AppError::BadRequest("device_id cannot be empty".to_string()));
+    }
+    let store = state.engine.store.clone();
+    let rec = tokio::task::spawn_blocking(move || {
+        store.register_device(req.device_id.trim(), req.platform, req.device_name.trim())
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+    Ok(Json(RegisterDeviceResponse {
+        device_id: rec.device_id,
+        platform: rec.platform,
+        last_pull_taken_at: rec.last_pull_taken_at,
+        last_pull_asset_id: rec.last_pull_asset_id,
+        recommended_small_concurrency: 4,
+        recommended_large_concurrency: 1,
+        large_file_threshold_bytes: 50 * 1024 * 1024,
+    }))
+}
+
+async fn handle_manifest(
+    State(state): State<AppState>,
+    Json(req): Json<ManifestRequest>,
+) -> AppResult<Json<crate::models::ManifestResponse>> {
+    let res = state.engine.process_manifest(req).await?;
+    Ok(Json(res))
+}
+
+async fn handle_confirm_deletes(
+    State(state): State<AppState>,
+    Json(req): Json<ConfirmDeletesRequest>,
+) -> AppResult<Json<crate::models::ConfirmDeletesResponse>> {
+    let res = state.engine.confirm_deletes(req).await?;
+    Ok(Json(res))
+}
+
+async fn handle_check_hashes(
+    State(state): State<AppState>,
+    Json(req): Json<CheckHashesRequest>,
+) -> AppResult<Json<crate::models::CheckHashesResponse>> {
+    let res = state.engine.check_hashes(req).await?;
+    Ok(Json(res))
+}
+
+async fn handle_upload(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> AppResult<Json<crate::models::UploadResponse>> {
+    let temp_dir = state.engine.config.temp_dir();
+    tokio::fs::create_dir_all(&temp_dir).await?;
+
+    let mut device_id = String::new();
+    let mut local_id = String::new();
+    let mut original_filename = String::new();
+    let mut mime_type = String::new();
+    let mut media_type = MediaType::Image;
+    let mut taken_at: i64 = 0;
+    let mut modified_at: i64 = 0;
+    let mut file_size: i64 = 0;
+    let mut raw_sha1 = String::new();
+    let mut temp_file_guard: Option<tempfile::NamedTempFile> = None;
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("multipart read error: {e}")))?
+    {
+        let name = field.name().unwrap_or_default().to_string();
+        match name.as_str() {
+            "device_id" => {
+                device_id = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+            }
+            "local_id" => {
+                local_id = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+            }
+            "original_filename" => {
+                original_filename = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+            }
+            "media_type" => {
+                let s = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+                media_type = MediaType::from_db(&s);
+            }
+            "taken_at" => {
+                let s = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+                taken_at = s.trim().parse().unwrap_or(0);
+            }
+            "modified_at" => {
+                let s = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+                modified_at = s.trim().parse().unwrap_or(0);
+            }
+            "file" => {
+                if original_filename.is_empty() {
+                    if let Some(fname) = field.file_name() {
+                        original_filename = fname.to_string();
+                    }
+                }
+                if mime_type.is_empty() {
+                    if let Some(ct) = field.content_type() {
+                        mime_type = ct.to_string();
+                    }
+                }
+
+                // Stream chunks directly to temp file while computing SHA-1 with O(1) memory
+                let named = tempfile::NamedTempFile::new_in(&temp_dir)?;
+                let mut async_file = tokio::fs::File::from_std(named.reopen()?);
+                let mut hasher = Sha1::new();
+                let mut total: i64 = 0;
+
+                while let Some(chunk) = field
+                    .chunk()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("file chunk error: {e}")))?
+                {
+                    hasher.update(&chunk);
+                    async_file.write_all(&chunk).await?;
+                    total += chunk.len() as i64;
+                }
+                async_file.flush().await?;
+
+                file_size = total;
+                raw_sha1 = hex::encode(hasher.finalize());
+                temp_file_guard = Some(named);
+            }
+            _ => {}
+        }
+    }
+
+    if device_id.is_empty() || local_id.is_empty() {
+        return Err(AppError::BadRequest(
+            "device_id and local_id are required".to_string(),
+        ));
+    }
+    let temp_file =
+        temp_file_guard.ok_or_else(|| AppError::BadRequest("missing 'file' part".to_string()))?;
+    if original_filename.is_empty() {
+        original_filename = format!("{}.bin", raw_sha1);
+    }
+    if mime_type.is_empty() {
+        mime_type = if media_type == MediaType::Video {
+            "video/mp4".to_string()
+        } else {
+            "image/jpeg".to_string()
+        };
+    }
+
+    let res = state
+        .engine
+        .ingest_uploaded_file(
+            device_id,
+            local_id,
+            original_filename,
+            mime_type,
+            media_type,
+            taken_at,
+            modified_at,
+            file_size,
+            raw_sha1,
+            temp_file.path(),
+        )
+        .await?;
+
+    Ok(Json(res))
+}
+
+async fn handle_pull_batch(
+    State(state): State<AppState>,
+    Query(query): Query<PullBatchQuery>,
+) -> AppResult<Json<crate::models::PullBatchResponse>> {
+    let res = state.engine.pull_batch(query).await?;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadQuery {
+    #[serde(default)]
+    patch_exif: bool,
+}
+
+async fn handle_download(
+    State(state): State<AppState>,
+    Path(asset_id): Path<String>,
+    Query(query): Query<DownloadQuery>,
+) -> AppResult<Response> {
+    let asset_meta = {
+        let store = state.engine.store.clone();
+        let aid = asset_id.clone();
+        tokio::task::spawn_blocking(move || store.get_asset(&aid))
+            .await
+            .map_err(|e| AppError::Internal(format!("join error: {e}")))??
+    };
+
+    let upstream = state.engine.immich.download_original(&asset_id).await?;
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+
+    // On-demand lossless JPEG APP1 EXIF injection for non-EXIF images (Android / HarmonyOS)
+    if query.patch_exif {
+        if let Some(meta) = &asset_meta {
+            let is_jpeg = meta.mime_type.eq_ignore_ascii_case("image/jpeg")
+                || meta.original_filename.to_lowercase().ends_with(".jpg")
+                || meta.original_filename.to_lowercase().ends_with(".jpeg");
+
+            if meta.media_type == MediaType::Image
+                && meta.exif_status == ExifStatus::MissingExif
+                && is_jpeg
+                && meta.file_size <= 50 * 1024 * 1024
+            {
+                let bytes = upstream
+                    .bytes()
+                    .await
+                    .map_err(|e| AppError::Immich(format!("read upstream bytes failed: {e}")))?;
+                if let Some(patched) = inject_jpeg_exif_lossless(
+                    &bytes,
+                    meta.canonical_taken_at,
+                    meta.tz_offset_seconds,
+                ) {
+                    let mut resp = (StatusCode::OK, patched).into_response();
+                    resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
+                    resp.headers_mut()
+                        .insert("x-exif-patched", HeaderValue::from_static("true"));
+                    return Ok(resp);
+                }
+                let mut resp = (StatusCode::OK, bytes).into_response();
+                resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
+                resp.headers_mut()
+                    .insert("x-exif-patched", HeaderValue::from_static("false"));
+                return Ok(resp);
+            }
+        }
+    }
+
+    // Default zero-copy streaming pass-through (constant memory for multi-GB 4K videos)
+    let stream = upstream.bytes_stream();
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
+    resp.headers_mut()
+        .insert("x-exif-patched", HeaderValue::from_static("false"));
+    Ok(resp)
+}
+
+async fn handle_ack_pulled(
+    State(state): State<AppState>,
+    Json(req): Json<AckPulledRequest>,
+) -> AppResult<Json<crate::models::AckPulledResponse>> {
+    let res = state.engine.ack_pulled(req).await?;
+    Ok(Json(res))
+}
+
+async fn handle_ack_cleaned(
+    State(state): State<AppState>,
+    Json(req): Json<AckCleanedRequest>,
+) -> AppResult<Json<crate::models::AckCleanedResponse>> {
+    let res = state.engine.ack_cleaned(req).await?;
+    Ok(Json(res))
+}

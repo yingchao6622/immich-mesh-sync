@@ -1,0 +1,417 @@
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
+use exif::{In, Reader, Tag};
+use regex::Regex;
+
+use crate::models::{ExifStatus, MediaType};
+
+const MIN_VALID_EPOCH: i64 = 631_152_000; // 1990-01-01T00:00:00Z
+const MAX_FUTURE_SKEW_SECS: i64 = 48 * 3600;
+const EIGHT_HOURS_SECS: i64 = 8 * 3600;
+const EIGHT_HOURS_TOLERANCE_SECS: i64 = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedTime {
+    pub canonical_taken_at: i64,
+    pub tz_offset_seconds: i32,
+    pub exif_status: ExifStatus,
+}
+
+/// Resolve canonical capture time with priority:
+/// 1. Valid image EXIF DateTimeOriginal (+ OffsetTimeOriginal)
+/// 2. Video 8-hour UTC/local shift calibration against device timestamp
+/// 3. Filename timestamp pattern (screenshots, WeChat/QQ exports)
+/// 4. Source device gallery timestamp fallback
+pub fn normalize_capture_time(
+    file_path: &Path,
+    original_filename: &str,
+    media_type: MediaType,
+    device_taken_at: i64,
+    device_modified_at: i64,
+    container_or_immich_ts: Option<i64>,
+    default_tz_offset_seconds: i32,
+) -> NormalizedTime {
+    let now = Utc::now().timestamp();
+
+    if media_type == MediaType::Image {
+        if let Some((epoch, offset)) =
+            read_exif_taken_at(file_path, default_tz_offset_seconds, now)
+        {
+            return NormalizedTime {
+                canonical_taken_at: epoch,
+                tz_offset_seconds: offset,
+                exif_status: ExifStatus::Ok,
+            };
+        }
+
+        if let Some(ts) = parse_filename_timestamp(original_filename, default_tz_offset_seconds, now)
+        {
+            return NormalizedTime {
+                canonical_taken_at: ts,
+                tz_offset_seconds: default_tz_offset_seconds,
+                exif_status: ExifStatus::MissingExif,
+            };
+        }
+
+        let fallback = pick_fallback(device_taken_at, device_modified_at, now);
+        return NormalizedTime {
+            canonical_taken_at: fallback,
+            tz_offset_seconds: default_tz_offset_seconds,
+            exif_status: ExifStatus::MissingExif,
+        };
+    }
+
+    // Video handling: detect common Android/HarmonyOS +8h local-as-UTC metadata bug
+    let device_ref = pick_fallback(device_taken_at, device_modified_at, now);
+    if let Some(container_ts) = container_or_immich_ts {
+        if is_plausible_epoch(container_ts, now) {
+            let diff = container_ts - device_ref;
+            if (diff.abs() - EIGHT_HOURS_SECS).abs() <= EIGHT_HOURS_TOLERANCE_SECS {
+                return NormalizedTime {
+                    canonical_taken_at: device_ref,
+                    tz_offset_seconds: default_tz_offset_seconds,
+                    exif_status: ExifStatus::VideoTzShifted,
+                };
+            }
+            return NormalizedTime {
+                canonical_taken_at: container_ts,
+                tz_offset_seconds: default_tz_offset_seconds,
+                exif_status: ExifStatus::Ok,
+            };
+        }
+    }
+
+    if let Some(ts) = parse_filename_timestamp(original_filename, default_tz_offset_seconds, now) {
+        return NormalizedTime {
+            canonical_taken_at: ts,
+            tz_offset_seconds: default_tz_offset_seconds,
+            exif_status: ExifStatus::Ok,
+        };
+    }
+
+    NormalizedTime {
+        canonical_taken_at: device_ref,
+        tz_offset_seconds: default_tz_offset_seconds,
+        exif_status: ExifStatus::Ok,
+    }
+}
+
+fn is_plausible_epoch(ts: i64, now: i64) -> bool {
+    ts >= MIN_VALID_EPOCH && ts <= now + MAX_FUTURE_SKEW_SECS
+}
+
+fn pick_fallback(taken_at: i64, modified_at: i64, now: i64) -> i64 {
+    if is_plausible_epoch(taken_at, now) {
+        taken_at
+    } else if is_plausible_epoch(modified_at, now) {
+        modified_at
+    } else {
+        now
+    }
+}
+
+fn read_exif_taken_at(
+    file_path: &Path,
+    default_tz_offset_seconds: i32,
+    now: i64,
+) -> Option<(i64, i32)> {
+    let file = File::open(file_path).ok()?;
+    let mut reader = BufReader::new(file);
+    let exif = Reader::new().read_from_container(&mut reader).ok()?;
+
+    let dt_field = exif
+        .get_field(Tag::DateTimeOriginal, In::PRIMARY)
+        .or_else(|| exif.get_field(Tag::DateTimeDigitized, In::PRIMARY))
+        .or_else(|| exif.get_field(Tag::DateTime, In::PRIMARY))?;
+
+    let dt_str = dt_field.display_value().to_string();
+    let cleaned = dt_str.trim().trim_matches('"');
+
+    let naive = NaiveDateTime::parse_from_str(cleaned, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(cleaned, "%Y:%m:%d %H:%M:%S"))
+        .ok()?;
+
+    let offset_secs = exif
+        .get_field(Tag::OffsetTimeOriginal, In::PRIMARY)
+        .or_else(|| exif.get_field(Tag::OffsetTimeDigitized, In::PRIMARY))
+        .or_else(|| exif.get_field(Tag::OffsetTime, In::PRIMARY))
+        .and_then(|f| parse_tz_offset(f.display_value().to_string().trim().trim_matches('"')))
+        .unwrap_or(default_tz_offset_seconds);
+
+    let offset = FixedOffset::east_opt(offset_secs)?;
+    let dt: DateTime<FixedOffset> = offset.from_local_datetime(&naive).single()?;
+    let epoch = dt.timestamp();
+    if is_plausible_epoch(epoch, now) {
+        Some((epoch, offset_secs))
+    } else {
+        None
+    }
+}
+
+fn parse_tz_offset(s: &str) -> Option<i32> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("Z") {
+        return Some(0);
+    }
+    if trimmed.len() < 6 {
+        return None;
+    }
+    let sign = match &trimmed[0..1] {
+        "+" => 1,
+        "-" => -1,
+        _ => return None,
+    };
+    let rest = &trimmed[1..];
+    let (h_str, m_str) = if let Some((h, m)) = rest.split_once(':') {
+        (h, m)
+    } else if rest.len() >= 4 {
+        (&rest[0..2], &rest[2..4])
+    } else {
+        return None;
+    };
+    let hours: i32 = h_str.parse().ok()?;
+    let mins: i32 = m_str.parse().ok()?;
+    if hours > 14 || mins >= 60 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + mins * 60))
+}
+
+pub fn parse_filename_timestamp(
+    filename: &str,
+    default_tz_offset_seconds: i32,
+    now: i64,
+) -> Option<i64> {
+    static RE_DATETIME: OnceLock<Regex> = OnceLock::new();
+    static RE_EPOCH_MS: OnceLock<Regex> = OnceLock::new();
+
+    let re_dt = RE_DATETIME.get_or_init(|| {
+        Regex::new(r"(?P<y>(?:199\d|20[0-3]\d))[-_]?((?P<m>0[1-9]|1[0-2]))[-_]?((?P<d>0[1-9]|[12]\d|3[01]))[-_ T](?P<H>[01]\d|2[0-3])[-_:]?(?P<M>[0-5]\d)[-_:]?(?P<S>[0-5]\d)")
+            .expect("valid datetime regex")
+    });
+
+    if let Some(caps) = re_dt.captures(filename) {
+        let s = format!(
+            "{}-{}-{} {}:{}:{}",
+            &caps["y"], &caps["m"], &caps["d"], &caps["H"], &caps["M"], &caps["S"]
+        );
+        if let Ok(naive) = NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S") {
+            if let Some(offset) = FixedOffset::east_opt(default_tz_offset_seconds) {
+                if let Some(dt) = offset.from_local_datetime(&naive).single() {
+                    let epoch = dt.timestamp();
+                    if is_plausible_epoch(epoch, now) {
+                        return Some(epoch);
+                    }
+                }
+            }
+        }
+    }
+
+    let re_ms = RE_EPOCH_MS.get_or_init(|| {
+        Regex::new(r"(?:^|[^0-9])(1[0-9]{12})(?:[^0-9]|$)").expect("valid epoch ms regex")
+    });
+    if let Some(caps) = re_ms.captures(filename) {
+        if let Ok(ms) = caps[1].parse::<i64>() {
+            let secs = ms / 1000;
+            if is_plausible_epoch(secs, now) {
+                return Some(secs);
+            }
+        }
+    }
+
+    None
+}
+
+/// Format timezone offset seconds as "+08:00" / "-05:00"
+pub fn format_tz_offset(tz_offset_seconds: i32) -> String {
+    let sign = if tz_offset_seconds >= 0 { '+' } else { '-' };
+    let abs = tz_offset_seconds.abs();
+    let hours = abs / 3600;
+    let mins = (abs % 3600) / 60;
+    format!("{sign}{hours:02}:{mins:02}")
+}
+
+/// Losslessly inject an APP1 EXIF segment containing DateTimeOriginal, DateTimeDigitized,
+/// and OffsetTimeOriginal right after JPEG SOI (0xFF 0xD8) without modifying any pixel scan data.
+/// Returns `Some(patched_bytes)` if input is a JPEG without an existing APP1 Exif header;
+/// returns `None` if not a JPEG or if an Exif APP1 segment already exists.
+pub fn inject_jpeg_exif_lossless(
+    jpeg_bytes: &[u8],
+    canonical_taken_at: i64,
+    tz_offset_seconds: i32,
+) -> Option<Vec<u8>> {
+    if jpeg_bytes.len() < 4 || jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
+        return None;
+    }
+
+    // Check if an Exif APP1 marker already exists before SOS (0xFF 0xDA)
+    let mut pos = 2usize;
+    while pos + 4 <= jpeg_bytes.len() {
+        if jpeg_bytes[pos] != 0xFF {
+            break;
+        }
+        let marker = jpeg_bytes[pos + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([jpeg_bytes[pos + 2], jpeg_bytes[pos + 3]]) as usize;
+        if seg_len < 2 || pos + 2 + seg_len > jpeg_bytes.len() {
+            break;
+        }
+        if marker == 0xE1 && seg_len >= 8 && &jpeg_bytes[pos + 4..pos + 10] == b"Exif\0\0" {
+            return None; // Already has Exif APP1
+        }
+        pos += 2 + seg_len;
+    }
+
+    let offset = FixedOffset::east_opt(tz_offset_seconds)?;
+    let dt = DateTime::<Utc>::from_timestamp(canonical_taken_at, 0)?.with_timezone(&offset);
+    let dt_str = format!("{}\0", dt.format("%Y:%m:%d %H:%M:%S")); // 20 bytes
+    let tz_str = format!("{}\0", format_tz_offset(tz_offset_seconds)); // 7 bytes
+
+    // Build Little-Endian TIFF container:
+    // [0..8]   TIFF Header: "II", 0x002A, offset to IFD0 = 8
+    // [8..26]  IFD0: count=1, entry(ExifIFDPointer 0x8769, LONG, 1, offset=26), next_ifd=0
+    // [26..68] ExifIFD: count=3 (2 + 3*12 + 4 = 42 bytes => ends at 68)
+    //          - 0x9003 DateTimeOriginal  (ASCII, 20 bytes) @ 68
+    //          - 0x9004 DateTimeDigitized (ASCII, 20 bytes) @ 88
+    //          - 0x9011 OffsetTimeOriginal (ASCII, 7 bytes) @ 108
+    // [68..115] String values
+    let mut tiff = Vec::with_capacity(120);
+    // TIFF header
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+
+    // IFD0 @ 8
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    // Tag 0x8769 (ExifIFDPointer), type 4 (LONG), count 1, value 26
+    tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+    tiff.extend_from_slice(&4u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&26u32.to_le_bytes());
+    // Next IFD offset = 0
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    debug_assert_eq!(tiff.len(), 26);
+
+    let val_dto_offset = 68u32;
+    let val_dtd_offset = val_dto_offset + dt_str.len() as u32;
+    let val_tz_offset = val_dtd_offset + dt_str.len() as u32;
+
+    // ExifIFD @ 26 (3 entries in ascending tag order)
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    // 0x9003 DateTimeOriginal
+    tiff.extend_from_slice(&0x9003u16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+    tiff.extend_from_slice(&(dt_str.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&val_dto_offset.to_le_bytes());
+    // 0x9004 DateTimeDigitized
+    tiff.extend_from_slice(&0x9004u16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+    tiff.extend_from_slice(&(dt_str.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&val_dtd_offset.to_le_bytes());
+    // 0x9011 OffsetTimeOriginal
+    tiff.extend_from_slice(&0x9011u16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+    tiff.extend_from_slice(&(tz_str.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&val_tz_offset.to_le_bytes());
+    // Next IFD = 0
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    debug_assert_eq!(tiff.len(), 68);
+
+    // String payload
+    tiff.extend_from_slice(dt_str.as_bytes());
+    tiff.extend_from_slice(dt_str.as_bytes());
+    tiff.extend_from_slice(tz_str.as_bytes());
+
+    let app1_payload_len = 6 + tiff.len(); // "Exif\0\0" + tiff
+    let app1_total_len = (2 + app1_payload_len) as u16;
+
+    let mut out = Vec::with_capacity(jpeg_bytes.len() + 2 + app1_total_len as usize);
+    out.extend_from_slice(&jpeg_bytes[0..2]); // SOI FF D8
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&app1_total_len.to_be_bytes());
+    out.extend_from_slice(b"Exif\0\0");
+    out.extend_from_slice(&tiff);
+    out.extend_from_slice(&jpeg_bytes[2..]);
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_filename_timestamp_parsing() {
+        let now = Utc::now().timestamp();
+        let ts1 = parse_filename_timestamp("Screenshot_20250615_143022.png", 28800, now).unwrap();
+        let expected1 = FixedOffset::east_opt(28800)
+            .unwrap()
+            .with_ymd_and_hms(2025, 6, 15, 14, 30, 22)
+            .unwrap()
+            .timestamp();
+        assert_eq!(ts1, expected1);
+
+        let ts2 = parse_filename_timestamp("mmexport1732360000123.jpg", 28800, now).unwrap();
+        assert_eq!(ts2, 1732360000);
+    }
+
+    #[test]
+    fn test_lossless_jpeg_exif_injection_roundtrip() {
+        // Minimal valid JPEG skeleton (SOI + EOI)
+        let minimal_jpeg = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        let target_epoch = FixedOffset::east_opt(28800)
+            .unwrap()
+            .with_ymd_and_hms(2025, 10, 1, 20, 15, 30)
+            .unwrap()
+            .timestamp();
+
+        let patched = inject_jpeg_exif_lossless(&minimal_jpeg, target_epoch, 28800)
+            .expect("should inject APP1 EXIF");
+
+        // Verify roundtrip read with kamadak-exif
+        let mut cursor = Cursor::new(&patched);
+        let exif = Reader::new()
+            .read_from_container(&mut cursor)
+            .expect("kamadak-exif should parse injected EXIF");
+
+        let dto = exif
+            .get_field(Tag::DateTimeOriginal, In::PRIMARY)
+            .unwrap()
+            .display_value()
+            .to_string();
+        assert!(dto.contains("2025-10-01 20:15:30") || dto.contains("2025:10:01 20:15:30"));
+
+        let tz = exif
+            .get_field(Tag::OffsetTimeOriginal, In::PRIMARY)
+            .unwrap()
+            .display_value()
+            .to_string();
+        assert!(tz.contains("+08:00"));
+
+        // Re-injecting on an already-EXIF JPEG returns None
+        assert!(inject_jpeg_exif_lossless(&patched, target_epoch, 28800).is_none());
+    }
+
+    #[test]
+    fn test_video_8h_timezone_shift_detection() {
+        let device_ts = 1732360000;
+        let shifted_container_ts = device_ts + 8 * 3600; // Local +8 written as UTC
+        let res = normalize_capture_time(
+            Path::new("/nonexistent.mp4"),
+            "VID_001.mp4",
+            MediaType::Video,
+            device_ts,
+            device_ts,
+            Some(shifted_container_ts),
+            28800,
+        );
+        assert_eq!(res.canonical_taken_at, device_ts);
+        assert_eq!(res.exif_status, ExifStatus::VideoTzShifted);
+    }
+}

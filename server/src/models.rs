@@ -1,0 +1,409 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MediaType {
+    Image,
+    Video,
+}
+
+impl MediaType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MediaType::Image => "IMAGE",
+            MediaType::Video => "VIDEO",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("VIDEO") {
+            MediaType::Video
+        } else {
+            MediaType::Image
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExifStatus {
+    Ok,
+    MissingExif,
+    VideoTzShifted,
+}
+
+impl ExifStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ExifStatus::Ok => "OK",
+            ExifStatus::MissingExif => "MISSING_EXIF",
+            ExifStatus::VideoTzShifted => "VIDEO_TZ_SHIFTED",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "MISSING_EXIF" => ExifStatus::MissingExif,
+            "VIDEO_TZ_SHIFTED" => ExifStatus::VideoTzShifted,
+            _ => ExifStatus::Ok,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GlobalStatus {
+    Active,
+    ArchivedRetention,
+    DeletedPermanent,
+}
+
+impl GlobalStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GlobalStatus::Active => "ACTIVE",
+            GlobalStatus::ArchivedRetention => "ARCHIVED_RETENTION",
+            GlobalStatus::DeletedPermanent => "DELETED_PERMANENT",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "ARCHIVED_RETENTION" => GlobalStatus::ArchivedRetention,
+            "DELETED_PERMANENT" => GlobalStatus::DeletedPermanent,
+            _ => GlobalStatus::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AssetOrigin {
+    LocalCapture,
+    Pulled,
+    Linked,
+}
+
+impl AssetOrigin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AssetOrigin::LocalCapture => "LOCAL_CAPTURE",
+            AssetOrigin::Pulled => "PULLED",
+            AssetOrigin::Linked => "LINKED",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "PULLED" => AssetOrigin::Pulled,
+            "LINKED" => AssetOrigin::Linked,
+            _ => AssetOrigin::LocalCapture,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DeviceAssetState {
+    Present,
+    RemovedByUser,
+    CleanedRetention,
+}
+
+impl DeviceAssetState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeviceAssetState::Present => "PRESENT",
+            DeviceAssetState::RemovedByUser => "REMOVED_BY_USER",
+            DeviceAssetState::CleanedRetention => "CLEANED_RETENTION",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "REMOVED_BY_USER" => DeviceAssetState::RemovedByUser,
+            "CLEANED_RETENTION" => DeviceAssetState::CleanedRetention,
+            _ => DeviceAssetState::Present,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Ios,
+    Android,
+    Harmonyos,
+}
+
+impl Platform {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Platform::Ios => "ios",
+            Platform::Android => "android",
+            Platform::Harmonyos => "harmonyos",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "ios" => Platform::Ios,
+            "harmonyos" => Platform::Harmonyos,
+            _ => Platform::Android,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashAliasKind {
+    Raw,
+    ExifPatched,
+}
+
+impl HashAliasKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HashAliasKind::Raw => "RAW",
+            HashAliasKind::ExifPatched => "EXIF_PATCHED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetRecord {
+    pub immich_asset_id: String,
+    pub raw_sha1: String,
+    pub media_type: MediaType,
+    pub mime_type: String,
+    pub original_filename: String,
+    pub file_size: i64,
+    pub canonical_taken_at: i64,
+    pub tz_offset_seconds: i32,
+    pub exif_status: ExifStatus,
+    pub global_status: GlobalStatus,
+    pub live_photo_video_id: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    pub device_id: String,
+    pub platform: Platform,
+    pub device_name: String,
+    pub last_pull_taken_at: i64,
+    pub last_pull_asset_id: String,
+    pub last_sync_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceAssetRecord {
+    pub device_id: String,
+    pub local_id: String,
+    pub immich_asset_id: String,
+    pub local_sha1: String,
+    pub file_size: i64,
+    pub modified_at: i64,
+    pub origin: AssetOrigin,
+    pub state: DeviceAssetState,
+    pub last_seen_at: i64,
+}
+
+// --- API Request / Response DTOs ---
+
+#[derive(Debug, Serialize)]
+pub struct HealthResponse {
+    pub status: &'static str,
+    pub immich_reachable: bool,
+    pub immich_version: Option<String>,
+    pub immich_uses_visibility_api: bool,
+    pub retention_album_id: Option<String>,
+    pub tracked_assets: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BootstrapResponse {
+    pub imported_or_updated: usize,
+    pub active_count: usize,
+    pub archived_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterDeviceRequest {
+    pub device_id: String,
+    pub platform: Platform,
+    pub device_name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RegisterDeviceResponse {
+    pub device_id: String,
+    pub platform: Platform,
+    pub last_pull_taken_at: i64,
+    pub last_pull_asset_id: String,
+    pub recommended_small_concurrency: usize,
+    pub recommended_large_concurrency: usize,
+    pub large_file_threshold_bytes: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManifestItem {
+    pub local_id: String,
+    pub file_size: i64,
+    pub modified_at: i64,
+    pub taken_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ManifestRequest {
+    pub device_id: String,
+    pub available_storage_bytes: Option<i64>,
+    pub items: Vec<ManifestItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeletedCandidate {
+    pub local_id: String,
+    pub immich_asset_id: String,
+    pub original_filename: String,
+    pub canonical_taken_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingLocalCleanup {
+    pub local_id: String,
+    pub immich_asset_id: String,
+    pub original_filename: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullSummary {
+    pub missing_count: i64,
+    pub missing_total_bytes: i64,
+    pub storage_sufficient: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ManifestResponse {
+    pub need_hash_local_ids: Vec<String>,
+    pub deleted_candidates: Vec<DeletedCandidate>,
+    pub requires_delete_confirm: bool,
+    pub delete_confirm_reason: Option<String>,
+    pub pending_local_cleanup: Vec<PendingLocalCleanup>,
+    pub pull_summary: PullSummary,
+    pub restored_from_retention_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConfirmDeletesRequest {
+    pub device_id: String,
+    pub local_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfirmDeletesResponse {
+    pub archived_count: usize,
+    pub retention_album_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HashCheckItem {
+    pub local_id: String,
+    pub sha1: String,
+    pub file_size: i64,
+    pub modified_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CheckHashesRequest {
+    pub device_id: String,
+    pub items: Vec<HashCheckItem>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LinkedItem {
+    pub local_id: String,
+    pub immich_asset_id: String,
+    pub global_status: GlobalStatus,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CheckHashesResponse {
+    pub linked: Vec<LinkedItem>,
+    pub missing_local_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UploadResponse {
+    pub immich_asset_id: String,
+    pub raw_sha1: String,
+    pub canonical_taken_at: i64,
+    pub tz_offset_seconds: i32,
+    pub exif_status: ExifStatus,
+    pub duplicate: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PullBatchQuery {
+    pub device_id: String,
+    pub limit: Option<usize>,
+    pub cursor_taken_at: Option<i64>,
+    pub cursor_asset_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PullAssetItem {
+    pub immich_asset_id: String,
+    pub raw_sha1: String,
+    pub media_type: MediaType,
+    pub mime_type: String,
+    pub original_filename: String,
+    pub file_size: i64,
+    pub canonical_taken_at: i64,
+    pub tz_offset_seconds: i32,
+    pub exif_status: ExifStatus,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PullBatchResponse {
+    pub items: Vec<PullAssetItem>,
+    pub next_cursor_taken_at: i64,
+    pub next_cursor_asset_id: String,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AckPulledItem {
+    pub immich_asset_id: String,
+    pub local_id: String,
+    pub local_sha1: String,
+    pub file_size: i64,
+    pub modified_at: i64,
+    #[serde(default)]
+    pub exif_patched: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AckPulledRequest {
+    pub device_id: String,
+    pub items: Vec<AckPulledItem>,
+    pub cursor_taken_at: Option<i64>,
+    pub cursor_asset_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AckPulledResponse {
+    pub acknowledged: usize,
+    pub last_pull_taken_at: i64,
+    pub last_pull_asset_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AckCleanedRequest {
+    pub device_id: String,
+    pub local_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AckCleanedResponse {
+    pub cleaned: usize,
+}

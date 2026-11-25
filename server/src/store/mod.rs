@@ -1,0 +1,598 @@
+use std::path::Path;
+use std::sync::Mutex;
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    AckPulledItem, AssetOrigin, AssetRecord, DeviceAssetRecord, DeviceAssetState, DeviceRecord,
+    ExifStatus, GlobalStatus, HashAliasKind, MediaType, Platform, PullAssetItem,
+};
+
+const SCHEMA_SQL: &str = include_str!("schema.sql");
+
+#[derive(Debug, Clone)]
+pub struct PresentDeviceAssetRow {
+    pub local_id: String,
+    pub immich_asset_id: String,
+    pub file_size: i64,
+    pub modified_at: i64,
+    pub original_filename: String,
+    pub canonical_taken_at: i64,
+    pub global_status: GlobalStatus,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> AppResult<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn open_in_memory() -> AppResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| AppError::Internal("sqlite mutex poisoned".to_string()))
+    }
+
+    pub fn count_assets(&self) -> AppResult<i64> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))?;
+        Ok(count)
+    }
+
+    pub fn register_device(
+        &self,
+        device_id: &str,
+        platform: Platform,
+        device_name: &str,
+    ) -> AppResult<DeviceRecord> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            r#"
+            INSERT INTO devices (device_id, platform, device_name, last_pull_taken_at, last_pull_asset_id, last_sync_at)
+            VALUES (?1, ?2, ?3, 0, '', ?4)
+            ON CONFLICT(device_id) DO UPDATE SET
+                platform = excluded.platform,
+                device_name = excluded.device_name
+            "#,
+            params![device_id, platform.as_str(), device_name, now],
+        )?;
+        Self::get_device_locked(&conn, device_id)?
+            .ok_or_else(|| AppError::Internal("device missing after upsert".to_string()))
+    }
+
+    pub fn get_device(&self, device_id: &str) -> AppResult<Option<DeviceRecord>> {
+        let conn = self.lock()?;
+        Self::get_device_locked(&conn, device_id)
+    }
+
+    fn get_device_locked(conn: &Connection, device_id: &str) -> AppResult<Option<DeviceRecord>> {
+        let row = conn
+            .query_row(
+                r#"
+                SELECT device_id, platform, device_name, last_pull_taken_at, last_pull_asset_id, last_sync_at
+                FROM devices WHERE device_id = ?1
+                "#,
+                params![device_id],
+                |r| {
+                    let platform_str: String = r.get(1)?;
+                    Ok(DeviceRecord {
+                        device_id: r.get(0)?,
+                        platform: Platform::from_db(&platform_str),
+                        device_name: r.get(2)?,
+                        last_pull_taken_at: r.get(3)?,
+                        last_pull_asset_id: r.get(4)?,
+                        last_sync_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn touch_device_sync(&self, device_id: &str) -> AppResult<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE devices SET last_sync_at = ?1 WHERE device_id = ?2",
+            params![now, device_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_asset(&self, asset: &AssetRecord) -> AppResult<()> {
+        self.upsert_assets_batch(std::slice::from_ref(asset))?;
+        Ok(())
+    }
+
+    pub fn upsert_assets_batch(&self, assets: &[AssetRecord]) -> AppResult<usize> {
+        if assets.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt_asset = tx.prepare(
+                r#"
+                INSERT INTO assets (
+                    immich_asset_id, raw_sha1, media_type, mime_type, original_filename,
+                    file_size, canonical_taken_at, tz_offset_seconds, exif_status,
+                    global_status, live_photo_video_id, updated_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                ON CONFLICT(immich_asset_id) DO UPDATE SET
+                    raw_sha1 = CASE WHEN excluded.raw_sha1 != '' THEN excluded.raw_sha1 ELSE assets.raw_sha1 END,
+                    media_type = excluded.media_type,
+                    mime_type = CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE assets.mime_type END,
+                    original_filename = CASE WHEN excluded.original_filename != '' THEN excluded.original_filename ELSE assets.original_filename END,
+                    file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE assets.file_size END,
+                    canonical_taken_at = excluded.canonical_taken_at,
+                    tz_offset_seconds = excluded.tz_offset_seconds,
+                    exif_status = excluded.exif_status,
+                    global_status = excluded.global_status,
+                    live_photo_video_id = COALESCE(excluded.live_photo_video_id, assets.live_photo_video_id),
+                    updated_at = excluded.updated_at
+                "#,
+            )?;
+            let mut stmt_alias = tx.prepare(
+                r#"
+                INSERT OR IGNORE INTO hash_aliases (sha1, immich_asset_id, kind, created_at)
+                VALUES (?1, ?2, ?3, ?4)
+                "#,
+            )?;
+
+            for asset in assets {
+                let sha_lower = asset.raw_sha1.to_lowercase();
+                stmt_asset.execute(params![
+                    asset.immich_asset_id,
+                    sha_lower,
+                    asset.media_type.as_str(),
+                    asset.mime_type,
+                    asset.original_filename,
+                    asset.file_size,
+                    asset.canonical_taken_at,
+                    asset.tz_offset_seconds,
+                    asset.exif_status.as_str(),
+                    asset.global_status.as_str(),
+                    asset.live_photo_video_id,
+                    asset.updated_at,
+                ])?;
+
+                if !sha_lower.is_empty() {
+                    stmt_alias.execute(params![
+                        sha_lower,
+                        asset.immich_asset_id,
+                        HashAliasKind::Raw.as_str(),
+                        asset.updated_at,
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(assets.len())
+    }
+
+    pub fn get_asset(&self, immich_asset_id: &str) -> AppResult<Option<AssetRecord>> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                r#"
+                SELECT immich_asset_id, raw_sha1, media_type, mime_type, original_filename,
+                       file_size, canonical_taken_at, tz_offset_seconds, exif_status,
+                       global_status, live_photo_video_id, updated_at
+                FROM assets WHERE immich_asset_id = ?1
+                "#,
+                params![immich_asset_id],
+                |r| {
+                    let media_type: String = r.get(2)?;
+                    let exif_status: String = r.get(8)?;
+                    let global_status: String = r.get(9)?;
+                    Ok(AssetRecord {
+                        immich_asset_id: r.get(0)?,
+                        raw_sha1: r.get(1)?,
+                        media_type: MediaType::from_db(&media_type),
+                        mime_type: r.get(3)?,
+                        original_filename: r.get(4)?,
+                        file_size: r.get(5)?,
+                        canonical_taken_at: r.get(6)?,
+                        tz_offset_seconds: r.get(7)?,
+                        exif_status: ExifStatus::from_db(&exif_status),
+                        global_status: GlobalStatus::from_db(&global_status),
+                        live_photo_video_id: r.get(10)?,
+                        updated_at: r.get(11)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn lookup_asset_by_sha1(&self, sha1: &str) -> AppResult<Option<(String, GlobalStatus)>> {
+        let conn = self.lock()?;
+        let norm = sha1.trim().to_lowercase();
+        let row = conn
+            .query_row(
+                r#"
+                SELECT a.immich_asset_id, a.global_status
+                FROM hash_aliases h
+                JOIN assets a ON a.immich_asset_id = h.immich_asset_id
+                WHERE h.sha1 = ?1
+                "#,
+                params![norm],
+                |r| {
+                    let status_str: String = r.get(1)?;
+                    Ok((r.get(0)?, GlobalStatus::from_db(&status_str)))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_device_asset(&self, rec: &DeviceAssetRecord) -> AppResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            r#"
+            INSERT INTO device_assets (
+                device_id, local_id, immich_asset_id, local_sha1,
+                file_size, modified_at, origin, state, last_seen_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(device_id, local_id) DO UPDATE SET
+                immich_asset_id = excluded.immich_asset_id,
+                local_sha1 = excluded.local_sha1,
+                file_size = excluded.file_size,
+                modified_at = excluded.modified_at,
+                origin = excluded.origin,
+                state = excluded.state,
+                last_seen_at = excluded.last_seen_at
+            "#,
+            params![
+                rec.device_id,
+                rec.local_id,
+                rec.immich_asset_id,
+                rec.local_sha1.to_lowercase(),
+                rec.file_size,
+                rec.modified_at,
+                rec.origin.as_str(),
+                rec.state.as_str(),
+                rec.last_seen_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_device_present_assets(
+        &self,
+        device_id: &str,
+    ) -> AppResult<Vec<PresentDeviceAssetRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT da.local_id, da.immich_asset_id, da.file_size, da.modified_at,
+                   a.original_filename, a.canonical_taken_at, a.global_status
+            FROM device_assets da
+            JOIN assets a ON a.immich_asset_id = da.immich_asset_id
+            WHERE da.device_id = ?1 AND da.state = 'PRESENT'
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![device_id], |r| {
+                let status_str: String = r.get(6)?;
+                Ok(PresentDeviceAssetRow {
+                    local_id: r.get(0)?,
+                    immich_asset_id: r.get(1)?,
+                    file_size: r.get(2)?,
+                    modified_at: r.get(3)?,
+                    original_filename: r.get(4)?,
+                    canonical_taken_at: r.get(5)?,
+                    global_status: GlobalStatus::from_db(&status_str),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn resolve_device_local_ids_to_assets(
+        &self,
+        device_id: &str,
+        local_ids: &[String],
+    ) -> AppResult<Vec<(String, String)>> {
+        let conn = self.lock()?;
+        let mut out = Vec::with_capacity(local_ids.len());
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT local_id, immich_asset_id
+            FROM device_assets
+            WHERE device_id = ?1 AND local_id = ?2 AND state = 'PRESENT'
+            "#,
+        )?;
+        for lid in local_ids {
+            if let Some(pair) = stmt
+                .query_row(params![device_id, lid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?
+            {
+                out.push(pair);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn mark_confirmed_deletes(
+        &self,
+        device_id: &str,
+        pairs: &[(String, String)],
+    ) -> AppResult<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().timestamp();
+        for (local_id, immich_asset_id) in pairs {
+            tx.execute(
+                r#"
+                UPDATE device_assets
+                SET state = 'REMOVED_BY_USER', last_seen_at = ?1
+                WHERE device_id = ?2 AND local_id = ?3
+                "#,
+                params![now, device_id, local_id],
+            )?;
+            tx.execute(
+                r#"
+                UPDATE assets
+                SET global_status = 'ARCHIVED_RETENTION', updated_at = ?1
+                WHERE immich_asset_id = ?2 AND global_status = 'ACTIVE'
+                "#,
+                params![now, immich_asset_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(pairs.len())
+    }
+
+    pub fn mark_cleaned_local_ids(
+        &self,
+        device_id: &str,
+        local_ids: &[String],
+    ) -> AppResult<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().timestamp();
+        let mut changed = 0usize;
+        for lid in local_ids {
+            changed += tx.execute(
+                r#"
+                UPDATE device_assets
+                SET state = 'CLEANED_RETENTION', last_seen_at = ?1
+                WHERE device_id = ?2 AND local_id = ?3
+                "#,
+                params![now, device_id, lid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn list_archived_retention_asset_ids(&self) -> AppResult<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT immich_asset_id FROM assets WHERE global_status = 'ARCHIVED_RETENTION'",
+        )?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(ids)
+    }
+
+    pub fn set_global_status_batch(
+        &self,
+        asset_ids: &[String],
+        status: GlobalStatus,
+    ) -> AppResult<usize> {
+        if asset_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().timestamp();
+        let mut updated = 0usize;
+        for id in asset_ids {
+            updated += tx.execute(
+                "UPDATE assets SET global_status = ?1, updated_at = ?2 WHERE immich_asset_id = ?3",
+                params![status.as_str(), now, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn compute_missing_pull_summary(&self, device_id: &str) -> AppResult<(i64, i64)> {
+        let conn = self.lock()?;
+        let (count, total_bytes): (i64, i64) = conn.query_row(
+            r#"
+            SELECT COUNT(*), COALESCE(SUM(a.file_size), 0)
+            FROM assets a
+            WHERE a.global_status = 'ACTIVE'
+              AND NOT EXISTS (
+                  SELECT 1 FROM device_assets da
+                  WHERE da.device_id = ?1
+                    AND da.immich_asset_id = a.immich_asset_id
+                    AND da.state = 'PRESENT'
+              )
+            "#,
+            params![device_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((count, total_bytes))
+    }
+
+    pub fn query_pull_batch(
+        &self,
+        device_id: &str,
+        cursor_taken_at: i64,
+        cursor_asset_id: &str,
+        limit: usize,
+    ) -> AppResult<(Vec<PullAssetItem>, bool)> {
+        let conn = self.lock()?;
+        let fetch_limit = (limit as i64) + 1;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT a.immich_asset_id, a.raw_sha1, a.media_type, a.mime_type,
+                   a.original_filename, a.file_size, a.canonical_taken_at,
+                   a.tz_offset_seconds, a.exif_status
+            FROM assets a
+            WHERE a.global_status = 'ACTIVE'
+              AND (
+                  a.canonical_taken_at > ?2
+                  OR (a.canonical_taken_at = ?2 AND a.immich_asset_id > ?3)
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM device_assets da
+                  WHERE da.device_id = ?1
+                    AND da.immich_asset_id = a.immich_asset_id
+                    AND da.state = 'PRESENT'
+              )
+            ORDER BY a.canonical_taken_at ASC, a.immich_asset_id ASC
+            LIMIT ?4
+            "#,
+        )?;
+        let mut items = stmt
+            .query_map(
+                params![device_id, cursor_taken_at, cursor_asset_id, fetch_limit],
+                |r| {
+                    let media_type: String = r.get(2)?;
+                    let exif_status: String = r.get(8)?;
+                    Ok(PullAssetItem {
+                        immich_asset_id: r.get(0)?,
+                        raw_sha1: r.get(1)?,
+                        media_type: MediaType::from_db(&media_type),
+                        mime_type: r.get(3)?,
+                        original_filename: r.get(4)?,
+                        file_size: r.get(5)?,
+                        canonical_taken_at: r.get(6)?,
+                        tz_offset_seconds: r.get(7)?,
+                        exif_status: ExifStatus::from_db(&exif_status),
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        Ok((items, has_more))
+    }
+
+    pub fn ack_pulled_batch(
+        &self,
+        device_id: &str,
+        items: &[AckPulledItem],
+        cursor_taken_at: Option<i64>,
+        cursor_asset_id: Option<&str>,
+    ) -> AppResult<(usize, i64, String)> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().timestamp();
+
+        {
+            let mut stmt_da = tx.prepare(
+                r#"
+                INSERT INTO device_assets (
+                    device_id, local_id, immich_asset_id, local_sha1,
+                    file_size, modified_at, origin, state, last_seen_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(device_id, local_id) DO UPDATE SET
+                    immich_asset_id = excluded.immich_asset_id,
+                    local_sha1 = excluded.local_sha1,
+                    file_size = excluded.file_size,
+                    modified_at = excluded.modified_at,
+                    origin = excluded.origin,
+                    state = 'PRESENT',
+                    last_seen_at = excluded.last_seen_at
+                "#,
+            )?;
+            let mut stmt_alias = tx.prepare(
+                r#"
+                INSERT OR IGNORE INTO hash_aliases (sha1, immich_asset_id, kind, created_at)
+                VALUES (?1, ?2, ?3, ?4)
+                "#,
+            )?;
+
+            for item in items {
+                let local_sha1 = item.local_sha1.trim().to_lowercase();
+                stmt_da.execute(params![
+                    device_id,
+                    item.local_id,
+                    item.immich_asset_id,
+                    local_sha1,
+                    item.file_size,
+                    item.modified_at,
+                    AssetOrigin::Pulled.as_str(),
+                    DeviceAssetState::Present.as_str(),
+                    now,
+                ])?;
+
+                if !local_sha1.is_empty() {
+                    let kind = if item.exif_patched {
+                        HashAliasKind::ExifPatched
+                    } else {
+                        HashAliasKind::Raw
+                    };
+                    stmt_alias.execute(params![
+                        local_sha1,
+                        item.immich_asset_id,
+                        kind.as_str(),
+                        now
+                    ])?;
+                }
+            }
+        }
+
+        if let (Some(ts), Some(aid)) = (cursor_taken_at, cursor_asset_id) {
+            tx.execute(
+                r#"
+                UPDATE devices
+                SET last_pull_taken_at = ?1, last_pull_asset_id = ?2, last_sync_at = ?3
+                WHERE device_id = ?4
+                "#,
+                params![ts, aid, now, device_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE devices SET last_sync_at = ?1 WHERE device_id = ?2",
+                params![now, device_id],
+            )?;
+        }
+
+        let (last_ts, last_aid): (i64, String) = tx.query_row(
+            "SELECT last_pull_taken_at, last_pull_asset_id FROM devices WHERE device_id = ?1",
+            params![device_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        tx.commit()?;
+        Ok((items.len(), last_ts, last_aid))
+    }
+}

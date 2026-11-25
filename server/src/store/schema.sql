@@ -1,0 +1,60 @@
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA temp_store = MEMORY;
+
+CREATE TABLE IF NOT EXISTS assets (
+    immich_asset_id     TEXT PRIMARY KEY,
+    raw_sha1            TEXT NOT NULL,
+    media_type          TEXT NOT NULL,
+    mime_type           TEXT NOT NULL,
+    original_filename   TEXT NOT NULL,
+    file_size           INTEGER NOT NULL,
+    canonical_taken_at  INTEGER NOT NULL,
+    tz_offset_seconds   INTEGER NOT NULL DEFAULT 28800,
+    exif_status         TEXT NOT NULL DEFAULT 'OK',
+    global_status       TEXT NOT NULL DEFAULT 'ACTIVE',
+    live_photo_video_id TEXT,
+    updated_at          INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_assets_raw_sha1
+    ON assets(raw_sha1);
+
+CREATE INDEX IF NOT EXISTS idx_assets_pull_order
+    ON assets(global_status, canonical_taken_at ASC, immich_asset_id ASC);
+
+CREATE TABLE IF NOT EXISTS hash_aliases (
+    sha1            TEXT PRIMARY KEY,
+    immich_asset_id TEXT NOT NULL REFERENCES assets(immich_asset_id) ON DELETE CASCADE,
+    kind            TEXT NOT NULL,
+    created_at      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_hash_aliases_asset
+    ON hash_aliases(immich_asset_id);
+
+CREATE TABLE IF NOT EXISTS device_assets (
+    device_id       TEXT NOT NULL,
+    local_id        TEXT NOT NULL,
+    immich_asset_id TEXT NOT NULL REFERENCES assets(immich_asset_id) ON DELETE CASCADE,
+    local_sha1      TEXT NOT NULL,
+    file_size       INTEGER NOT NULL,
+    modified_at     INTEGER NOT NULL,
+    origin          TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    last_seen_at    INTEGER NOT NULL,
+    PRIMARY KEY (device_id, local_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_assets_lookup
+    ON device_assets(device_id, state, immich_asset_id);
+
+CREATE TABLE IF NOT EXISTS devices (
+    device_id          TEXT PRIMARY KEY,
+    platform           TEXT NOT NULL,
+    device_name        TEXT NOT NULL,
+    last_pull_taken_at INTEGER NOT NULL DEFAULT 0,
+    last_pull_asset_id TEXT NOT NULL DEFAULT '',
+    last_sync_at       INTEGER NOT NULL DEFAULT 0
+);

@@ -1,0 +1,647 @@
+use std::path::Path;
+use std::sync::RwLock;
+
+use chrono::{DateTime, Utc};
+use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::{multipart, Body, Client, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::fs::File;
+use tokio_util::io::ReaderStream;
+
+use crate::error::{AppError, AppResult};
+use crate::models::{GlobalStatus, MediaType};
+
+#[derive(Debug, Clone)]
+pub struct ImmichServerInfo {
+    pub version: String,
+    pub uses_visibility_api: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImmichAssetSummary {
+    pub id: String,
+    pub raw_sha1: String,
+    pub media_type: MediaType,
+    pub mime_type: String,
+    pub original_filename: String,
+    pub file_size: i64,
+    pub taken_at: i64,
+    pub tz_offset_seconds: i32,
+    pub global_status: GlobalStatus,
+    pub live_photo_video_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BulkCheckMatch {
+    pub local_id: String,
+    pub immich_asset_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImmichUploadOutcome {
+    pub id: String,
+    pub duplicate: bool,
+}
+
+pub struct ImmichClient {
+    base_url: String,
+    http: Client,
+    retention_album_name: String,
+    retention_album_id: RwLock<Option<String>>,
+    server_info: RwLock<Option<ImmichServerInfo>>,
+}
+
+impl ImmichClient {
+    pub fn new(
+        base_url: String,
+        api_key: String,
+        retention_album_name: String,
+        retention_album_id: Option<String>,
+    ) -> AppResult<Self> {
+        let mut headers = HeaderMap::new();
+        let val = HeaderValue::from_str(&api_key)
+            .map_err(|e| AppError::BadRequest(format!("invalid IMMICH_API_KEY: {e}")))?;
+        headers.insert("x-api-key", val);
+
+        let http = Client::builder()
+            .default_headers(headers)
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|e| AppError::Internal(format!("failed to build http client: {e}")))?;
+
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            http,
+            retention_album_name,
+            retention_album_id: RwLock::new(retention_album_id),
+            server_info: RwLock::new(None),
+        })
+    }
+
+    pub fn cached_retention_album_id(&self) -> Option<String> {
+        self.retention_album_id.read().ok().and_then(|g| g.clone())
+    }
+
+    pub async fn detect_server_info(&self) -> AppResult<ImmichServerInfo> {
+        if let Ok(guard) = self.server_info.read() {
+            if let Some(info) = guard.clone() {
+                return Ok(info);
+            }
+        }
+
+        let url = format!("{}/api/server/version", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("GET /api/server/version failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Immich(format!(
+                "GET /api/server/version returned {}",
+                resp.status()
+            )));
+        }
+
+        #[derive(Deserialize)]
+        struct VerResp {
+            major: u32,
+            minor: u32,
+            patch: u32,
+        }
+        let v: VerResp = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Immich(format!("parse version failed: {e}")))?;
+
+        // Immich replaced isArchived with AssetVisibility ("archive" | "timeline") in v1.132+ / v2+ / v3+
+        let uses_visibility_api = v.major >= 2 || (v.major == 1 && v.minor >= 132);
+        let info = ImmichServerInfo {
+            version: format!("v{}.{}.{}", v.major, v.minor, v.patch),
+            uses_visibility_api,
+        };
+        if let Ok(mut guard) = self.server_info.write() {
+            *guard = Some(info.clone());
+        }
+        Ok(info)
+    }
+
+    pub async fn ensure_retention_album(&self) -> AppResult<String> {
+        if let Some(id) = self.cached_retention_album_id() {
+            return Ok(id);
+        }
+
+        let url = format!("{}/api/albums", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("GET /api/albums failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(AppError::Immich(format!(
+                "GET /api/albums returned {}",
+                resp.status()
+            )));
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AlbumDto {
+            id: String,
+            album_name: String,
+        }
+        let albums: Vec<AlbumDto> = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Immich(format!("parse albums failed: {e}")))?;
+
+        if let Some(found) = albums
+            .into_iter()
+            .find(|a| a.album_name == self.retention_album_name)
+        {
+            if let Ok(mut guard) = self.retention_album_id.write() {
+                *guard = Some(found.id.clone());
+            }
+            return Ok(found.id);
+        }
+
+        let create_resp = self
+            .http
+            .post(&url)
+            .json(&json!({
+                "albumName": self.retention_album_name,
+                "description": "Auto-archived local deletions awaiting review (managed by immich-mesh-sync)"
+            }))
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("POST /api/albums failed: {e}")))?;
+
+        if !create_resp.status().is_success() {
+            let status = create_resp.status();
+            let text = create_resp.text().await.unwrap_or_default();
+            return Err(AppError::Immich(format!(
+                "POST /api/albums returned {status}: {text}"
+            )));
+        }
+
+        let created: AlbumDto = create_resp
+            .json()
+            .await
+            .map_err(|e| AppError::Immich(format!("parse created album failed: {e}")))?;
+        if let Ok(mut guard) = self.retention_album_id.write() {
+            *guard = Some(created.id.clone());
+        }
+        Ok(created.id)
+    }
+
+    pub async fn archive_and_add_to_retention(&self, asset_ids: &[String]) -> AppResult<String> {
+        let album_id = self.ensure_retention_album().await?;
+        if asset_ids.is_empty() {
+            return Ok(album_id);
+        }
+
+        let info = self.detect_server_info().await?;
+        let update_url = format!("{}/api/assets", self.base_url);
+        let payload = if info.uses_visibility_api {
+            json!({
+                "ids": asset_ids,
+                "visibility": "archive"
+            })
+        } else {
+            json!({
+                "ids": asset_ids,
+                "isArchived": true
+            })
+        };
+
+        let resp = self
+            .http
+            .put(&update_url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("PUT /api/assets failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AppError::Immich(format!(
+                "PUT /api/assets archive failed ({status}): {body}"
+            )));
+        }
+
+        let album_url = format!("{}/api/albums/{}/assets", self.base_url, album_id);
+        let album_resp = self
+            .http
+            .put(&album_url)
+            .json(&json!({ "ids": asset_ids }))
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("PUT /api/albums/{album_id}/assets failed: {e}")))?;
+
+        if !album_resp.status().is_success() {
+            let status = album_resp.status();
+            let body = album_resp.text().await.unwrap_or_default();
+            return Err(AppError::Immich(format!(
+                "PUT /api/albums/{album_id}/assets failed ({status}): {body}"
+            )));
+        }
+
+        Ok(album_id)
+    }
+
+    pub async fn bulk_upload_check(
+        &self,
+        items: &[(String, String)], // (local_id, sha1_hex)
+    ) -> AppResult<Vec<BulkCheckMatch>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        #[derive(Serialize)]
+        struct CheckEntry<'a> {
+            id: &'a str,
+            checksum: &'a str,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CheckResultItem {
+            id: String,
+            action: String,
+            asset_id: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct CheckResponse {
+            results: Vec<CheckResultItem>,
+        }
+
+        let url = format!("{}/api/assets/bulk-upload-check", self.base_url);
+        let mut matched = Vec::new();
+
+        for chunk in items.chunks(500) {
+            let assets: Vec<CheckEntry<'_>> = chunk
+                .iter()
+                .map(|(lid, sha)| CheckEntry {
+                    id: lid.as_str(),
+                    checksum: sha.as_str(),
+                })
+                .collect();
+
+            let resp = self
+                .http
+                .post(&url)
+                .json(&json!({ "assets": assets }))
+                .send()
+                .await
+                .map_err(|e| AppError::Immich(format!("bulk-upload-check failed: {e}")))?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(AppError::Immich(format!(
+                    "bulk-upload-check returned {status}: {body}"
+                )));
+            }
+
+            let parsed: CheckResponse = resp
+                .json()
+                .await
+                .map_err(|e| AppError::Immich(format!("parse bulk-upload-check failed: {e}")))?;
+
+            for r in parsed.results {
+                if r.action == "reject" {
+                    if let Some(asset_id) = r.asset_id {
+                        matched.push(BulkCheckMatch {
+                            local_id: r.id,
+                            immich_asset_id: asset_id,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(matched)
+    }
+
+    pub async fn upload_asset_file(
+        &self,
+        file_path: &Path,
+        filename: &str,
+        mime_type: &str,
+        device_id: &str,
+        device_asset_id: &str,
+        file_created_at: DateTime<Utc>,
+        file_modified_at: DateTime<Utc>,
+    ) -> AppResult<ImmichUploadOutcome> {
+        let file = File::open(file_path).await?;
+        let file_len = file.metadata().await?.len();
+        let stream = ReaderStream::with_capacity(file, 256 * 1024);
+        let body = Body::wrap_stream(stream);
+
+        let file_part = multipart::Part::stream_with_length(body, file_len)
+            .file_name(filename.to_string())
+            .mime_str(mime_type)
+            .unwrap_or_else(|_| {
+                multipart::Part::stream_with_length(Body::from(Vec::new()), 0)
+                    .file_name(filename.to_string())
+            });
+
+        let form = multipart::Form::new()
+            .text("deviceAssetId", device_asset_id.to_string())
+            .text("deviceId", device_id.to_string())
+            .text("fileCreatedAt", file_created_at.to_rfc3339())
+            .text("fileModifiedAt", file_modified_at.to_rfc3339())
+            .part("assetData", file_part);
+
+        let url = format!("{}/api/assets", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("POST /api/assets failed: {e}")))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body_text = resp.text().await.unwrap_or_default();
+            return Err(AppError::Immich(format!(
+                "POST /api/assets failed ({status}): {body_text}"
+            )));
+        }
+
+        #[derive(Deserialize)]
+        struct UploadResp {
+            id: String,
+            #[serde(default)]
+            status: Option<String>,
+            #[serde(default)]
+            duplicate: Option<bool>,
+        }
+        let parsed: UploadResp = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Immich(format!("parse upload response failed: {e}")))?;
+
+        let duplicate = parsed.duplicate.unwrap_or(false)
+            || parsed.status.as_deref() == Some("duplicate")
+            || status == StatusCode::OK;
+
+        Ok(ImmichUploadOutcome {
+            id: parsed.id,
+            duplicate,
+        })
+    }
+
+    pub async fn get_asset_info(&self, asset_id: &str) -> AppResult<Option<ImmichAssetSummary>> {
+        let url = format!("{}/api/assets/{}", self.base_url, asset_id);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("GET /api/assets/{asset_id} failed: {e}")))?;
+
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Immich(format!(
+                "GET /api/assets/{asset_id} returned {}",
+                resp.status()
+            )));
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ExifInfoDto {
+            #[serde(default)]
+            file_size_in_byte: Option<i64>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AssetDto {
+            id: String,
+            #[serde(default)]
+            checksum: String,
+            #[serde(rename = "type", default)]
+            asset_type: String,
+            #[serde(default)]
+            original_mime_type: Option<String>,
+            #[serde(default)]
+            original_file_name: String,
+            #[serde(default)]
+            file_created_at: Option<String>,
+            #[serde(default)]
+            local_date_time: Option<String>,
+            #[serde(default)]
+            is_archived: Option<bool>,
+            #[serde(default)]
+            visibility: Option<String>,
+            #[serde(default)]
+            is_trashed: Option<bool>,
+            #[serde(default)]
+            live_photo_video_id: Option<String>,
+            #[serde(default)]
+            exif_info: Option<ExifInfoDto>,
+        }
+
+        let dto: AssetDto = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Immich(format!("parse asset info failed: {e}")))?;
+
+        let raw_sha1 = normalize_immich_checksum(&dto.checksum);
+        let taken_at = dto
+            .file_created_at
+            .as_deref()
+            .or(dto.local_date_time.as_deref())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.timestamp())
+            .unwrap_or_else(|| Utc::now().timestamp());
+
+        let is_archived = dto.visibility.as_deref().map(|v| v.eq_ignore_ascii_case("archive"))
+            .or(dto.is_archived)
+            .unwrap_or(false);
+        let global_status = if dto.is_trashed.unwrap_or(false) {
+            GlobalStatus::DeletedPermanent
+        } else if is_archived {
+            GlobalStatus::ArchivedRetention
+        } else {
+            GlobalStatus::Active
+        };
+
+        Ok(Some(ImmichAssetSummary {
+            id: dto.id,
+            raw_sha1,
+            media_type: MediaType::from_db(&dto.asset_type),
+            mime_type: dto
+                .original_mime_type
+                .unwrap_or_else(|| "application/octet-stream".to_string()),
+            original_filename: dto.original_file_name,
+            file_size: dto
+                .exif_info
+                .and_then(|e| e.file_size_in_byte)
+                .unwrap_or(0),
+            taken_at,
+            tz_offset_seconds: 28800,
+            global_status,
+            live_photo_video_id: dto.live_photo_video_id,
+        }))
+    }
+
+    /// Stream original asset bytes directly from Immich.
+    pub async fn download_original(&self, asset_id: &str) -> AppResult<Response> {
+        let url = format!("{}/api/assets/{}/original", self.base_url, asset_id);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("GET original failed: {e}")))?;
+
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Err(AppError::NotFound(format!("immich asset {asset_id} not found")));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Immich(format!(
+                "GET /api/assets/{asset_id}/original returned {}",
+                resp.status()
+            )));
+        }
+        Ok(resp)
+    }
+
+    /// Bootstrap all existing assets from Immich timeline buckets (both timeline & archive).
+    pub async fn fetch_all_timeline_assets(&self) -> AppResult<Vec<ImmichAssetSummary>> {
+        let mut out = Vec::new();
+        for visibility in ["timeline", "archive"] {
+            let buckets_url = format!(
+                "{}/api/timeline/buckets?visibility={visibility}&isTrashed=false&order=ASC",
+                self.base_url
+            );
+            let resp = self
+                .http
+                .get(&buckets_url)
+                .send()
+                .await
+                .map_err(|e| AppError::Immich(format!("GET timeline buckets failed: {e}")))?;
+
+            if !resp.status().is_success() {
+                return Err(AppError::Immich(format!(
+                    "GET timeline buckets ({visibility}) returned {}",
+                    resp.status()
+                )));
+            }
+
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct BucketMeta {
+                time_bucket: String,
+            }
+            let buckets: Vec<BucketMeta> = resp
+                .json()
+                .await
+                .map_err(|e| AppError::Immich(format!("parse buckets failed: {e}")))?;
+
+            for b in buckets {
+                let bucket_url = format!(
+                    "{}/api/timeline/bucket?timeBucket={}&visibility={visibility}&isTrashed=false&order=ASC",
+                    self.base_url, b.time_bucket
+                );
+                let bresp = self
+                    .http
+                    .get(&bucket_url)
+                    .send()
+                    .await
+                    .map_err(|e| AppError::Immich(format!("GET timeline bucket failed: {e}")))?;
+                if !bresp.status().is_success() {
+                    return Err(AppError::Immich(format!(
+                        "GET timeline bucket {} returned {}",
+                        b.time_bucket,
+                        bresp.status()
+                    )));
+                }
+
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ColumnarBucket {
+                    id: Vec<String>,
+                    #[serde(default)]
+                    file_created_at: Vec<String>,
+                    #[serde(default)]
+                    is_image: Vec<bool>,
+                    #[serde(default)]
+                    local_offset_hours: Vec<i32>,
+                    #[serde(default)]
+                    live_photo_video_id: Vec<Option<String>>,
+                }
+
+                let col: ColumnarBucket = bresp
+                    .json()
+                    .await
+                    .map_err(|e| AppError::Immich(format!("parse bucket failed: {e}")))?;
+
+                let status = if visibility == "archive" {
+                    GlobalStatus::ArchivedRetention
+                } else {
+                    GlobalStatus::Active
+                };
+
+                for idx in 0..col.id.len() {
+                    let taken_at = col
+                        .file_created_at
+                        .get(idx)
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|d| d.timestamp())
+                        .unwrap_or(0);
+                    let is_img = col.is_image.get(idx).copied().unwrap_or(true);
+                    let tz_secs = col.local_offset_hours.get(idx).copied().unwrap_or(8) * 3600;
+                    let lp = col.live_photo_video_id.get(idx).cloned().flatten();
+
+                    out.push(ImmichAssetSummary {
+                        id: col.id[idx].clone(),
+                        raw_sha1: String::new(),
+                        media_type: if is_img {
+                            MediaType::Image
+                        } else {
+                            MediaType::Video
+                        },
+                        mime_type: if is_img {
+                            "image/jpeg".to_string()
+                        } else {
+                            "video/mp4".to_string()
+                        },
+                        original_filename: format!("{}.bin", col.id[idx]),
+                        file_size: 0,
+                        taken_at,
+                        tz_offset_seconds: tz_secs,
+                        global_status: status,
+                        live_photo_video_id: lp,
+                    });
+                }
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+/// Immich returns checksums either as Base64 (20 bytes -> 28 chars) or 40-char Hex.
+/// Normalize everything to lowercase 40-char Hex.
+pub fn normalize_immich_checksum(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() == 40 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return trimmed.to_lowercase();
+    }
+    use base64::Engine;
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
+        if bytes.len() == 20 {
+            return hex::encode(bytes);
+        }
+    }
+    trimmed.to_lowercase()
+}

@@ -1,0 +1,31 @@
+# Rust
+/server/target/
+**/target/
+Cargo.lock
+
+# Local data & env
+*.db
+*.db-wal
+*.db-shm
+.env
+data/
+
+# IDEs & OS
+.DS_Store
+.idea/
+.vscode/
+
+# Android
+clients/android/.gradle/
+clients/android/local.properties
+clients/android/build/
+clients/android/app/build/
+
+# iOS
+clients/ios/.build/
+clients/ios/*.xcodeproj/xcuserdata/
+
+# HarmonyOS
+clients/harmonyos/.hvigor/
+clients/harmonyos/oh_modules/
+clients/harmonyos/build/
