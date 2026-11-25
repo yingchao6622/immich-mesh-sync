@@ -189,7 +189,7 @@ private fun SyncScreen(
                                     deviceName = deviceName.trim(),
                                     patchExifForNonExifJpeg = patchExif,
                                 ),
-                                onLog = { msg -> logs.add(msg) },
+                                onLog = { msg -> scope.launch(kotlinx.coroutines.Dispatchers.Main) { logs.add(msg) } },
                                 onConfirmDeletes = { candidates, reason ->
                                     val def = CompletableDeferred<Boolean>()
                                     pendingDialog = PendingDeleteDialog(

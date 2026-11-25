@@ -1,0 +1,67 @@
+name: Android APK Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "clients/android/**"
+      - ".github/workflows/android-build.yml"
+  pull_request:
+    paths:
+      - "clients/android/**"
+      - ".github/workflows/android-build.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Debug & Release APKs
+        working-directory: clients/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug assembleRelease --stacktrace
+
+      - name: Package APK artifacts
+        run: |
+          mkdir -p dist
+          cp clients/android/app/build/outputs/apk/debug/app-debug.apk \
+            dist/immich-mesh-sync-android-debug.apk
+          cp clients/android/app/build/outputs/apk/release/app-release-unsigned.apk \
+            dist/immich-mesh-sync-android-release-unsigned.apk
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: immich-mesh-sync-android-apk
+          path: dist/
+          retention-days: 30
+
+      - name: Attach APK to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" dist/* --clobber

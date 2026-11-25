@@ -122,9 +122,9 @@ curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
 
 ### 5. 运行 Android 客户端
 
-1. 用 **Android Studio** 打开 [`clients/android`](clients/android/)。
-2. USB 连接 Android 真机直接运行（无需付费签名）。
-3. 填写 `Coordinator 地址`（如 `http://192.168.x.x:8090`）、`SYNC_TOKEN` 和 `设备名称`，点击 **申请相册权限** 后点击 **一键同步**。
+- **方式 A（推荐，免安装 Android Studio）**：每次推送到 `main`（或手动触发）都会通过 GitHub Actions（[`.github/workflows/android-build.yml`](.github/workflows/android-build.yml)）自动构建 `immich-mesh-sync-android-debug.apk`，直接在仓库 **Actions** 页面下载 Artifacts 中的 APK 安装到手机即可。
+- **方式 B（本地编译）**：用 **Android Studio** 打开 [`clients/android`](clients/android/)，USB 连接 Android 真机直接运行（或在 `clients/android` 下执行 `./gradlew assembleDebug`）。
+- 首次打开后，填写 `Coordinator 地址`（如 `http://192.168.x.x:8090`）、`SYNC_TOKEN` 和 `设备名称`，点击 **申请相册权限** 后点击 **一键同步**。
 
 ---
 

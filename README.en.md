@@ -122,9 +122,9 @@ curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
 
 ### 5. Run the Android client
 
-1. Open [`clients/android`](clients/android/) in **Android Studio**.
-2. Connect an Android device over USB and run directly (no paid signing required).
-3. Enter `Coordinator URL` (e.g. `http://192.168.x.x:8090`), `SYNC_TOKEN`, and `Device Name`, grant gallery permissions, and tap **一键同步**.
+- **Option A (Recommended, no Android Studio required)**: GitHub Actions ([`.github/workflows/android-build.yml`](.github/workflows/android-build.yml)) automatically builds `immich-mesh-sync-android-debug.apk` on pushes to `main`, releases, or manual runs (`workflow_dispatch`). Download the APK from the **Actions** tab and install it directly on your phone.
+- **Option B (Local build)**: Open [`clients/android`](clients/android/) in **Android Studio** and run over USB, or run `./gradlew assembleDebug` in `clients/android`.
+- Launch the app, enter `Coordinator URL` (e.g. `http://192.168.x.x:8090`), `SYNC_TOKEN`, and `Device Name`, grant gallery permissions, and tap **一键同步**.
 
 ---
 

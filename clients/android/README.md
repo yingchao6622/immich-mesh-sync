@@ -10,8 +10,12 @@ Minimal foreground-only native Android client for **immich-mesh-sync** built wit
 - **Ascending Full Pull + EXIF Patch Toggle**: Downloads missing assets concurrently into app cache, then writes strictly in `canonical_taken_at ASC` order into `MediaStore` (`DATE_TAKEN` + `DATE_MODIFIED`), with an optional `patch_exif` switch for non-EXIF screenshots/WeChat images and double-hash `ack-pulled` reporting.
 - **Foreground Keep-Screen-On**: Keeps screen awake during active sync via `FLAG_KEEP_SCREEN_ON`.
 
-## Open & Run
+## Build & Run
 
-1. Open `clients/android` in **Android Studio** (Mac or Windows).
-2. Connect your Android device over USB (no paid signing account needed).
-3. Run the app, configure `Coordinator URL` (e.g. `http://192.168.x.x:8090`), `SYNC_TOKEN`, and `Device Name`, grant Photos & Videos permission, and tap **一键同步**.
+### Option 1: GitHub Actions Auto-Build
+Every push to `main` touching `clients/android/**` (or manual trigger via **Actions → Android APK Build → Run workflow**) builds `immich-mesh-sync-android-debug.apk` and `immich-mesh-sync-android-release-unsigned.apk` as downloadable artifacts (and attaches them to published GitHub Releases).
+
+### Option 2: Local CLI or Android Studio
+1. CLI build: run `./gradlew assembleDebug` in `clients/android` (APK outputs to `app/build/outputs/apk/debug/app-debug.apk`).
+2. Or open `clients/android` in **Android Studio** (Mac or Windows) and connect your Android device over USB (no paid signing account needed).
+3. Launch the app, configure `Coordinator URL` (e.g. `http://192.168.x.x:8090`), `SYNC_TOKEN`, and `Device Name`, grant Photos & Videos permission, and tap **一键同步**.
