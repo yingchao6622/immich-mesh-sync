@@ -1,4 +1,4 @@
-FROM rust:1.86-bookworm AS builder
+FROM rust:1-bookworm AS builder
 WORKDIR /app
 
 COPY Cargo.toml ./
@@ -7,7 +7,7 @@ RUN cargo build --release || true
 RUN rm -rf src
 
 COPY src ./src
-RUN cargo build --release
+RUN touch src/lib.rs src/main.rs && cargo build --release
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*

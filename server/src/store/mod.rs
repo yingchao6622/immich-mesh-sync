@@ -449,53 +449,75 @@ impl Store {
     pub fn query_pull_batch(
         &self,
         device_id: &str,
-        cursor_taken_at: i64,
-        cursor_asset_id: &str,
+        cursor: Option<(i64, &str)>,
         limit: usize,
     ) -> AppResult<(Vec<PullAssetItem>, bool)> {
         let conn = self.lock()?;
         let fetch_limit = (limit as i64) + 1;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT a.immich_asset_id, a.raw_sha1, a.media_type, a.mime_type,
-                   a.original_filename, a.file_size, a.canonical_taken_at,
-                   a.tz_offset_seconds, a.exif_status
-            FROM assets a
-            WHERE a.global_status = 'ACTIVE'
-              AND (
-                  a.canonical_taken_at > ?2
-                  OR (a.canonical_taken_at = ?2 AND a.immich_asset_id > ?3)
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM device_assets da
-                  WHERE da.device_id = ?1
-                    AND da.immich_asset_id = a.immich_asset_id
-                    AND da.state = 'PRESENT'
-              )
-            ORDER BY a.canonical_taken_at ASC, a.immich_asset_id ASC
-            LIMIT ?4
-            "#,
-        )?;
-        let mut items = stmt
-            .query_map(
+        let row_mapper = |r: &rusqlite::Row<'_>| {
+            let media_type: String = r.get(2)?;
+            let exif_status: String = r.get(8)?;
+            Ok(PullAssetItem {
+                immich_asset_id: r.get(0)?,
+                raw_sha1: r.get(1)?,
+                media_type: MediaType::from_db(&media_type),
+                mime_type: r.get(3)?,
+                original_filename: r.get(4)?,
+                file_size: r.get(5)?,
+                canonical_taken_at: r.get(6)?,
+                tz_offset_seconds: r.get(7)?,
+                exif_status: ExifStatus::from_db(&exif_status),
+            })
+        };
+
+        let mut items = if let Some((cursor_taken_at, cursor_asset_id)) = cursor {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT a.immich_asset_id, a.raw_sha1, a.media_type, a.mime_type,
+                       a.original_filename, a.file_size, a.canonical_taken_at,
+                       a.tz_offset_seconds, a.exif_status
+                FROM assets a
+                WHERE a.global_status = 'ACTIVE'
+                  AND (
+                      a.canonical_taken_at > ?2
+                      OR (a.canonical_taken_at = ?2 AND a.immich_asset_id > ?3)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM device_assets da
+                      WHERE da.device_id = ?1
+                        AND da.immich_asset_id = a.immich_asset_id
+                        AND da.state = 'PRESENT'
+                  )
+                ORDER BY a.canonical_taken_at ASC, a.immich_asset_id ASC
+                LIMIT ?4
+                "#,
+            )?;
+            stmt.query_map(
                 params![device_id, cursor_taken_at, cursor_asset_id, fetch_limit],
-                |r| {
-                    let media_type: String = r.get(2)?;
-                    let exif_status: String = r.get(8)?;
-                    Ok(PullAssetItem {
-                        immich_asset_id: r.get(0)?,
-                        raw_sha1: r.get(1)?,
-                        media_type: MediaType::from_db(&media_type),
-                        mime_type: r.get(3)?,
-                        original_filename: r.get(4)?,
-                        file_size: r.get(5)?,
-                        canonical_taken_at: r.get(6)?,
-                        tz_offset_seconds: r.get(7)?,
-                        exif_status: ExifStatus::from_db(&exif_status),
-                    })
-                },
+                row_mapper,
             )?
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT a.immich_asset_id, a.raw_sha1, a.media_type, a.mime_type,
+                       a.original_filename, a.file_size, a.canonical_taken_at,
+                       a.tz_offset_seconds, a.exif_status
+                FROM assets a
+                WHERE a.global_status = 'ACTIVE'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM device_assets da
+                      WHERE da.device_id = ?1
+                        AND da.immich_asset_id = a.immich_asset_id
+                        AND da.state = 'PRESENT'
+                  )
+                ORDER BY a.canonical_taken_at ASC, a.immich_asset_id ASC
+                LIMIT ?2
+                "#,
+            )?;
+            stmt.query_map(params![device_id, fetch_limit], row_mapper)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
 
         let has_more = items.len() > limit;
         if has_more {

@@ -326,6 +326,7 @@ impl ImmichClient {
         Ok(matched)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn upload_asset_file(
         &self,
         file_path: &Path,

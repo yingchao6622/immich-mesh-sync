@@ -991,3 +991,215 @@ async fn test_100k_manifest_diff_performance() {
         elapsed
     );
 }
+
+#[tokio::test]
+async fn test_pull_batch_includes_backdated_and_restored_assets() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(2, 1, 0)));
+    let immich_url = start_mock_immich(mock_state.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _) = build_test_app(immich_url, &tmp);
+
+    for (id, platform, name) in [
+        ("dev-a", "android", "Android A"),
+        ("dev-b", "ios", "iPhone B"),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/devices/register",
+            json!({"device_id": id, "platform": platform, "device_name": name}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // 1. Device A uploads a 2026 photo; Device B pulls and advances last_pull_taken_at to 2026
+    let jpeg_2026 = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x01, 0xFF, 0xD9];
+    let (ct1, mp1) = build_multipart_upload(
+        "dev-a",
+        "a-2026",
+        "IMG_20260110_100000.jpg",
+        1768010400,
+        &jpeg_2026,
+    );
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/upload")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .header(header::CONTENT_TYPE, ct1)
+                .body(Body::from(mp1))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let up_2026: UploadResponse =
+        serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/ack-pulled",
+        json!({
+            "device_id": "dev-b",
+            "items": [{
+                "immich_asset_id": up_2026.immich_asset_id,
+                "local_id": "b-2026",
+                "local_sha1": up_2026.raw_sha1,
+                "file_size": jpeg_2026.len(),
+                "modified_at": up_2026.canonical_taken_at,
+                "exif_patched": false
+            }],
+            "cursor_taken_at": up_2026.canonical_taken_at,
+            "cursor_asset_id": up_2026.immich_asset_id
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Later, Device A uploads an OLDER 2024 photo (canonical_taken_at < dev-b's last_pull_taken_at!)
+    let jpeg_2024 = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x02, 0xFF, 0xD9];
+    let (ct2, mp2) = build_multipart_upload(
+        "dev-a",
+        "a-2024",
+        "IMG_20240501_080000.jpg",
+        1714521600,
+        &jpeg_2024,
+    );
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/upload")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .header(header::CONTENT_TYPE, ct2)
+                .body(Body::from(mp2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let up_2024: UploadResponse =
+        serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(up_2024.canonical_taken_at < up_2026.canonical_taken_at);
+
+    // 3. Device B calls pull-batch without explicit cursor -> MUST receive the 2024 photo!
+    let pull_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sync/pull-batch?device_id=dev-b&limit=50")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pull_resp.status(), StatusCode::OK);
+    let pulled: PullBatchResponse =
+        serde_json::from_slice(&pull_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(pulled.items.len(), 1);
+    assert_eq!(pulled.items[0].immich_asset_id, up_2024.immich_asset_id);
+
+    // 4. Explicit cursor_taken_at still filters when requested
+    let pull_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/sync/pull-batch?device_id=dev-b&limit=50&cursor_taken_at={}&cursor_asset_id={}",
+                    up_2024.canonical_taken_at, up_2024.immich_asset_id
+                ))
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pull_after.status(), StatusCode::OK);
+    let pulled_after: PullBatchResponse =
+        serde_json::from_slice(&pull_after.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(pulled_after.items.is_empty());
+}
+
+#[tokio::test]
+async fn test_bootstrap_then_check_hashes_enriches_metadata() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(2, 2, 0)));
+    let payload = b"bootstrapped-original-image-bytes".to_vec();
+    let sha1_hex = hex::encode(Sha1::digest(&payload));
+    {
+        let mut st = mock_state.lock().unwrap();
+        st.assets.insert(
+            "boot-enrich-1".to_string(),
+            MockImmichAsset {
+                id: "boot-enrich-1".to_string(),
+                sha1_hex: sha1_hex.clone(),
+                bytes: payload.clone(),
+                filename: "Vacation_2025.jpg".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                created_at_rfc3339: "2025-07-01T10:00:00Z".to_string(),
+                visibility: "timeline".to_string(),
+                is_archived: false,
+                is_trashed: false,
+            },
+        );
+    }
+
+    let immich_url = start_mock_immich(mock_state).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(immich_url, &tmp);
+
+    let (st, _) = send_json(&app, "POST", "/api/v1/admin/bootstrap-immich", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    // Before check-hashes, bootstrapped record only has skeleton metadata
+    let before = engine.store.get_asset("boot-enrich-1").unwrap().unwrap();
+    assert!(before.raw_sha1.is_empty());
+    assert_eq!(before.file_size, 0);
+
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/devices/register",
+        json!({"device_id": "dev-enrich", "platform": "android", "device_name": "Phone"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // check-hashes matches via Immich bulk-upload-check and enriches coordinator asset + hash_aliases
+    let (st, chk_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/check-hashes",
+        json!({
+            "device_id": "dev-enrich",
+            "items": [{
+                "local_id": "loc-vac",
+                "sha1": sha1_hex,
+                "file_size": payload.len(),
+                "modified_at": 1751364000
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let chk: CheckHashesResponse = serde_json::from_value(chk_val).unwrap();
+    assert!(chk.missing_local_ids.is_empty());
+    assert_eq!(chk.linked.len(), 1);
+
+    let after = engine.store.get_asset("boot-enrich-1").unwrap().unwrap();
+    assert_eq!(after.raw_sha1, sha1_hex);
+    assert_eq!(after.original_filename, "Vacation_2025.jpg");
+    assert_eq!(after.file_size, payload.len() as i64);
+    assert!(engine
+        .store
+        .lookup_asset_by_sha1(&sha1_hex)
+        .unwrap()
+        .is_some());
+}
+

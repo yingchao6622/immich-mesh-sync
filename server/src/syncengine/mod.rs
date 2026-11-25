@@ -356,8 +356,13 @@ impl SyncEngine {
                         .map_err(|e| AppError::Internal(format!("join error: {e}")))??
                 };
 
-                let global_status = if let Some(a) = existing {
-                    a.global_status
+                let needs_enrich = existing
+                    .as_ref()
+                    .map(|a| a.raw_sha1.is_empty() || a.file_size <= 0)
+                    .unwrap_or(true);
+
+                let global_status = if !needs_enrich {
+                    existing.unwrap().global_status
                 } else if let Some(info) = self.immich.get_asset_info(immich_asset_id).await? {
                     let asset_rec = AssetRecord {
                         immich_asset_id: info.id.clone(),
@@ -388,7 +393,9 @@ impl SyncEngine {
                         .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
                     gs
                 } else {
-                    GlobalStatus::Active
+                    existing
+                        .map(|a| a.global_status)
+                        .unwrap_or(GlobalStatus::Active)
                 };
 
                 let rec = DeviceAssetRecord {
@@ -577,16 +584,27 @@ impl SyncEngine {
                 AppError::NotFound(format!("device '{}' not registered", query.device_id))
             })?;
 
-            let cursor_taken_at = query.cursor_taken_at.unwrap_or(dev.last_pull_taken_at);
-            let cursor_asset_id = query.cursor_asset_id.unwrap_or(dev.last_pull_asset_id);
+            let explicit_cursor = query.cursor_taken_at.map(|ts| {
+                let aid = query.cursor_asset_id.clone().unwrap_or_default();
+                (ts, aid)
+            });
 
-            let (items, has_more) =
-                store.query_pull_batch(&query.device_id, cursor_taken_at, &cursor_asset_id, limit)?;
+            let (items, has_more) = store.query_pull_batch(
+                &query.device_id,
+                explicit_cursor
+                    .as_ref()
+                    .map(|(ts, aid)| (*ts, aid.as_str())),
+                limit,
+            )?;
 
+            let fallback_cursor = (
+                query.cursor_taken_at.unwrap_or(dev.last_pull_taken_at),
+                query.cursor_asset_id.unwrap_or(dev.last_pull_asset_id),
+            );
             let (next_ts, next_aid) = items
                 .last()
                 .map(|it| (it.canonical_taken_at, it.immich_asset_id.clone()))
-                .unwrap_or((cursor_taken_at, cursor_asset_id));
+                .unwrap_or(fallback_cursor);
 
             Ok(PullBatchResponse {
                 items,
