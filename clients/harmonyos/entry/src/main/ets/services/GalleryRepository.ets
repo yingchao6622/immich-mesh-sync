@@ -107,19 +107,64 @@ function writeAsciiBytes(buf: Uint8Array, off: number, text: string): number {
   return off + text.length + 1;
 }
 
+function formatTzOffsetString(offsetSeconds: number): string {
+  const sign: string = offsetSeconds >= 0 ? '+' : '-';
+  const absSec: number = Math.abs(Math.round(offsetSeconds));
+  const hours: number = Math.floor(absSec / 3600);
+  const mins: number = Math.floor((absSec % 3600) / 60);
+  return `${sign}${padExif2(hours)}:${padExif2(mins)}`;
+}
+
+function localDeviceTzOffsetSeconds(epochSeconds: number): number {
+  const refMs: number = (Number.isFinite(epochSeconds) && epochSeconds > 631152000)
+    ? epochSeconds * 1000
+    : Date.now();
+  return -(new Date(refMs).getTimezoneOffset()) * 60;
+}
+
+function normalizeExifDateString(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const trimmed: string = raw.trim();
+  if (trimmed.length < 19) {
+    return null;
+  }
+  const candidate: string = trimmed.substring(0, 19).replace(/^(\d{4})-(\d{2})-(\d{2})[T ]/, '$1:$2:$3 ');
+  if (/^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}$/.test(candidate)) {
+    return candidate;
+  }
+  return null;
+}
+
+function normalizeExifOffsetString(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const trimmed: string = raw.trim();
+  if (/^[+-]\d{2}:\d{2}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+/**
+ * Formats wall-clock EXIF date string using server's (canonicalTakenAtSec + tzOffsetSeconds).
+ * When Immich has no EXIF timezone, it stores local wall-clock time as UTC (tzOffsetSeconds == 0),
+ * so adding tzOffsetSeconds and reading UTC components recovers the exact wall-clock date without +8h double shift.
+ */
+function formatExifWallClockFromEpoch(epochSeconds: number, tzOffsetSeconds: number): string {
+  const safeOffset: number = Number.isFinite(tzOffsetSeconds) ? tzOffsetSeconds : 0;
+  const shifted: Date = new Date((epochSeconds + safeOffset) * 1000);
+  return `${shifted.getUTCFullYear()}:${padExif2(shifted.getUTCMonth() + 1)}:${padExif2(shifted.getUTCDate())} ` +
+    `${padExif2(shifted.getUTCHours())}:${padExif2(shifted.getUTCMinutes())}:${padExif2(shifted.getUTCSeconds())}`;
+}
+
 /**
  * Builds a standard JPEG APP1 Exif 2.31 segment containing DateTimeOriginal, DateTimeDigitized,
- * and OffsetTimeOriginal using the device's local timezone so HarmonyOS Photos preserves timeline order.
+ * and OffsetTimeOriginal so HarmonyOS Photos preserves the exact capture time and timeline order.
  */
-function buildMinimalExifApp1(epochSeconds: number): Uint8Array {
-  const d: Date = new Date(epochSeconds * 1000);
-  const dtStr: string = `${d.getFullYear()}:${padExif2(d.getMonth() + 1)}:${padExif2(d.getDate())} ` +
-    `${padExif2(d.getHours())}:${padExif2(d.getMinutes())}:${padExif2(d.getSeconds())}`;
-  const tzMinEast: number = -d.getTimezoneOffset();
-  const sign: string = tzMinEast >= 0 ? '+' : '-';
-  const absMin: number = Math.abs(tzMinEast);
-  const tzStr: string = `${sign}${padExif2(Math.floor(absMin / 60))}:${padExif2(absMin % 60)}`;
-
+function buildMinimalExifApp1(dtStr: string, tzStr: string): Uint8Array {
   // Little-Endian TIFF (115 bytes):
   // [0..8] TIFF header, [8..26] IFD0 (ExifIFDPointer->26), [26..68] ExifIFD (3 tags), [68..115] ASCII strings
   const tiffLen: number = 68 + 20 + 20 + 7;
@@ -184,8 +229,8 @@ function buildMinimalExifApp1(epochSeconds: number): Uint8Array {
  * Losslessly inserts an APP1 EXIF DateTimeOriginal segment right after JPEG SOI (FF D8)
  * if the JPEG does not already contain an Exif APP1 marker.
  */
-function injectExifDateIntoJpegFile(jpgPath: string, epochSeconds: number): void {
-  if (!Number.isFinite(epochSeconds) || epochSeconds < 631152000) {
+function injectExifDateIntoJpegFile(jpgPath: string, dtStr: string, tzStr: string): void {
+  if (dtStr.length !== 19 || tzStr.length !== 6) {
     return;
   }
   let rf: fileIo.File | null = null;
@@ -237,7 +282,7 @@ function injectExifDateIntoJpegFile(jpgPath: string, epochSeconds: number): void
       p += 2 + segLen;
     }
 
-    const app1: Uint8Array = buildMinimalExifApp1(epochSeconds);
+    const app1: Uint8Array = buildMinimalExifApp1(dtStr, tzStr);
     const patched: Uint8Array = new Uint8Array(bytes.length + app1.length);
     patched[0] = 0xff;
     patched[1] = 0xd8;
@@ -603,6 +648,7 @@ export class GalleryRepository {
     heicFilePath: string,
     targetJpgPath: string,
     canonicalTakenAtSec: number,
+    tzOffsetSeconds: number,
     fetchFallbackPreview: () => Promise<ArrayBuffer | null>
   ): Promise<HdrHeicConvertResult | null> {
     let src: image.ImageSource | null = null;
@@ -702,6 +748,29 @@ export class GalleryRepository {
         }
       }
 
+      // Read exact EXIF DateTimeOriginal & OffsetTimeOriginal from the original HEIC before converting
+      let origExifDate: string | null = null;
+      let origExifOffset: string | null = null;
+      if (src !== null) {
+        try {
+          origExifDate = normalizeExifDateString(await src.getImageProperty(image.PropertyKey.DATE_TIME_ORIGINAL));
+        } catch (_) {
+          // ignore
+        }
+        if (origExifDate === null) {
+          try {
+            origExifDate = normalizeExifDateString(await src.getImageProperty(image.PropertyKey.DATE_TIME));
+          } catch (_) {
+            // ignore
+          }
+        }
+        try {
+          origExifOffset = normalizeExifOffsetString(await src.getImageProperty(image.PropertyKey.OFFSET_TIME_ORIGINAL));
+        } catch (_) {
+          // ignore
+        }
+      }
+
       packer = image.createImagePacker();
       const packOpts: image.PackingOption = {
         format: 'image/jpeg',
@@ -735,7 +804,24 @@ export class GalleryRepository {
       fileIo.closeSync(outFile);
       outFile = null;
 
-      injectExifDateIntoJpegFile(targetJpgPath, canonicalTakenAtSec);
+      // Priority 1: exact DateTimeOriginal from original HEIC; Priority 2: server wall-clock without +8h double shift
+      const localTzSec: number = localDeviceTzOffsetSeconds(canonicalTakenAtSec);
+      const finalDtStr: string = origExifDate !== null
+        ? origExifDate
+        : (canonicalTakenAtSec >= 631152000
+          ? formatExifWallClockFromEpoch(canonicalTakenAtSec, tzOffsetSeconds)
+          : '');
+      const effectiveTzSec: number = (Number.isFinite(tzOffsetSeconds) && tzOffsetSeconds !== 0)
+        ? tzOffsetSeconds
+        : localTzSec;
+      const finalTzStr: string = origExifOffset !== null
+        ? origExifOffset
+        : formatTzOffsetString(effectiveTzSec);
+
+      if (finalDtStr.length === 19) {
+        injectExifDateIntoJpegFile(targetJpgPath, finalDtStr, finalTzStr);
+      }
+
       const stat: fileIo.Stat = fileIo.statSync(targetJpgPath);
       if (stat.size <= 0) {
         return null;

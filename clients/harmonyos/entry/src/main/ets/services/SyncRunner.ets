@@ -940,6 +940,7 @@ export class SyncRunner {
                         dl.filePath,
                         sdrJpgPath,
                         asset.canonical_taken_at,
+                        asset.tz_offset_seconds,
                         async (): Promise<ArrayBuffer | null> => {
                           return await api.fetchThumbnailBytes(asset.immich_asset_id, 'preview');
                         }
