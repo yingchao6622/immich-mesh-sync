@@ -408,7 +408,7 @@ export class CoordinatorApi {
     let first1: number = -1;
     let prevByte: number = -1;
     let lastByte: number = -1;
-    let streamError: Error | null = null;
+    let streamErrorMsg: string = '';
     let mdChain: Promise<void> = Promise.resolve();
 
     try {
@@ -430,7 +430,7 @@ export class CoordinatorApi {
       });
 
       req.on('dataReceive', (chunk: ArrayBuffer) => {
-        if (streamError !== null || chunk.byteLength <= 0 || outFile === null) {
+        if (streamErrorMsg.length > 0 || chunk.byteLength <= 0 || outFile === null) {
           return;
         }
         try {
@@ -467,7 +467,7 @@ export class CoordinatorApi {
             onBytesTransferred(n);
           }
         } catch (err) {
-          streamError = new Error(toErrorMessage(err as Object));
+          streamErrorMsg = toErrorMessage(err as Object);
         }
       });
 
@@ -480,8 +480,8 @@ export class CoordinatorApi {
 
       await mdChain;
 
-      if (streamError !== null) {
-        throw streamError;
+      if (streamErrorMsg.length > 0) {
+        throw new Error(streamErrorMsg);
       }
       if (responseCode < 200 || responseCode >= 300) {
         throw new Error(`download ${assetId} failed (HTTP ${responseCode})`);
