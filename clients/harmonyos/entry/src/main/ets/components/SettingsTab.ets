@@ -13,7 +13,7 @@ export struct SettingsTab {
   @State hashConcurrency: number = 4;
   @State smallUploadConcurrency: number = 6;
   @State largeUploadConcurrency: number = 2;
-  @State downloadConcurrency: number = 6;
+  @State downloadConcurrency: number = 8;
   @State pullBatchSize: number = 100;
   @State maxRetries: number = 3;
   @State patchExif: boolean = true;
@@ -210,7 +210,7 @@ export struct SettingsTab {
           this.SliderRow('大视频上传并发', this.largeUploadConcurrency, 1, 4, 1, ' 路', (v: number) => {
             this.largeUploadConcurrency = v;
           })
-          this.SliderRow('拉取下载并发', this.downloadConcurrency, 1, 12, 1, ' 路', (v: number) => {
+          this.SliderRow('拉取下载并发', this.downloadConcurrency, 1, 16, 1, ' 路', (v: number) => {
             this.downloadConcurrency = v;
           })
           this.SliderRow('单次拉取批次大小', this.pullBatchSize, 20, 300, 20, ' 项', (v: number) => {

@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import {
   AckPulledItemDto,
   AckPulledRequest,
@@ -414,7 +415,17 @@ export class SyncRunner {
     let pulledCount: number = 0;
     let archivedCount: number = 0;
 
-    const emitProgress = (phase: string, current: number, total: number, runState: SyncRunState = SyncRunState.RUNNING): void => {
+    let lastProgressEmitMs: number = 0;
+
+    const emitProgress = (
+      phase: string,
+      current: number,
+      total: number,
+      runState: SyncRunState = SyncRunState.RUNNING,
+      force: boolean = false
+    ): void => {
+      const prevPhase: string = state.phase;
+      const prevState: SyncRunState = state.runState;
       state.runState = runState;
       state.phase = phase;
       state.current = current;
@@ -424,12 +435,23 @@ export class SyncRunner {
       state.pulledCount = pulledCount;
       state.archivedCount = archivedCount;
       state.failedItems = failedList.slice();
-      onProgress(state.clone());
+      const now: number = Date.now();
+      const mustEmit: boolean = force ||
+        runState !== SyncRunState.RUNNING ||
+        runState !== prevState ||
+        phase !== prevPhase ||
+        (total > 0 && current >= total) ||
+        (now - lastProgressEmitMs >= 250);
+      if (mustEmit) {
+        lastProgressEmitMs = now;
+        onProgress(state.clone());
+      }
     };
 
     const speedTracker: SpeedTracker = new SpeedTracker((totalBytes: number, speedBps: number) => {
       state.bytesTransferred = totalBytes;
       state.speedBytesPerSec = speedBps;
+      lastProgressEmitMs = Date.now();
       onProgress(state.clone());
     });
 
@@ -713,9 +735,10 @@ export class SyncRunner {
           }
 
           const filterDesc: string = selectedAlbumsForApi !== null ? `，已选 ${selectedAlbumsForApi.length} 个相册` : '';
-          const dlConc: number = clampInt(settings.downloadConcurrency, 1, 12);
-          onLog(`⬇️ 开始流水线升序拉取（预计 ${pullTotal} 项${filterDesc}，${dlConc} 并发下载，写回系统图库）...`);
-          emitProgress('流水线拉取中', 0, pullTotal);
+          const dlConc: number = clampInt(settings.downloadConcurrency, 1, 16);
+          const batchSize: number = clampInt(settings.pullBatchSize, 20, 500);
+          onLog(`⬇️ 开始高速流水线升序拉取（预计 ${pullTotal} 项${filterDesc}，${dlConc} 并发 Keep-Alive 下载 + 批量归册）...`);
+          emitProgress('流水线拉取中', 0, pullTotal, SyncRunState.RUNNING, true);
 
           await this.gallery.refreshUserAlbumCache();
 
@@ -735,46 +758,98 @@ export class SyncRunner {
           const ackBuffer: AckPulledItemDto[] = [];
           let lastAckedTakenAt: number | null = null;
           let lastAckedAssetId: string | null = null;
+          let inFlightAck: Promise<void> = Promise.resolve();
 
-          const flushAckBuffer = async (): Promise<void> => {
+          const pendingAlbumAssets: Map<string, photoAccessHelper.PhotoAsset[]> =
+            new Map<string, photoAccessHelper.PhotoAsset[]>();
+          let pendingAlbumCount: number = 0;
+
+          const flushAlbumLinks = async (): Promise<number> => {
+            if (pendingAlbumCount === 0) {
+              return 0;
+            }
+            const tAlbumStart: number = Date.now();
+            const albumNames: string[] = [];
+            const assetLists: photoAccessHelper.PhotoAsset[][] = [];
+            pendingAlbumAssets.forEach((assets: photoAccessHelper.PhotoAsset[], albName: string) => {
+              albumNames.push(albName);
+              assetLists.push(assets);
+            });
+            pendingAlbumAssets.clear();
+            pendingAlbumCount = 0;
+            for (let idx: number = 0; idx < albumNames.length; idx++) {
+              if (assetLists[idx].length > 0) {
+                await this.gallery.addAssetsToUserAlbumBatch(albumNames[idx], assetLists[idx]);
+              }
+            }
+            return Date.now() - tAlbumStart;
+          };
+
+          const scheduleAckFlush = (): void => {
             if (ackBuffer.length === 0) {
               return;
             }
-            const toSend: AckPulledItemDto[] = ackBuffer.slice();
+            const toSend: AckPulledItemDto[] = ackBuffer.splice(0, ackBuffer.length);
+            const snapTakenAt: number | null = lastAckedTakenAt;
+            const snapAssetId: string | null = lastAckedAssetId;
             const req: AckPulledRequest = {
               device_id: settings.deviceId.trim(),
               items: toSend,
-              cursor_taken_at: lastAckedTakenAt,
-              cursor_asset_id: lastAckedAssetId
+              cursor_taken_at: snapTakenAt,
+              cursor_asset_id: snapAssetId
             };
-            try {
-              await api.ackPulled(req);
-              ackBuffer.splice(0, ackBuffer.length);
-            } catch (err) {
-              onLog(`⚠️ 确认断点上报失败（下次同步会自动去重关联）：${toErrorMessage(err as Object)}`);
-            }
+            inFlightAck = inFlightAck.then(async () => {
+              try {
+                await api.ackPulled(req);
+              } catch (err) {
+                onLog(`⚠️ 确认断点上报失败（下次同步会自动去重关联）：${toErrorMessage(err as Object)}`);
+              }
+            });
           };
+
+          const flushAllBeforeStop = async (): Promise<void> => {
+            await flushAlbumLinks();
+            scheduleAckFlush();
+            await inFlightAck;
+          };
+
+          let prefetchedBatchPromise: Promise<PullBatchResponse | null> | null = null;
 
           try {
             while (true) {
-              await gate('流水线拉取中', pulledCount, pullTotal, flushAckBuffer);
+              await gate('流水线拉取中', pulledCount, pullTotal, flushAllBeforeStop);
 
-              const batch: PullBatchResponse = await this.withRetry(settings.maxRetries, '获取拉取批次', onLog, async () => {
-                return await api.pullBatch(
-                  settings.deviceId.trim(),
-                  clampInt(settings.pullBatchSize, 20, 500),
-                  cursorTakenAt,
-                  cursorAssetId,
-                  selectedAlbumsForApi,
-                  'ASC'
-                );
-              });
+              let batch: PullBatchResponse | null = null;
+              if (prefetchedBatchPromise !== null) {
+                batch = await prefetchedBatchPromise;
+                prefetchedBatchPromise = null;
+              }
+              if (batch === null) {
+                batch = await this.withRetry(settings.maxRetries, '获取拉取批次', onLog, async () => {
+                  return await api.pullBatch(
+                    settings.deviceId.trim(),
+                    batchSize,
+                    cursorTakenAt,
+                    cursorAssetId,
+                    selectedAlbumsForApi,
+                    'ASC'
+                  );
+                });
+              }
 
               if (batch.items.length === 0) {
                 break;
               }
 
-              // Launch downloads concurrently in this batch, then write to PhotoAccessHelper strictly in ASC order!
+              const batchStartMs: number = Date.now();
+              let batchBytes: number = 0;
+              let batchInserted: number = 0;
+              let sumNetMs: number = 0;
+              let sumVerifyMs: number = 0;
+              let sumInsertMs: number = 0;
+              let batchAlbumMs: number = 0;
+
+              // Launch downloads concurrently via rcp Keep-Alive pool, then write to PhotoAccessHelper strictly in ASC order!
               const downloadTasks: Promise<DownloadTaskOutcome>[] = batch.items.map((asset: PullAssetItemDto) => {
                 return dlSem.withPermit(async (): Promise<DownloadTaskOutcome> => {
                   try {
@@ -804,8 +879,24 @@ export class SyncRunner {
                 });
               });
 
+              // Prefetch next batch metadata while current batch downloads & writes
+              if (batch.has_more) {
+                const nextTs: number | null = batch.next_cursor_taken_at;
+                const nextId: string | null = batch.next_cursor_asset_id;
+                prefetchedBatchPromise = api.pullBatch(
+                  settings.deviceId.trim(),
+                  batchSize,
+                  nextTs,
+                  nextId,
+                  selectedAlbumsForApi,
+                  'ASC'
+                ).catch((): PullBatchResponse | null => null);
+              } else {
+                prefetchedBatchPromise = null;
+              }
+
               for (let i: number = 0; i < downloadTasks.length; i++) {
-                await gate('流水线拉取中', pulledCount, pullTotal, flushAckBuffer);
+                await gate('流水线拉取中', pulledCount, pullTotal, flushAllBeforeStop);
                 const outcome: DownloadTaskOutcome = await downloadTasks[i];
                 if (outcome.cancelled) {
                   throw new SyncCancelledError();
@@ -820,11 +911,33 @@ export class SyncRunner {
                 }
 
                 try {
+                  const tInsStart: number = Date.now();
                   const inserted: InsertedAssetResult = await this.gallery.insertPulledAsset(
                     asset,
                     dl.filePath,
-                    settings.defaultUnassignedAlbum
+                    settings.defaultUnassignedAlbum,
+                    true
                   );
+                  sumInsertMs += (Date.now() - tInsStart);
+                  sumNetMs += dl.downloadMs;
+                  sumVerifyMs += dl.verifyMs;
+                  batchBytes += dl.fileSize;
+                  batchInserted++;
+
+                  if (inserted.addedToAlbumName !== null && inserted.createdAsset !== null) {
+                    let list: photoAccessHelper.PhotoAsset[] | undefined =
+                      pendingAlbumAssets.get(inserted.addedToAlbumName);
+                    if (list === undefined) {
+                      list = [];
+                      pendingAlbumAssets.set(inserted.addedToAlbumName, list);
+                    }
+                    list.push(inserted.createdAsset);
+                    pendingAlbumCount++;
+                    if (pendingAlbumCount >= 25) {
+                      batchAlbumMs += await flushAlbumLinks();
+                    }
+                  }
+
                   ackBuffer.push({
                     immich_asset_id: asset.immich_asset_id,
                     local_id: inserted.localId,
@@ -838,8 +951,8 @@ export class SyncRunner {
                   pulledCount++;
                   emitProgress('流水线拉取中', pulledCount, Math.max(pullTotal, pulledCount));
 
-                  if (ackBuffer.length >= 10) {
-                    await flushAckBuffer();
+                  if (ackBuffer.length >= 30) {
+                    scheduleAckFlush();
                   }
                 } catch (err) {
                   const msg: string = toErrorMessage(err as Object);
@@ -850,17 +963,28 @@ export class SyncRunner {
                 }
               }
 
-              await flushAckBuffer();
+              batchAlbumMs += await flushAlbumLinks();
+              scheduleAckFlush();
               cursorTakenAt = batch.next_cursor_taken_at;
               cursorAssetId = batch.next_cursor_asset_id;
-              onLog(`✓ 已按拍摄时间升序安全落盘并确认：${pulledCount} 项`);
+
+              const batchElapsedSec: number = Math.max(0.05, (Date.now() - batchStartMs) / 1000.0);
+              const batchSpeedBps: number = batchBytes / batchElapsedSec;
+              const denom: number = Math.max(1, batchInserted);
+              const avgNet: number = Math.round(sumNetMs / denom);
+              const avgVerify: number = Math.round(sumVerifyMs / denom);
+              const avgInsert: number = Math.round(sumInsertMs / denom);
+              onLog(
+                `✓ 已升序落盘 ${batchInserted} 项（累计 ${pulledCount}）· ` +
+                `均速 ${formatBytes(batchSpeedBps)}/s · 单项均值: 下载 ${avgNet}ms / 校验 ${avgVerify}ms / 入库 ${avgInsert}ms / 归册 ${batchAlbumMs}ms`
+              );
 
               if (!batch.has_more) {
                 break;
               }
             }
           } finally {
-            await flushAckBuffer();
+            await flushAllBeforeStop();
             cleanDirectoryFiles(dlDir);
           }
         }
@@ -874,17 +998,19 @@ export class SyncRunner {
         `🎉 同步完成！上传 ${uploadedCount} / 秒传 ${linkedCount} / 拉取 ${pulledCount} / 留存 ${archivedCount}` +
         (failCount > 0 ? ` / 失败 ${failCount}（已跳过保护）` : '');
       onLog(summary);
-      emitProgress(summary, pulledCount + uploadedCount, pulledCount + uploadedCount, SyncRunState.COMPLETED);
+      emitProgress(summary, pulledCount + uploadedCount, pulledCount + uploadedCount, SyncRunState.COMPLETED, true);
     } catch (err) {
       speedTracker.resetSpeed();
       if (err instanceof SyncCancelledError) {
         onLog('🛑 同步已手动停止（已落盘项均已安全确认）');
-        emitProgress('已停止（已完成项已安全保存）', state.current, state.total, SyncRunState.CANCELLED);
+        emitProgress('已停止（已完成项已安全保存）', state.current, state.total, SyncRunState.CANCELLED, true);
       } else {
         const msg: string = toErrorMessage(err as Object);
         onLog(`❌ 同步出错：${msg}`);
-        emitProgress(`同步出错：${msg}`, state.current, state.total, SyncRunState.FAILED);
+        emitProgress(`同步出错：${msg}`, state.current, state.total, SyncRunState.FAILED, true);
       }
+    } finally {
+      api.close();
     }
   }
 }

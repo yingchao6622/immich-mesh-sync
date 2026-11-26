@@ -303,7 +303,7 @@ export class SyncSettings {
   hashConcurrency: number = 4;
   smallUploadConcurrency: number = 6;
   largeUploadConcurrency: number = 2;
-  downloadConcurrency: number = 6;
+  downloadConcurrency: number = 8;
   largeFileThresholdMb: number = 50;
   pullBatchSize: number = 100;
   maxRetries: number = 3;
@@ -434,12 +434,23 @@ export class DownloadedFileResult {
   sha1Hex: string = '';
   fileSize: number = 0;
   exifPatched: boolean = false;
+  downloadMs: number = 0;
+  verifyMs: number = 0;
 
-  constructor(filePath: string, sha1Hex: string, fileSize: number, exifPatched: boolean) {
+  constructor(
+    filePath: string,
+    sha1Hex: string,
+    fileSize: number,
+    exifPatched: boolean,
+    downloadMs: number = 0,
+    verifyMs: number = 0
+  ) {
     this.filePath = filePath;
     this.sha1Hex = sha1Hex;
     this.fileSize = fileSize;
     this.exifPatched = exifPatched;
+    this.downloadMs = downloadMs;
+    this.verifyMs = verifyMs;
   }
 }
 
@@ -447,11 +458,18 @@ export class InsertedAssetResult {
   localId: string = '';
   actualModifiedAtSeconds: number = 0;
   addedToAlbumName: string | null = null;
+  createdAsset: photoAccessHelper.PhotoAsset | null = null;
 
-  constructor(localId: string, actualModifiedAtSeconds: number, addedToAlbumName: string | null) {
+  constructor(
+    localId: string,
+    actualModifiedAtSeconds: number,
+    addedToAlbumName: string | null,
+    createdAsset: photoAccessHelper.PhotoAsset | null = null
+  ) {
     this.localId = localId;
     this.actualModifiedAtSeconds = actualModifiedAtSeconds;
     this.addedToAlbumName = addedToAlbumName;
+    this.createdAsset = createdAsset;
   }
 }
 

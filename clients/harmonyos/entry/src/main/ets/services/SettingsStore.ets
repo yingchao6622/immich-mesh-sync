@@ -53,7 +53,7 @@ export class SettingsStore {
     s.hashConcurrency = clampInt(Number(await p.get('hash_concurrency', 4)), 1, 8);
     s.smallUploadConcurrency = clampInt(Number(await p.get('small_upload_concurrency', 6)), 1, 12);
     s.largeUploadConcurrency = clampInt(Number(await p.get('large_upload_concurrency', 2)), 1, 4);
-    s.downloadConcurrency = clampInt(Number(await p.get('download_concurrency', 6)), 1, 12);
+    s.downloadConcurrency = clampInt(Number(await p.get('download_concurrency', 8)), 1, 16);
     s.largeFileThresholdMb = clampInt(Number(await p.get('large_file_threshold_mb', 50)), 10, 500);
     s.pullBatchSize = clampInt(Number(await p.get('pull_batch_size', 100)), 20, 500);
     s.maxRetries = clampInt(Number(await p.get('max_retries', 3)), 0, 5);
@@ -75,7 +75,7 @@ export class SettingsStore {
     await p.put('hash_concurrency', clampInt(s.hashConcurrency, 1, 8));
     await p.put('small_upload_concurrency', clampInt(s.smallUploadConcurrency, 1, 12));
     await p.put('large_upload_concurrency', clampInt(s.largeUploadConcurrency, 1, 4));
-    await p.put('download_concurrency', clampInt(s.downloadConcurrency, 1, 12));
+    await p.put('download_concurrency', clampInt(s.downloadConcurrency, 1, 16));
     await p.put('large_file_threshold_mb', clampInt(s.largeFileThresholdMb, 10, 500));
     await p.put('pull_batch_size', clampInt(s.pullBatchSize, 20, 500));
     await p.put('max_retries', clampInt(s.maxRetries, 0, 5));

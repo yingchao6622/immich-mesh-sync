@@ -1,5 +1,6 @@
 import { abilityAccessCtrl, bundleManager, common, Permissions } from '@kit.AbilityKit';
 import { dataSharePredicates } from '@kit.ArkData';
+import { taskpool } from '@kit.ArkTS';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { fileIo, statfs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
@@ -27,14 +28,45 @@ const ALL_MEDIA_PERMISSIONS: Permissions[] = [
   'ohos.permission.MEDIA_LOCATION'
 ];
 
-function bytesToHex(bytes: Uint8Array): string {
-  const hexChars: string = '0123456789abcdef';
-  let out: string = '';
-  for (let i: number = 0; i < bytes.length; i++) {
-    const v: number = bytes[i];
-    out += hexChars[(v >> 4) & 0x0f] + hexChars[v & 0x0f];
+@Concurrent
+function computeSha1Worker(uri: string): string {
+  let file: fileIo.File | null = null;
+  try {
+    file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+    const md: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
+    const chunkSize: number = 512 * 1024;
+    const buf: ArrayBuffer = new ArrayBuffer(chunkSize);
+    const fullView: Uint8Array = new Uint8Array(buf);
+    while (true) {
+      const readLen: number = fileIo.readSync(file.fd, buf);
+      if (readLen <= 0) {
+        break;
+      }
+      const slice: Uint8Array = readLen === chunkSize ? fullView : new Uint8Array(buf, 0, readLen);
+      md.updateSync({ data: slice });
+    }
+    const digest: cryptoFramework.DataBlob = md.digestSync();
+    const bytes: Uint8Array = digest.data;
+    const hexChars: string = '0123456789abcdef';
+    let out: string = '';
+    for (let i: number = 0; i < bytes.length; i++) {
+      const v: number = bytes[i];
+      out += hexChars[(v >> 4) & 0x0f] + hexChars[v & 0x0f];
+    }
+    return `OK|${out}`;
+  } catch (err) {
+    const e: Error = err as Error;
+    const msg: string = (e !== null && e !== undefined && e.message) ? e.message : String(err);
+    return `ERR|${msg}`;
+  } finally {
+    if (file !== null) {
+      try {
+        fileIo.closeSync(file);
+      } catch (_) {
+        // ignore
+      }
+    }
   }
-  return out;
 }
 
 export class GalleryRepository {
@@ -284,33 +316,17 @@ export class GalleryRepository {
   }
 
   /**
-   * Computes streaming SHA-1 hex digest directly from the PhotoAsset fd in 256 KB chunks (O(1) RAM).
+   * Computes streaming SHA-1 hex digest off the main thread in TaskPool using 512 KB chunks
+   * and synchronous native OpenSSL digest updates (O(1) RAM, multi-core).
    */
   async computeSha1Hex(uri: string): Promise<string> {
-    const md: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
-    let file: fileIo.File | null = null;
-    try {
-      file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-      const buf: ArrayBuffer = new ArrayBuffer(256 * 1024);
-      while (true) {
-        const readLen: number = fileIo.readSync(file.fd, buf);
-        if (readLen <= 0) {
-          break;
-        }
-        const slice: Uint8Array = new Uint8Array(buf, 0, readLen);
-        await md.update({ data: slice });
-      }
-      const digest: cryptoFramework.DataBlob = await md.digest();
-      return bytesToHex(digest.data);
-    } finally {
-      if (file !== null) {
-        try {
-          fileIo.closeSync(file);
-        } catch (_) {
-          // ignore
-        }
-      }
+    const raw: Object = await taskpool.execute(computeSha1Worker, uri);
+    const str: string = String(raw);
+    if (str.startsWith('OK|')) {
+      return str.substring(3);
     }
+    const reason: string = str.startsWith('ERR|') ? str.substring(4) : str;
+    throw new Error(`SHA-1 failed: ${reason}`);
   }
 
   /**
@@ -346,13 +362,14 @@ export class GalleryRepository {
 
   /**
    * Inserts a downloaded & verified asset into the HarmonyOS Media Library via MediaAssetChangeRequest.
-   * When a matching HarmonyOS User Album exists for item.album_name (or defaultAlbumName), also adds
-   * the created asset into that album via MediaAlbumChangeRequest.addAssets.
+   * When [deferAlbumLink] is true, returns the created PhotoAsset handle and matching target album name
+   * without issuing a per-item MediaAlbumChangeRequest IPC, so SyncRunner can batch addAssets() per album.
    */
   async insertPulledAsset(
     item: PullAssetItemDto,
     downloadedFilePath: string,
-    defaultAlbumName: string
+    defaultAlbumName: string,
+    deferAlbumLink: boolean = false
   ): Promise<InsertedAssetResult> {
     const helper: photoAccessHelper.PhotoAccessHelper = this.getHelper();
     const isVideo: boolean = item.media_type.toUpperCase() === 'VIDEO' ||
@@ -393,28 +410,50 @@ export class GalleryRepository {
       // DATE_MODIFIED may not be projected on newly created handle; fallback to now
     }
 
-    // Add to matching HarmonyOS user album if present
-    let addedAlbum: string | null = null;
     const desiredAlbum: string = (item.album_name !== null && item.album_name !== undefined && item.album_name.trim().length > 0)
       ? item.album_name.trim()
       : defaultAlbumName.trim();
+    const matchedAlbum: string | null = (desiredAlbum.length > 0 && this.userAlbumCache.has(desiredAlbum))
+      ? desiredAlbum
+      : null;
 
-    if (desiredAlbum.length > 0 && this.userAlbumCache.has(desiredAlbum)) {
-      const targetAlbum: photoAccessHelper.Album | undefined = this.userAlbumCache.get(desiredAlbum);
-      if (targetAlbum !== undefined) {
-        try {
-          const albumReq: photoAccessHelper.MediaAlbumChangeRequest =
-            new photoAccessHelper.MediaAlbumChangeRequest(targetAlbum);
-          albumReq.addAssets([createdAsset]);
-          await helper.applyChanges(albumReq);
-          addedAlbum = desiredAlbum;
-        } catch (_) {
-          // Asset is already safely stored in system library; album linkage is best-effort
-        }
+    if (deferAlbumLink) {
+      return new InsertedAssetResult(createdUri, actualModSec, matchedAlbum, matchedAlbum !== null ? createdAsset : null);
+    }
+
+    let addedAlbum: string | null = null;
+    if (matchedAlbum !== null) {
+      const linked: number = await this.addAssetsToUserAlbumBatch(matchedAlbum, [createdAsset]);
+      if (linked > 0) {
+        addedAlbum = matchedAlbum;
       }
     }
 
-    return new InsertedAssetResult(createdUri, actualModSec, addedAlbum);
+    return new InsertedAssetResult(createdUri, actualModSec, addedAlbum, null);
+  }
+
+  /**
+   * Adds multiple newly created PhotoAssets into a cached HarmonyOS User Album in a single Binder IPC.
+   */
+  async addAssetsToUserAlbumBatch(albumName: string, assets: photoAccessHelper.PhotoAsset[]): Promise<number> {
+    if (assets.length === 0 || !this.userAlbumCache.has(albumName)) {
+      return 0;
+    }
+    const targetAlbum: photoAccessHelper.Album | undefined = this.userAlbumCache.get(albumName);
+    if (targetAlbum === undefined) {
+      return 0;
+    }
+    try {
+      const helper: photoAccessHelper.PhotoAccessHelper = this.getHelper();
+      const albumReq: photoAccessHelper.MediaAlbumChangeRequest =
+        new photoAccessHelper.MediaAlbumChangeRequest(targetAlbum);
+      albumReq.addAssets(assets);
+      await helper.applyChanges(albumReq);
+      return assets.length;
+    } catch (_) {
+      // Asset is already safely stored in system library; album linkage is best-effort
+      return 0;
+    }
   }
 
   async loadLocalThumbnail(asset: photoAccessHelper.PhotoAsset | null, sizePx: number = 320): Promise<image.PixelMap | null> {

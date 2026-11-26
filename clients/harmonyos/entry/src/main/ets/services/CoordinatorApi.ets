@@ -1,7 +1,8 @@
 import { http } from '@kit.NetworkKit';
+import { rcp } from '@kit.RemoteCommunicationKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
-import { util } from '@kit.ArkTS';
+import { taskpool, util } from '@kit.ArkTS';
 import {
   AckCleanedResponse,
   AckPulledRequest,
@@ -41,14 +42,101 @@ interface MultipartHeaders {
   'Accept': string;
 }
 
-function bytesToHex(bytes: Uint8Array): string {
-  const hexChars: string = '0123456789abcdef';
-  let out: string = '';
-  for (let i: number = 0; i < bytes.length; i++) {
-    const v: number = bytes[i];
-    out += hexChars[(v >> 4) & 0x0f] + hexChars[v & 0x0f];
+/**
+ * Off-main-thread TaskPool worker that verifies a downloaded temp file in 512 KB chunks
+ * using synchronous native OpenSSL SHA-1 (updateSync/digestSync) and checks Content-Length,
+ * SHA-1 equality (when not EXIF-patched), or JPEG/PNG framing (when EXIF-patched).
+ * Returns "OK|<sha1Hex>|<bytes>" or "ERR|<message>".
+ */
+@Concurrent
+function verifyDownloadedFileWorker(
+  filePath: string,
+  expectedLen: number,
+  exifPatched: boolean,
+  expectedRawSha1: string
+): string {
+  let file: fileIo.File | null = null;
+  try {
+    file = fileIo.openSync(filePath, fileIo.OpenMode.READ_ONLY);
+    const md: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
+    const chunkSize: number = 512 * 1024;
+    const buf: ArrayBuffer = new ArrayBuffer(chunkSize);
+    const fullView: Uint8Array = new Uint8Array(buf);
+
+    let totalBytes: number = 0;
+    let first0: number = -1;
+    let first1: number = -1;
+    let prevByte: number = -1;
+    let lastByte: number = -1;
+
+    while (true) {
+      const readLen: number = fileIo.readSync(file.fd, buf);
+      if (readLen <= 0) {
+        break;
+      }
+      const view: Uint8Array = readLen === chunkSize ? fullView : new Uint8Array(buf, 0, readLen);
+      if (totalBytes === 0 && readLen >= 1) {
+        first0 = view[0];
+      }
+      if (totalBytes === 0 && readLen >= 2) {
+        first1 = view[1];
+      }
+      if (totalBytes === 1 && first1 === -1) {
+        first1 = view[0];
+      }
+      if (readLen >= 2) {
+        prevByte = view[readLen - 2];
+        lastByte = view[readLen - 1];
+      } else {
+        prevByte = lastByte;
+        lastByte = view[0];
+      }
+      md.updateSync({ data: view });
+      totalBytes += readLen;
+    }
+
+    if (totalBytes <= 0) {
+      return 'ERR|Downloaded 0 bytes';
+    }
+    if (expectedLen > 0 && totalBytes !== expectedLen) {
+      return `ERR|Truncated download: expected ${expectedLen} bytes, got ${totalBytes}`;
+    }
+
+    const digestBlob: cryptoFramework.DataBlob = md.digestSync();
+    const digestBytes: Uint8Array = digestBlob.data;
+    const hexChars: string = '0123456789abcdef';
+    let sha1Hex: string = '';
+    for (let i: number = 0; i < digestBytes.length; i++) {
+      const v: number = digestBytes[i];
+      sha1Hex += hexChars[(v >> 4) & 0x0f] + hexChars[v & 0x0f];
+    }
+
+    if (!exifPatched && expectedRawSha1.length > 0 && sha1Hex !== expectedRawSha1) {
+      return `ERR|SHA-1 mismatch: expected ${expectedRawSha1}, got ${sha1Hex}`;
+    }
+
+    if (exifPatched) {
+      const isValidJpeg: boolean = first0 === 0xff && first1 === 0xd8 && prevByte === 0xff && lastByte === 0xd9;
+      const isValidPng: boolean = first0 === 0x89 && first1 === 0x50;
+      if (!isValidJpeg && !isValidPng) {
+        return 'ERR|Corrupted EXIF-patched image framing';
+      }
+    }
+
+    return `OK|${sha1Hex}|${totalBytes}`;
+  } catch (err) {
+    const e: Error = err as Error;
+    const msg: string = (e !== null && e !== undefined && e.message) ? e.message : String(err);
+    return `ERR|${msg}`;
+  } finally {
+    if (file !== null) {
+      try {
+        fileIo.closeSync(file);
+      } catch (_) {
+        // ignore close failure
+      }
+    }
   }
-  return out;
 }
 
 function getHeaderIgnoreCase(headersObj: Object, targetLower: string): string {
@@ -57,6 +145,9 @@ function getHeaderIgnoreCase(headersObj: Object, targetLower: string): string {
     const key: string = entries[i][0].toLowerCase();
     if (key === targetLower) {
       const val: Object = entries[i][1];
+      if (val === undefined || val === null) {
+        return '';
+      }
       if (Array.isArray(val) && val.length > 0) {
         return String(val[0]);
       }
@@ -79,6 +170,7 @@ function safeUnlink(filePath: string): void {
 export class CoordinatorApi {
   private base: string;
   private token: string;
+  private downloadSession: rcp.Session | null = null;
 
   constructor(baseUrl: string, token: string) {
     let trimmed: string = baseUrl.trim();
@@ -87,6 +179,48 @@ export class CoordinatorApi {
     }
     this.base = trimmed;
     this.token = token.trim();
+  }
+
+  private getDownloadSession(): rcp.Session {
+    if (this.downloadSession === null) {
+      const headers: rcp.RequestHeaders = {
+        'Authorization': `Bearer ${this.token}`
+      };
+      const connCfg: rcp.ConnectionConfiguration = {
+        maxConnectionsPerHost: 16,
+        maxTotalConnections: 32
+      };
+      const sessionCfg: rcp.SessionConfiguration = {
+        headers: headers,
+        connectionConfiguration: connCfg,
+        requestConfiguration: {
+          transfer: {
+            autoRedirect: true,
+            timeout: {
+              connectMs: 20000,
+              transferMs: 600000,
+              inactivityMs: 60000
+            }
+          }
+        }
+      };
+      this.downloadSession = rcp.createSession(sessionCfg);
+    }
+    return this.downloadSession;
+  }
+
+  /**
+   * Releases the persistent RemoteCommunicationKit Keep-Alive connection pool.
+   */
+  close(): void {
+    if (this.downloadSession !== null) {
+      try {
+        this.downloadSession.close();
+      } catch (_) {
+        // ignore close failure
+      }
+      this.downloadSession = null;
+    }
   }
 
   private jsonHeaders(): JsonRequestHeaders {
@@ -124,6 +258,7 @@ export class CoordinatorApi {
         method: method,
         header: this.jsonHeaders(),
         expectDataType: http.HttpDataType.STRING,
+        usingCache: false,
         connectTimeout: 15000,
         readTimeout: readTimeoutMs,
         maxLimit: 100 * 1024 * 1024
@@ -296,6 +431,7 @@ export class CoordinatorApi {
         header: this.multipartHeaders(),
         multiFormDataList: formParts,
         expectDataType: http.HttpDataType.STRING,
+        usingCache: false,
         connectTimeout: 20000,
         readTimeout: 600000,
         maxLimit: 10 * 1024 * 1024
@@ -364,6 +500,7 @@ export class CoordinatorApi {
         method: http.RequestMethod.GET,
         header: this.authHeaders(),
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        usingCache: false,
         connectTimeout: 15000,
         readTimeout: 30000,
         maxLimit: 20 * 1024 * 1024
@@ -383,11 +520,10 @@ export class CoordinatorApi {
   }
 
   /**
-   * Streams download to [targetFilePath] using NetworkKit requestInStream with O(1) memory,
-   * computes incremental SHA-1 via CryptoArchitectureKit, and enforces strict integrity checks:
-   * 1. Non-zero bytes & Content-Length match when server provides it.
-   * 2. SHA-1 equals expectedRawSha1 when x-exif-patched != true.
-   * 3. Valid JPEG (FF D8 ... FF D9) or PNG (89 50 ...) framing when x-exif-patched == true.
+   * High-throughput download to [targetFilePath] using RemoteCommunicationKit (rcp) persistent
+   * HTTP/1.1 Keep-Alive connection pooling + native C++ direct-to-file streaming (zero per-packet
+   * ArkTS main-thread callbacks, zero fsync on throwaway temp files), followed by off-main-thread
+   * TaskPool SHA-1 + Content-Length + JPEG/PNG framing verification.
    */
   async downloadToTempFile(
     assetId: string,
@@ -397,152 +533,71 @@ export class CoordinatorApi {
     onBytesTransferred?: (delta: number) => void
   ): Promise<DownloadedFileResult> {
     const url: string = `${this.base}/api/v1/sync/download/${encodeURIComponent(assetId)}?patch_exif=${patchExif}`;
-    const req: http.HttpRequest = http.createHttp();
-    const md: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
-
-    let outFile: fileIo.File | null = null;
-    let bytesWritten: number = 0;
-    let expectedLen: number = -1;
-    let exifPatched: boolean = false;
-    let first0: number = -1;
-    let first1: number = -1;
-    let prevByte: number = -1;
-    let lastByte: number = -1;
-    let streamErrorMsg: string = '';
-    let mdChain: Promise<void> = Promise.resolve();
+    const session: rcp.Session = this.getDownloadSession();
 
     try {
-      outFile = fileIo.openSync(
+      safeUnlink(targetFilePath);
+      const tNetStart: number = Date.now();
+      const dlTarget: rcp.DownloadToFile = {
+        kind: 'file',
+        file: targetFilePath,
+        keepLocal: false
+      } as rcp.DownloadToFile;
+
+      const resp: rcp.Response = await session.downloadToFile(url, dlTarget);
+      const downloadMs: number = Date.now() - tNetStart;
+
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        throw new Error(`download ${assetId} failed (HTTP ${resp.statusCode})`);
+      }
+
+      const headersObj: Object = resp.headers as Object;
+      const patchedVal: string = getHeaderIgnoreCase(headersObj, 'x-exif-patched');
+      const exifPatched: boolean = patchedVal.toLowerCase() === 'true';
+      let expectedLen: number = -1;
+      const clVal: string = getHeaderIgnoreCase(headersObj, 'content-length');
+      if (clVal.length > 0) {
+        const parsed: number = Number(clVal);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          expectedLen = parsed;
+        }
+      }
+
+      const cleanExpectedSha1: string = expectedRawSha1 !== null ? expectedRawSha1.trim().toLowerCase() : '';
+      const tVerifyStart: number = Date.now();
+      const verifyRaw: Object = await taskpool.execute(
+        verifyDownloadedFileWorker,
         targetFilePath,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
+        expectedLen,
+        exifPatched,
+        cleanExpectedSha1
       );
+      const verifyMs: number = Date.now() - tVerifyStart;
 
-      req.on('headersReceive', (headerObj: Object) => {
-        const patchedVal: string = getHeaderIgnoreCase(headerObj, 'x-exif-patched');
-        exifPatched = patchedVal.toLowerCase() === 'true';
-        const clVal: string = getHeaderIgnoreCase(headerObj, 'content-length');
-        if (clVal.length > 0) {
-          const parsed: number = Number(clVal);
-          if (Number.isFinite(parsed) && parsed > 0) {
-            expectedLen = parsed;
-          }
-        }
-      });
-
-      req.on('dataReceive', (chunk: ArrayBuffer) => {
-        if (streamErrorMsg.length > 0 || chunk.byteLength <= 0 || outFile === null) {
-          return;
-        }
-        try {
-          const view: Uint8Array = new Uint8Array(chunk);
-          const n: number = view.length;
-          if (bytesWritten === 0 && n >= 1) {
-            first0 = view[0];
-          }
-          if (bytesWritten === 0 && n >= 2) {
-            first1 = view[1];
-          }
-          if (bytesWritten === 1 && first1 === -1) {
-            first1 = view[0];
-          }
-          if (n >= 2) {
-            prevByte = view[n - 2];
-            lastByte = view[n - 1];
-          } else {
-            prevByte = lastByte;
-            lastByte = view[0];
-          }
-
-          fileIo.writeSync(outFile.fd, chunk, { length: n });
-          bytesWritten += n;
-
-          // Copy chunk bytes for async SHA-1 update chain so buffer reuse never corrupts digest
-          const copy: Uint8Array = new Uint8Array(n);
-          copy.set(view);
-          mdChain = mdChain.then(async () => {
-            await md.update({ data: copy });
-          });
-
-          if (onBytesTransferred !== undefined) {
-            onBytesTransferred(n);
-          }
-        } catch (err) {
-          streamErrorMsg = toErrorMessage(err as Object);
-        }
-      });
-
-      const responseCode: number = await req.requestInStream(url, {
-        method: http.RequestMethod.GET,
-        header: this.authHeaders(),
-        connectTimeout: 20000,
-        readTimeout: 600000
-      });
-
-      await mdChain;
-
-      if (streamErrorMsg.length > 0) {
-        throw new Error(streamErrorMsg);
+      const verifyStr: string = String(verifyRaw);
+      if (!verifyStr.startsWith('OK|')) {
+        const reason: string = verifyStr.startsWith('ERR|') ? verifyStr.substring(4) : verifyStr;
+        throw new Error(`${reason} (${assetId})`);
       }
-      if (responseCode < 200 || responseCode >= 300) {
-        throw new Error(`download ${assetId} failed (HTTP ${responseCode})`);
+      const parts: string[] = verifyStr.split('|');
+      const sha1Hex: string = parts.length > 1 ? parts[1] : '';
+      const bytesWritten: number = parts.length > 2 ? Number(parts[2]) : 0;
+
+      if (onBytesTransferred !== undefined && bytesWritten > 0) {
+        onBytesTransferred(bytesWritten);
       }
 
-      fileIo.fsyncSync(outFile.fd);
-      fileIo.closeSync(outFile);
-      outFile = null;
-
-      if (bytesWritten <= 0) {
-        throw new Error(`Downloaded 0 bytes for ${assetId}`);
-      }
-      if (expectedLen > 0 && bytesWritten !== expectedLen) {
-        throw new Error(
-          `Truncated download for ${assetId}: expected ${expectedLen} bytes, got ${bytesWritten}`
-        );
-      }
-
-      const digestBlob: cryptoFramework.DataBlob = await md.digest();
-      const sha1Hex: string = bytesToHex(digestBlob.data);
-
-      if (
-        !exifPatched &&
-        expectedRawSha1 !== null &&
-        expectedRawSha1.trim().length > 0 &&
-        sha1Hex.toLowerCase() !== expectedRawSha1.trim().toLowerCase()
-      ) {
-        throw new Error(`SHA-1 mismatch for ${assetId}: expected ${expectedRawSha1}, got ${sha1Hex}`);
-      }
-
-      if (exifPatched) {
-        const isValidJpeg: boolean = first0 === 0xff && first1 === 0xd8 && prevByte === 0xff && lastByte === 0xd9;
-        const isValidPng: boolean = first0 === 0x89 && first1 === 0x50;
-        if (!isValidJpeg && !isValidPng) {
-          throw new Error(`Corrupted EXIF-patched image framing for ${assetId}`);
-        }
-      }
-
-      return new DownloadedFileResult(targetFilePath, sha1Hex, bytesWritten, exifPatched);
+      return new DownloadedFileResult(
+        targetFilePath,
+        sha1Hex,
+        bytesWritten,
+        exifPatched,
+        downloadMs,
+        verifyMs
+      );
     } catch (err) {
-      if (outFile !== null) {
-        try {
-          fileIo.closeSync(outFile);
-        } catch (_) {
-          // ignore
-        }
-        outFile = null;
-      }
       safeUnlink(targetFilePath);
       throw new Error(toErrorMessage(err as Object));
-    } finally {
-      if (outFile !== null) {
-        try {
-          fileIo.closeSync(outFile);
-        } catch (_) {
-          // ignore
-        }
-      }
-      req.off('headersReceive');
-      req.off('dataReceive');
-      req.destroy();
     }
   }
 
