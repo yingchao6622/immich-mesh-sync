@@ -1,6 +1,7 @@
 import { image } from '@kit.ImageKit';
 import {
   albumKeyOf,
+  DeletedCandidateDto,
   LocalAlbumSummary,
   LocalMediaItem,
   PullAlbumSummaryDto,
@@ -268,7 +269,9 @@ export struct PreviewTab {
   // Drill-down navigation state
   @State openedCloudAlbum: PullAlbumSummaryDto | null = null;
   @State openedLocalAlbum: LocalAlbumSummary | null = null;
+  @State openedDeletedList: boolean = false;
   @State localVisibleCount: number = 30;
+  @State deletedVisibleCount: number = 30;
 
   // Paginated cloud album items (order=DESC)
   @State cloudItems: PullAssetItemDto[] = [];
@@ -281,6 +284,7 @@ export struct PreviewTab {
   // Full-screen lightbox state
   @State lightboxRemote: PullAssetItemDto | null = null;
   @State lightboxLocal: LocalMediaItem | null = null;
+  @State lightboxDeleted: DeletedCandidateDto | null = null;
   @State lightboxPixelMap: image.PixelMap | null = null;
 
   private getEffectiveSelectedKeys(): Set<string> {
@@ -342,6 +346,7 @@ export struct PreviewTab {
 
   private openCloudAlbum(album: PullAlbumSummaryDto): void {
     this.openedLocalAlbum = null;
+    this.openedDeletedList = false;
     this.openedCloudAlbum = album;
     this.cloudItems = [];
     this.cloudHasMore = true;
@@ -353,8 +358,16 @@ export struct PreviewTab {
 
   private openLocalAlbum(album: LocalAlbumSummary): void {
     this.openedCloudAlbum = null;
+    this.openedDeletedList = false;
     this.localVisibleCount = 30;
     this.openedLocalAlbum = album;
+  }
+
+  private openDeletedListView(): void {
+    this.openedCloudAlbum = null;
+    this.openedLocalAlbum = null;
+    this.deletedVisibleCount = 30;
+    this.openedDeletedList = true;
   }
 
   private async loadNextCloudPage(): Promise<void> {
@@ -395,6 +408,7 @@ export struct PreviewTab {
   private async openRemoteLightbox(item: PullAssetItemDto): Promise<void> {
     try {
       this.lightboxLocal = null;
+      this.lightboxDeleted = null;
       this.lightboxRemote = item;
       this.lightboxPixelMap = null;
       if (this.thumbCache !== null) {
@@ -411,6 +425,7 @@ export struct PreviewTab {
   private async openLocalLightbox(item: LocalMediaItem): Promise<void> {
     try {
       this.lightboxRemote = null;
+      this.lightboxDeleted = null;
       this.lightboxLocal = item;
       this.lightboxPixelMap = null;
       if (this.gallery !== null) {
@@ -424,9 +439,27 @@ export struct PreviewTab {
     }
   }
 
+  private async openDeletedLightbox(item: DeletedCandidateDto): Promise<void> {
+    try {
+      this.lightboxRemote = null;
+      this.lightboxLocal = null;
+      this.lightboxDeleted = item;
+      this.lightboxPixelMap = null;
+      if (this.thumbCache !== null) {
+        const pm: image.PixelMap | null = await this.thumbCache.getRemoteThumbnail(item.immich_asset_id, 'preview');
+        if (this.lightboxDeleted !== null && this.lightboxDeleted.immich_asset_id === item.immich_asset_id) {
+          this.lightboxPixelMap = pm;
+        }
+      }
+    } catch (_) {
+      // ignore
+    }
+  }
+
   private closeLightbox(): void {
     this.lightboxRemote = null;
     this.lightboxLocal = null;
+    this.lightboxDeleted = null;
     this.lightboxPixelMap = null;
   }
 
@@ -461,6 +494,17 @@ export struct PreviewTab {
     return all.slice(0, this.localVisibleCount);
   }
 
+  private visibleDeletedItems(maxCount: number): DeletedCandidateDto[] {
+    if (this.plan === null) {
+      return [];
+    }
+    const all: DeletedCandidateDto[] = this.plan.manifest.deleted_candidates;
+    if (all.length <= maxCount) {
+      return all;
+    }
+    return all.slice(0, maxCount);
+  }
+
   @Builder
   LightboxOverlay() {
     Column() {
@@ -468,7 +512,9 @@ export struct PreviewTab {
         Text(
           this.lightboxRemote !== null
             ? this.lightboxRemote.original_filename
-            : (this.lightboxLocal !== null ? this.lightboxLocal.displayName : '')
+            : (this.lightboxLocal !== null
+              ? this.lightboxLocal.displayName
+              : (this.lightboxDeleted !== null ? this.lightboxDeleted.original_filename : ''))
         )
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
@@ -529,6 +575,13 @@ export struct PreviewTab {
           Text(`本地相册：${resolveDisplayAlbumName(this.lightboxLocal.albumName, '未分类')}`)
             .fontSize(12)
             .fontColor('#94A3B8')
+        } else if (this.lightboxDeleted !== null) {
+          Text(`拍摄时间：${formatTimestamp(this.lightboxDeleted.canonical_taken_at)}`)
+            .fontSize(12)
+            .fontColor('#E2E8F0')
+          Text('状态：本机已删除 · 确认同步后将移入 Immich 留存相册（不会永久删除原图）')
+            .fontSize(12)
+            .fontColor('#FCD34D')
         }
       }
       .width('100%')
@@ -697,6 +750,87 @@ export struct PreviewTab {
     .backgroundColor('#F1F5F9')
   }
 
+  @Builder
+  DeletedDetailView() {
+    Column() {
+      Row({ space: 10 }) {
+        Button('‹ 返回')
+          .height(34)
+          .fontSize(13)
+          .type(ButtonType.Capsule)
+          .backgroundColor('#E2E8F0')
+          .fontColor('#0F172A')
+          .onClick(() => {
+            this.openedDeletedList = false;
+          })
+
+        Column({ space: 2 }) {
+          Text('本机已删 · 待移入留存相册')
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#0F172A')
+            .maxLines(1)
+          Text(`共 ${this.plan ? this.plan.manifest.deleted_candidates.length : 0} 项 · 仅归档不永久删除`)
+            .fontSize(12)
+            .fontColor('#B45309')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .padding({ left: 12, right: 16, top: 10, bottom: 10 })
+      .backgroundColor(Color.White)
+
+      Grid() {
+        ForEach(this.visibleDeletedItems(this.deletedVisibleCount), (item: DeletedCandidateDto) => {
+          GridItem() {
+            RemoteThumbTile({
+              assetId: item.immich_asset_id,
+              sizeMode: 'thumbnail',
+              cornerRadius: 4,
+              showVideoBadge: false,
+              thumbCache: this.thumbCache
+            })
+              .width('100%')
+              .aspectRatio(1)
+              .onClick(() => this.openDeletedLightbox(item))
+          }
+        }, (item: DeletedCandidateDto) => `del_${item.local_id}_${item.immich_asset_id}`)
+      }
+      .columnsTemplate('1fr 1fr 1fr')
+      .columnsGap(3)
+      .rowsGap(3)
+      .width('100%')
+      .layoutWeight(1)
+      .padding(4)
+      .onReachEnd(() => {
+        if (this.plan !== null && this.deletedVisibleCount < this.plan.manifest.deleted_candidates.length) {
+          this.deletedVisibleCount += 30;
+        }
+      })
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#F1F5F9')
+  }
+
+  private bottomSubSummaryText(): string {
+    if (this.plan === null) {
+      return '';
+    }
+    const uploadText: string = this.options.enableUpload
+      ? `待上传 ${this.plan.uploadCandidates.length} 项`
+      : '上传已关闭';
+    const delCount: number = this.plan.manifest.deleted_candidates.length;
+    if (delCount <= 0) {
+      return uploadText;
+    }
+    const delText: string = this.options.enableArchiveDeletes
+      ? `待留存 ${delCount} 项`
+      : `留存已关(${delCount})`;
+    return `${uploadText} · ${delText}`;
+  }
+
   build() {
     Stack() {
       if (this.plan === null) {
@@ -731,6 +865,8 @@ export struct PreviewTab {
         this.CloudAlbumDetailView()
       } else if (this.openedLocalAlbum !== null) {
         this.LocalAlbumDetailView()
+      } else if (this.openedDeletedList) {
+        this.DeletedDetailView()
       } else {
         Column() {
           Scroll() {
@@ -789,6 +925,63 @@ export struct PreviewTab {
               .padding(14)
               .backgroundColor(Color.White)
               .borderRadius(16)
+
+              // Local Deleted Candidates -> Immich Retention Album preview card
+              if (this.plan.manifest.deleted_candidates.length > 0) {
+                Column({ space: 10 }) {
+                  Row() {
+                    Text(`本机已删 · 待留存（${this.plan.manifest.deleted_candidates.length} 项）`)
+                      .fontSize(15)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor('#92400E')
+                    Blank()
+                    Text('查看全部 ›')
+                      .fontSize(13)
+                      .fontColor('#D97706')
+                      .onClick(() => this.openDeletedListView())
+                  }
+                  .width('100%')
+
+                  if (this.plan.manifest.requires_delete_confirm) {
+                    Text(
+                      `⚠️ 已触发删除熔断` +
+                      (this.plan.manifest.delete_confirm_reason ? `：${this.plan.manifest.delete_confirm_reason}` : '') +
+                      `（同步时会弹窗二次确认）`
+                    )
+                      .fontSize(12)
+                      .fontColor('#B45309')
+                      .width('100%')
+                      .lineHeight(17)
+                  }
+
+                  Grid() {
+                    ForEach(this.visibleDeletedItems(8), (item: DeletedCandidateDto) => {
+                      GridItem() {
+                        RemoteThumbTile({
+                          assetId: item.immich_asset_id,
+                          sizeMode: 'thumbnail',
+                          cornerRadius: 8,
+                          showVideoBadge: false,
+                          thumbCache: this.thumbCache
+                        })
+                          .width('100%')
+                          .aspectRatio(1)
+                          .onClick(() => this.openDeletedLightbox(item))
+                      }
+                    }, (item: DeletedCandidateDto) => `del_prev_${item.local_id}_${item.immich_asset_id}`)
+                  }
+                  .columnsTemplate('1fr 1fr 1fr 1fr')
+                  .columnsGap(6)
+                  .rowsGap(6)
+                  .width('100%')
+                }
+                .width('100%')
+                .padding(14)
+                .backgroundColor('#FFFBEB')
+                .borderRadius(16)
+                .border({ width: 1, color: '#FDE68A' })
+                .opacity(this.options.enableArchiveDeletes ? 1.0 : 0.45)
+              }
 
               // Cloud Pull Albums 2-Column Visual Grid
               if (this.plan.manifest.pull_summary.albums.length > 0) {
@@ -901,11 +1094,7 @@ export struct PreviewTab {
                 .fontSize(13)
                 .fontWeight(FontWeight.Bold)
                 .fontColor('#0F172A')
-              Text(
-                this.options.enableUpload
-                  ? `待上传 ${this.plan.uploadCandidates.length} 项`
-                  : '上传已关闭'
-              )
+              Text(this.bottomSubSummaryText())
                 .fontSize(12)
                 .fontColor('#64748B')
             }
@@ -932,7 +1121,7 @@ export struct PreviewTab {
         .backgroundColor('#F1F5F9')
       }
 
-      if (this.lightboxRemote !== null || this.lightboxLocal !== null) {
+      if (this.lightboxRemote !== null || this.lightboxLocal !== null || this.lightboxDeleted !== null) {
         this.LightboxOverlay()
       }
     }
