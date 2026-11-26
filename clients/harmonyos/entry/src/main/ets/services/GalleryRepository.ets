@@ -585,14 +585,19 @@ export class GalleryRepository {
   }
 
   /**
-   * Checks whether a downloaded HEIC/HEIF file is HDR (e.g. iOS 10-bit PQ HDR screenshot that
-   * HarmonyOS Photos mislabels as HDR Vivid and renders black).
-   * - Normal SDR HEIC (!info.isHdr): returns null immediately (zero touch, lossless original).
-   * - HDR HEIC (info.isHdr === true):
-   *   Tier 1: Decodes locally as SDR PixelMap, verifies decoded pixels aren't all-black, and packs
-   *           to full-resolution 95% SDR JPEG + injects original EXIF DateTimeOriginal.
-   *   Tier 2: If HarmonyOS's local HEIF decoder outputs an all-black frame for Apple 10-bit PQ HEIC,
-   *           falls back to Immich's server-rendered SDR preview, converts to JPEG + injects EXIF date.
+   * Probes every downloaded HEIC/HEIF file against HarmonyOS's native ImageKit decoder so both
+   * HDR and non-HDR undecodable iOS HEICs (e.g. iOS 26 HEIF screenshots with 10-bit PQ / 4:4:4 /
+   * unsupported profiles that render black in Huawei Photos and break QQ sharing) are rescued,
+   * while normal Huawei-compatible SDR & dual-layer HDR camera HEICs stay 100% untouched originals!
+   *
+   * Decision flow:
+   * 1. Probe 64x64 local SDR RGBA_8888 decode:
+   *    - Throws or all-black (maxRGB <= 8) => Huawei HEIF decoder cannot decode this file at all
+   *      => Tier 2: fetch Immich server-rendered SDR preview, pack to JPG + inject EXIF date.
+   * 2. Probe 64x64 local AUTO (HDR) decode:
+   *    - Throws, OR (info.isHdr && UserComment mentions Screenshot)
+   *      => Tier 1: local full-resolution SDR PixelMap -> JPG + inject EXIF date.
+   * 3. Both probes succeed (normal camera SDR HEIC & normal camera HDR HEIC) => return null (keep original HEIC!).
    */
   async convertHdrHeicIfNeeded(
     heicFilePath: string,
@@ -602,50 +607,98 @@ export class GalleryRepository {
   ): Promise<HdrHeicConvertResult | null> {
     let src: image.ImageSource | null = null;
     let probePm: image.PixelMap | null = null;
+    let autoPm: image.PixelMap | null = null;
     let fullPm: image.PixelMap | null = null;
     let previewSrc: image.ImageSource | null = null;
     let packer: image.ImagePacker | null = null;
     let outFile: fileIo.File | null = null;
 
     try {
-      src = image.createImageSource(heicFilePath);
-      const info: image.ImageInfo = src.getImageInfoSync();
-      if (!info.isHdr) {
-        return null;
+      let info: image.ImageInfo | null = null;
+      let isHdr: boolean = false;
+      try {
+        src = image.createImageSource(heicFilePath);
+        info = src.getImageInfoSync();
+        isHdr = Boolean(info.isHdr);
+      } catch (_) {
+        info = null;
       }
 
-      // Tier 1 probe: check whether HarmonyOS's native HEIF decoder produces real SDR pixels or all-black
-      let localDecodeUsable: boolean = false;
-      try {
-        probePm = await src.createPixelMap({
-          desiredDynamicRange: image.DecodingDynamicRange.SDR,
-          desiredPixelFormat: image.PixelMapFormat.RGBA_8888,
-          desiredSize: { width: 64, height: 64 }
-        });
-        const byteCount: number = probePm.getPixelBytesNumber();
-        if (byteCount > 0) {
-          const probeBuf: ArrayBuffer = new ArrayBuffer(byteCount);
-          probePm.readPixelsToBufferSync(probeBuf);
-          const pixels: Uint8Array = new Uint8Array(probeBuf);
-          // Sample across the 64x64 RGBA buffer; if any RGB channel > 8, local SDR decode succeeded
-          const stride: number = Math.max(4, Math.floor(pixels.length / 256) * 4);
-          for (let i: number = 0; i + 2 < pixels.length; i += stride) {
-            if (pixels[i] > 8 || pixels[i + 1] > 8 || pixels[i + 2] > 8) {
-              localDecodeUsable = true;
-              break;
+      // Probe 1: Can HarmonyOS's native HEIF decoder produce real non-black SDR pixels?
+      let localSdrUsable: boolean = false;
+      if (src !== null && info !== null) {
+        try {
+          probePm = await src.createPixelMap({
+            desiredDynamicRange: image.DecodingDynamicRange.SDR,
+            desiredPixelFormat: image.PixelMapFormat.RGBA_8888,
+            desiredSize: { width: 64, height: 64 }
+          });
+          const byteCount: number = probePm.getPixelBytesNumber();
+          if (byteCount > 0) {
+            const probeBuf: ArrayBuffer = new ArrayBuffer(byteCount);
+            probePm.readPixelsToBufferSync(probeBuf);
+            const pixels: Uint8Array = new Uint8Array(probeBuf);
+            const stride: number = Math.max(4, Math.floor(pixels.length / 256) * 4);
+            for (let i: number = 0; i + 2 < pixels.length; i += stride) {
+              if (pixels[i] > 8 || pixels[i + 1] > 8 || pixels[i + 2] > 8) {
+                localSdrUsable = true;
+                break;
+              }
             }
           }
-        }
-      } catch (_) {
-        localDecodeUsable = false;
-      } finally {
-        if (probePm !== null) {
-          try {
-            await probePm.release();
-          } catch (_) {
-            // ignore
+        } catch (_) {
+          localSdrUsable = false;
+        } finally {
+          if (probePm !== null) {
+            try {
+              await probePm.release();
+            } catch (_) {
+              // ignore
+            }
+            probePm = null;
           }
-          probePm = null;
+        }
+      }
+
+      // Probe 2: If local SDR works, check if AUTO/HDR decode also works and whether it's an iOS HDR screenshot
+      let needLocalSdrConvert: boolean = false;
+      if (localSdrUsable && src !== null) {
+        let autoDecodeOk: boolean = true;
+        try {
+          autoPm = await src.createPixelMap({
+            desiredDynamicRange: image.DecodingDynamicRange.AUTO,
+            desiredSize: { width: 64, height: 64 }
+          });
+        } catch (_) {
+          autoDecodeOk = false;
+        } finally {
+          if (autoPm !== null) {
+            try {
+              await autoPm.release();
+            } catch (_) {
+              // ignore
+            }
+            autoPm = null;
+          }
+        }
+
+        let isHdrScreenshot: boolean = false;
+        if (isHdr) {
+          try {
+            const comment: string = await src.getImageProperty(image.PropertyKey.USER_COMMENT);
+            if (comment !== null && comment !== undefined && comment.toLowerCase().includes('screenshot')) {
+              isHdrScreenshot = true;
+            }
+          } catch (_) {
+            // No UserComment property; treat as normal camera HDR photo
+          }
+        }
+
+        if (!autoDecodeOk || isHdrScreenshot) {
+          needLocalSdrConvert = true;
+        } else {
+          // Normal SDR or dual-layer HDR camera HEIC: keep 100% lossless original HEIC!
+          return null;
         }
       }
 
@@ -663,13 +716,13 @@ export class GalleryRepository {
         fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
       );
 
-      if (localDecodeUsable) {
+      if (needLocalSdrConvert && src !== null) {
         fullPm = await src.createPixelMap({
           desiredDynamicRange: image.DecodingDynamicRange.SDR
         });
         await packer.packToFile(fullPm, outFile.fd, packOpts);
       } else {
-        // Tier 2: Immich server-rendered SDR preview (properly tone-mapped by libvips/libheif)
+        // Tier 2: Huawei native HEIF decoder failed/blacked out -> fetch Immich server-rendered SDR preview
         const previewBytes: ArrayBuffer | null = await fetchFallbackPreview();
         if (previewBytes === null || previewBytes.byteLength <= 0) {
           return null;
@@ -702,6 +755,13 @@ export class GalleryRepository {
       if (outFile !== null) {
         try {
           fileIo.closeSync(outFile);
+        } catch (_) {
+          // ignore
+        }
+      }
+      if (autoPm !== null) {
+        try {
+          await autoPm.release();
         } catch (_) {
           // ignore
         }

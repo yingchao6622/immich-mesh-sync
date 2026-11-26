@@ -311,8 +311,8 @@ export struct SettingsTab {
           })
 
           SettingSwitchRow({
-            title: 'HDR HEIF 自动转 SDR JPG（防黑屏）',
-            subtitle: '修复 iPhone 10-bit HDR HEIC 截图在鸿蒙图库显示黑屏的问题（保留拍摄时间，普通 SDR HEIC 不受影响）。',
+            title: '不兼容 HEIC 自动探测转 JPG（防黑屏）',
+            subtitle: '自动检测鸿蒙无法解码的 HEIC（如部分 iPhone 截图/异常编码 HEIF）并转兼容 JPG（保留拍摄时间）；正常拍照 SDR/HDR HEIC 保持原图不变。',
             isOn: this.convertHdrHeicToSdrJpg,
             onToggleChange: (v: boolean) => {
               this.convertHdrHeicToSdrJpg = v;

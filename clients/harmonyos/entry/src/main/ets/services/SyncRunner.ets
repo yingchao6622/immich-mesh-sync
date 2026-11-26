@@ -188,6 +188,7 @@ interface DownloadTaskOutcome {
   cancelled: boolean;
   overrideExt: string | null;
   hdrConverted: boolean;
+  hdrFallbackUsed: boolean;
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -896,6 +897,7 @@ export class SyncRunner {
               let batchBytes: number = 0;
               let batchInserted: number = 0;
               let batchHdrConverted: number = 0;
+              let batchHdrFallback: number = 0;
               let sumNetMs: number = 0;
               let sumVerifyMs: number = 0;
               let sumInsertMs: number = 0;
@@ -927,6 +929,7 @@ export class SyncRunner {
 
                     let overrideExt: string | null = null;
                     let hdrConverted: boolean = false;
+                    let hdrFallbackUsed: boolean = false;
                     if (
                       settings.convertHdrHeicToSdrJpg &&
                       !isVideo &&
@@ -953,6 +956,7 @@ export class SyncRunner {
                         );
                         overrideExt = 'jpg';
                         hdrConverted = true;
+                        hdrFallbackUsed = converted.usedServerFallback;
                       }
                     }
 
@@ -962,7 +966,8 @@ export class SyncRunner {
                       errorMsg: null,
                       cancelled: false,
                       overrideExt: overrideExt,
-                      hdrConverted: hdrConverted
+                      hdrConverted: hdrConverted,
+                      hdrFallbackUsed: hdrFallbackUsed
                     };
                   } catch (err) {
                     if (err instanceof SyncCancelledError) {
@@ -972,7 +977,8 @@ export class SyncRunner {
                         errorMsg: null,
                         cancelled: true,
                         overrideExt: null,
-                        hdrConverted: false
+                        hdrConverted: false,
+                        hdrFallbackUsed: false
                       };
                     }
                     return {
@@ -981,7 +987,8 @@ export class SyncRunner {
                       errorMsg: toErrorMessage(err as Object),
                       cancelled: false,
                       overrideExt: null,
-                      hdrConverted: false
+                      hdrConverted: false,
+                      hdrFallbackUsed: false
                     };
                   }
                 });
@@ -1034,6 +1041,9 @@ export class SyncRunner {
                   batchInserted++;
                   if (outcome.hdrConverted) {
                     batchHdrConverted++;
+                    if (outcome.hdrFallbackUsed) {
+                      batchHdrFallback++;
+                    }
                   }
 
                   if (inserted.addedToAlbumName !== null && inserted.createdAsset !== null) {
@@ -1086,7 +1096,10 @@ export class SyncRunner {
               const avgNet: number = Math.round(sumNetMs / denom);
               const avgVerify: number = Math.round(sumVerifyMs / denom);
               const avgInsert: number = Math.round(sumInsertMs / denom);
-              const hdrNote: string = batchHdrConverted > 0 ? ` · HDR兼容转JPG ${batchHdrConverted} 项` : '';
+              const localConv: number = batchHdrConverted - batchHdrFallback;
+              const hdrNote: string = batchHdrConverted > 0
+                ? ` · HEIC防黑屏转JPG ${batchHdrConverted}项(本地${localConv}/云端兜底${batchHdrFallback})`
+                : '';
               onLog(
                 `✓ 已升序落盘 ${batchInserted} 项（累计 ${pulledCount}）· ` +
                 `均速 ${formatBytes(batchSpeedBps)}/s${hdrNote} · 单项均值: 下载 ${avgNet}ms / 校验 ${avgVerify}ms / 入库 ${avgInsert}ms / 归册 ${batchAlbumMs}ms`
