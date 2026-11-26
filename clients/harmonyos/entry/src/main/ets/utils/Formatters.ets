@@ -62,9 +62,28 @@ export function resolveDisplayAlbumName(albumName: string | null | undefined, de
 export function sanitizeExtension(filename: string, mimeType: string, isVideo: boolean): string {
   const dotIdx: number = filename.lastIndexOf('.');
   if (dotIdx > 0 && dotIdx < filename.length - 1) {
-    const rawExt: string = filename.substring(dotIdx + 1).toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (rawExt.length >= 2 && rawExt.length <= 5) {
-      return rawExt;
+    let rawExt: string = filename.substring(dotIdx + 1).toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (rawExt === 'jpeg' || rawExt === 'jfif') {
+      rawExt = 'jpg';
+    } else if (rawExt === 'heif') {
+      rawExt = 'heic';
+    }
+    if (isVideo) {
+      if (
+        rawExt === 'mp4' || rawExt === 'mov' || rawExt === 'mkv' ||
+        rawExt === 'webm' || rawExt === '3gp' || rawExt === 'ts' ||
+        rawExt === 'avi' || rawExt === 'm4v'
+      ) {
+        return rawExt;
+      }
+    } else {
+      if (
+        rawExt === 'jpg' || rawExt === 'png' || rawExt === 'heic' ||
+        rawExt === 'webp' || rawExt === 'gif' || rawExt === 'bmp' ||
+        rawExt === 'dng' || rawExt === 'raw' || rawExt === 'tif' || rawExt === 'tiff'
+      ) {
+        return rawExt;
+      }
     }
   }
   const lowerMime: string = mimeType.toLowerCase();
@@ -89,12 +108,20 @@ export function sanitizeExtension(filename: string, mimeType: string, isVideo: b
   return 'jpg';
 }
 
+/**
+ * Sanitizes filename stem into a valid HarmonyOS MediaLibrary CreateOptions.title.
+ * HarmonyOS strictly forbids: . .. \ / : * ? " ' ` < > | { } [ ]
+ */
 export function extractBaseTitle(filename: string): string {
   const slashIdx: number = Math.max(filename.lastIndexOf('/'), filename.lastIndexOf('\\'));
   const base: string = slashIdx >= 0 ? filename.substring(slashIdx + 1) : filename;
   const dotIdx: number = base.lastIndexOf('.');
   const rawTitle: string = dotIdx > 0 ? base.substring(0, dotIdx) : base;
-  const cleaned: string = rawTitle.replace(/[\\/:*?"<>|]/g, '_').trim();
+  const cleaned: string = rawTitle
+    .replace(/[\x00-\x1f.\\/:*?"'`<>|{}\[\]]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .trim();
   return cleaned.length > 0 ? cleaned.substring(0, 80) : `immich_${Date.now()}`;
 }
 

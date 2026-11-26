@@ -2,7 +2,7 @@ import { abilityAccessCtrl, bundleManager, common, Permissions } from '@kit.Abil
 import { dataSharePredicates } from '@kit.ArkData';
 import { taskpool } from '@kit.ArkTS';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
-import { fileIo, statfs } from '@kit.CoreFileKit';
+import { fileIo, fileUri, statfs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import {
@@ -394,7 +394,8 @@ export class GalleryRepository {
     const resourceType: photoAccessHelper.ResourceType = isVideo
       ? photoAccessHelper.ResourceType.VIDEO_RESOURCE
       : photoAccessHelper.ResourceType.IMAGE_RESOURCE;
-    assetRequest.addResource(resourceType, downloadedFilePath);
+    const srcUri: string = fileUri.getUriFromPath(downloadedFilePath);
+    assetRequest.addResource(resourceType, srcUri);
     await helper.applyChanges(assetRequest);
 
     const createdAsset: photoAccessHelper.PhotoAsset = assetRequest.getAsset();

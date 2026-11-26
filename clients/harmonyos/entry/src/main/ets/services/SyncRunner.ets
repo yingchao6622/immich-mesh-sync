@@ -25,7 +25,7 @@ import {
   SyncRunState,
   SyncSettings
 } from '../models/SyncModels';
-import { clampInt, formatBytes, toErrorMessage } from '../utils/Formatters';
+import { clampInt, formatBytes, sanitizeExtension, toErrorMessage } from '../utils/Formatters';
 import { CoordinatorApi } from './CoordinatorApi';
 import { GalleryRepository } from './GalleryRepository';
 
@@ -854,7 +854,10 @@ export class SyncRunner {
                 return dlSem.withPermit(async (): Promise<DownloadTaskOutcome> => {
                   try {
                     await this.controller.checkPauseOrCancel();
-                    const tmpPath: string = `${dlDir}/${asset.immich_asset_id}.tmp`;
+                    const isVideo: boolean = asset.media_type.toUpperCase() === 'VIDEO' ||
+                      asset.mime_type.toLowerCase().startsWith('video/');
+                    const fileExt: string = sanitizeExtension(asset.original_filename, asset.mime_type, isVideo);
+                    const tmpPath: string = `${dlDir}/${asset.immich_asset_id}.${fileExt}`;
                     const dl: DownloadedFileResult = await this.withRetry(
                       settings.maxRetries,
                       `下载 ${asset.original_filename}`,
