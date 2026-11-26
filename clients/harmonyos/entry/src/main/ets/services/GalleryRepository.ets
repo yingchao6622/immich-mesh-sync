@@ -92,16 +92,21 @@ export class GalleryRepository {
   }
 
   /**
-   * Builds a map of photo URI -> User Album name so local uploads preserve user albums on Immich.
+   * Collects uri -> albumName mappings for a specific (AlbumType, AlbumSubtype) pair.
    */
-  private async buildUserAlbumMap(helper: photoAccessHelper.PhotoAccessHelper): Promise<Map<string, string>> {
-    const uriToAlbum: Map<string, string> = new Map<string, string>();
+  private async collectAlbumsByType(
+    helper: photoAccessHelper.PhotoAccessHelper,
+    albumType: photoAccessHelper.AlbumType,
+    albumSubtype: photoAccessHelper.AlbumSubtype,
+    uriToAlbum: Map<string, string>
+  ): Promise<number> {
+    let albumCount: number = 0;
     const albumPredicates: dataSharePredicates.DataSharePredicates = new dataSharePredicates.DataSharePredicates();
     let albumFetchResult: photoAccessHelper.FetchResult<photoAccessHelper.Album> | null = null;
     try {
       albumFetchResult = await helper.getAlbums(
-        photoAccessHelper.AlbumType.USER,
-        photoAccessHelper.AlbumSubtype.USER_GENERIC,
+        albumType,
+        albumSubtype,
         { fetchColumns: [], predicates: albumPredicates }
       );
       const albums: photoAccessHelper.Album[] = await albumFetchResult.getAllObjects();
@@ -111,6 +116,7 @@ export class GalleryRepository {
         if (albumName.length === 0) {
           continue;
         }
+        albumCount++;
         let assetResult: photoAccessHelper.FetchResult<photoAccessHelper.PhotoAsset> | null = null;
         try {
           const itemPred: dataSharePredicates.DataSharePredicates = new dataSharePredicates.DataSharePredicates();
@@ -137,13 +143,65 @@ export class GalleryRepository {
         }
       }
     } catch (_) {
-      // ignore if user albums cannot be enumerated
+      // ignore if album type is unavailable on this API level
     } finally {
       if (albumFetchResult !== null) {
         albumFetchResult.close();
       }
     }
+    return albumCount;
+  }
+
+  /**
+   * Builds a map of photo URI -> Album name covering:
+   * 1. USER albums (user-created albums)
+   * 2. SOURCE albums (API 23+ HarmonyOS 6.1/7 app source albums: Camera, Screenshots, WeChat, QQ, Douyin, etc.)
+   * 3. SOURCE_GENERIC_FROM_FILE_MANAGER (API 26+)
+   */
+  private async buildAlbumMap(helper: photoAccessHelper.PhotoAccessHelper): Promise<Map<string, string>> {
+    const uriToAlbum: Map<string, string> = new Map<string, string>();
+    // 1. Custom user albums take highest priority
+    await this.collectAlbumsByType(
+      helper,
+      photoAccessHelper.AlbumType.USER,
+      photoAccessHelper.AlbumSubtype.USER_GENERIC,
+      uriToAlbum
+    );
+    // 2. App/System source albums (AlbumType.SOURCE = 2048, AlbumSubtype.SOURCE_GENERIC = 2049 on API 23+)
+    await this.collectAlbumsByType(
+      helper,
+      2048 as photoAccessHelper.AlbumType,
+      2049 as photoAccessHelper.AlbumSubtype,
+      uriToAlbum
+    );
+    // 3. File-manager source albums (AlbumSubtype.SOURCE_GENERIC_FROM_FILE_MANAGER = 2050 on API 26+)
+    await this.collectAlbumsByType(
+      helper,
+      2048 as photoAccessHelper.AlbumType,
+      2050 as photoAccessHelper.AlbumSubtype,
+      uriToAlbum
+    );
     return uriToAlbum;
+  }
+
+  private inferAlbumFromFilename(displayName: string, isVideo: boolean): string | null {
+    const lower: string = displayName.toLowerCase();
+    if (lower.startsWith('screenshot_') || lower.startsWith('screenshot-') || lower.includes('截屏')) {
+      return '截屏';
+    }
+    if (lower.startsWith('svid_') || lower.startsWith('screenrecord')) {
+      return '屏幕录制';
+    }
+    if (lower.startsWith('mmexport') || lower.startsWith('wx_camera_') || lower.startsWith('micromsg')) {
+      return '微信';
+    }
+    if (lower.startsWith('qq_') || lower.includes('mqq')) {
+      return 'QQ';
+    }
+    if (lower.startsWith('img_') || lower.startsWith('vid_') || lower.startsWith('pxl_')) {
+      return isVideo ? '视频' : '相机';
+    }
+    return isVideo ? '视频' : null;
   }
 
   /**
@@ -151,7 +209,7 @@ export class GalleryRepository {
    */
   async scanAllMedia(): Promise<LocalMediaItem[]> {
     const helper: photoAccessHelper.PhotoAccessHelper = this.getHelper();
-    const uriToAlbum: Map<string, string> = await this.buildUserAlbumMap(helper);
+    const uriToAlbum: Map<string, string> = await this.buildAlbumMap(helper);
 
     const predicates: dataSharePredicates.DataSharePredicates = new dataSharePredicates.DataSharePredicates();
     const fetchOptions: photoAccessHelper.FetchOptions = {
@@ -198,7 +256,8 @@ export class GalleryRepository {
 
         const modSec: number = normalizeEpochSeconds(rawMod > 0 ? rawMod : rawAdded);
         const takenSec: number = normalizeEpochSeconds(rawTaken > 0 ? rawTaken : (rawMod > 0 ? rawMod : rawAdded));
-        const albumName: string | null = uriToAlbum.has(uri) ? (uriToAlbum.get(uri) || null) : null;
+        const mappedAlbum: string | null = uriToAlbum.has(uri) ? (uriToAlbum.get(uri) || null) : null;
+        const albumName: string | null = mappedAlbum !== null ? mappedAlbum : this.inferAlbumFromFilename(displayName, isVideo);
 
         items.push(
           new LocalMediaItem(
@@ -363,6 +422,9 @@ export class GalleryRepository {
       return null;
     }
     try {
+      if (sizePx <= 400) {
+        return await asset.getThumbnail();
+      }
       const sz: image.Size = { width: sizePx, height: sizePx };
       return await asset.getThumbnail(sz);
     } catch (_) {

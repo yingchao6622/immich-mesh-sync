@@ -69,16 +69,10 @@ export class ThumbnailCache {
     }
   }
 
-  private async decodeBytes(buf: ArrayBuffer, isPreview: boolean): Promise<image.PixelMap | null> {
+  private async decodeBytes(buf: ArrayBuffer): Promise<image.PixelMap | null> {
     let source: image.ImageSource | null = null;
     try {
       source = image.createImageSource(buf);
-      if (!isPreview) {
-        const opts: image.DecodingOptions = {
-          desiredSize: { width: 256, height: 256 }
-        };
-        return await source.createPixelMap(opts);
-      }
       return await source.createPixelMap();
     } catch (_) {
       return null;
@@ -128,7 +122,6 @@ export class ThumbnailCache {
 
   private async loadRemoteInternal(assetId: string, cleanSize: string, key: string): Promise<image.PixelMap | null> {
     const path: string = this.diskPath(assetId, cleanSize);
-    const isPreview: boolean = cleanSize === 'preview';
 
     // 1. Try disk cache first
     try {
@@ -139,7 +132,7 @@ export class ThumbnailCache {
           try {
             const buf: ArrayBuffer = new ArrayBuffer(stat.size);
             fileIo.readSync(f.fd, buf);
-            const pm: image.PixelMap | null = await this.decodeBytes(buf, isPreview);
+            const pm: image.PixelMap | null = await this.decodeBytes(buf);
             if (pm !== null) {
               this.putMemory(key, pm);
               return pm;
@@ -173,7 +166,7 @@ export class ThumbnailCache {
       // ignore disk cache write failure
     }
 
-    const pm: image.PixelMap | null = await this.decodeBytes(bytes, isPreview);
+    const pm: image.PixelMap | null = await this.decodeBytes(bytes);
     if (pm !== null) {
       this.putMemory(key, pm);
     }
