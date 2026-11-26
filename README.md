@@ -1,8 +1,8 @@
 # immich-mesh-sync
 
-**中文 | [English](README.en.md)**
+**中文 | [English](README.en.md) | [Roadmap 路线图](ROADMAP.md)**
 
-基于已有 **Immich** 服务端构建的跨平台（**Android / iOS / HarmonyOS 7**）全量镜像相册同步系统，面向 **10 万+ 照片与视频资产**设计。
+基于已有 **Immich** 服务端构建的跨平台（**Android / HarmonyOS 5·6·7 / iOS**）全量镜像相册同步系统，面向 **10 万+ 照片与视频资产**设计。
 
 ## 目录
 
@@ -15,9 +15,10 @@
   - [3. 使用 Cargo 本地运行](#3-使用-cargo-本地运行)
   - [4. 健康检查与初始化已有 Immich 图库](#4-健康检查与初始化已有-immich-图库)
   - [5. 运行 Android 客户端](#5-运行-android-客户端)
+  - [6. 运行 HarmonyOS 5/6/7 客户端](#6-运行-harmonyos-567-客户端)
 - [环境变量说明](#环境变量说明)
 - [测试与检查](#测试与检查)
-- [详细文档](#详细文档)
+- [路线图与详细文档](#路线图与详细文档)
 
 ---
 
@@ -26,13 +27,13 @@
 - **以 Immich 为唯一事实源**：复用现有 Immich 负责原图存储、SHA-1 去重、缩略图、转码、搜索与 Web 端管理。
 - **轻量协调服务（`server/`，Rust + Axum + SQLite WAL）**：与 Immich 并行部署的服务端大脑：
   - 维护全局资产状态（`ACTIVE`、`ARCHIVED_RETENTION`、`DELETED_PERMANENT`）与逐设备本地映射（`(device_id, local_id) <-> immich_asset_id`）。
-  - 支持 Gzip 压缩清单，**10 万级清单 Diff 亚秒级完成**。
+  - 支持 Gzip 压缩清单与 64 MB 超大图库清单体，**10 万级清单 Diff 亚秒级完成**。
   - **非破坏性删除留存 + 删除熔断**：手机本地删图不会物理删除原图，而是归档到 Immich 留存相册（默认 `本地已删-待复核`）；单次删除超过绝对值或比例阈值（默认 `> 50` 张或 `> 5%`）或空清单时强制触发熔断确认；在 Immich Web 取消归档后自动恢复为 `ACTIVE`。
-  - **兼容新旧版 Immich API**：自动探测服务器版本，v1.132+ / v2+ 使用 `visibility: "archive"`，旧版自动回退 `isArchived: true`。
-  - **规范拍摄时间与 EXIF 策略**：统一解析 `canonical_taken_at`（支持 EXIF、文件名时间、视频 8 小时时区偏移校准），按需为无 EXIF 的 JPEG 无损注入 APP1/EXIF 头（`?patch_exif=true`），并通过 `hash_aliases` 双哈希机制防止二次回传死循环。
+  - **兼容新旧版 Immich API**：自动探测服务器版本，完整兼容 Immich v1 / v2 / v3.4+。
+  - **规范拍摄时间与魔数级无损 EXIF 注入**：统一解析 `canonical_taken_at`（支持 EXIF、文件名时间、视频 8 小时时区偏移校准），按文件真实字节魔数无损注入 JPEG `APP1` / PNG `eXIf` 头（`?patch_exif=true`）并保留原始时区偏移，配合 `hash_aliases` 双哈希防止二次回传死循环。
   - **严格升序全量拉取**：按 `(canonical_taken_at ASC, immich_asset_id ASC)` 顺序落盘，保持各端相册时间线一致，且自动补拉晚上传的历史旧照与从留存区恢复的照片。
   - **恒定内存流式传输**：服务端上传与下载均采用流式读写，支持数 GB 4K 视频。
-- **原生薄壳客户端（`clients/`）**：前台手动触发、零复杂本地状态机。
+- **原生薄壳客户端（`clients/`）**：Android（Jetpack Compose）与纯血鸿蒙 HarmonyOS 5/6/7（ArkTS + ArkUI + `rcp` Keep-Alive + `TaskPool`）均已实现 4 标签可视化预览、按相册勾选拉取与高吞吐真机验证。
 
 ---
 
@@ -40,10 +41,10 @@
 
 | 模块 | 路径 | 技术栈 | 状态 |
 | --- | --- | --- | --- |
-| 协调服务端（M1） | [`server/`](server/) | Rust 2024 + Axum + SQLite WAL | ✅ 已完成并通过 x86_64 与 ARM64 测试 |
-| Android 客户端（M2） | [`clients/android/`](clients/android/) | Kotlin + Jetpack Compose + `MediaStore` + OkHttp | ✅ 已实现核心同步链路（需 Android Studio 编译） |
-| iOS 客户端（M3） | [`clients/ios/`](clients/ios/) | Swift + SwiftUI + `PhotoKit` | 🚧 设计规划中（见目录 README） |
-| HarmonyOS 7 客户端（M3） | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` | 🚧 设计规划中（见目录 README） |
+| 协调服务端（M1） | [`server/`](server/) | Rust 2024 + Axum + SQLite WAL | ✅ 已完成并通过 x86_64 与 ARM64 实测（GHCR 多架构镜像） |
+| Android 客户端（M2） | [`clients/android/`](clients/android/) | Kotlin + Jetpack Compose + `MediaStore` + OkHttp | ✅ 已完成并真机实测通过（Release 自动签名 APK） |
+| HarmonyOS 5/6/7 客户端（M3a） | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` + `rcp` + `TaskPool` | ✅ 已完成并真机实测通过（Release 自动签名 HAP） |
+| iOS 客户端（M3b） | [`clients/ios/`](clients/ios/) | Swift + SwiftUI + `PhotoKit` | 🚧 规划中（见 [`ROADMAP.md`](ROADMAP.md)） |
 
 ---
 
@@ -53,6 +54,7 @@
 immich-mesh-sync/
 ├── README.md                 # 中文文档（当前文件）
 ├── README.en.md              # English Documentation
+├── ROADMAP.md                # 项目路线图 / Project Roadmap
 ├── .env.example              # 环境变量配置模板
 ├── docker-compose.yml        # Docker Compose 部署配置
 ├── docs/
@@ -63,15 +65,15 @@ immich-mesh-sync/
 │   ├── Dockerfile
 │   ├── src/
 │   │   ├── api/              # HTTP 路由、Bearer 鉴权、Gzip 解压、流式上传/下载
-│   │   ├── exifnorm/         # EXIF 解析、文件名时间提取、8h 视频校准、无损 JPEG EXIF 注入
-│   │   ├── immich/           # Immich REST 客户端（含版本自适应）
+│   │   ├── exifnorm/         # EXIF 解析、文件名时间提取、8h 视频校准、无损 JPEG/PNG EXIF 注入
+│   │   ├── immich/           # Immich REST 客户端（含 v1/v2/v3 版本自适应）
 │   │   ├── store/            # SQLite WAL 存储与 schema.sql
 │   │   └── syncengine/       # 10 万级清单 Diff、熔断、查重、拉取与留存对账
 │   └── tests/                # Mock Immich 端到端集成测试 & 10 万级性能测试
 └── clients/
-    ├── android/              # Android 原生薄壳客户端
-    ├── ios/                  # iOS 原生薄壳说明（M3）
-    └── harmonyos/            # HarmonyOS 7 原生薄壳说明（M3）
+    ├── android/              # Android 原生客户端（M2）
+    ├── harmonyos/            # 纯血鸿蒙 HarmonyOS 5/6/7 原生客户端（M3a）
+    └── ios/                  # iOS 原生客户端规划（M3b）
 ```
 
 ---
@@ -130,9 +132,17 @@ curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
 
 ### 5. 运行 Android 客户端
 
-- **方式 A（推荐，免安装 Android Studio）**：每次推送到 `main`（或手动触发）都会通过 GitHub Actions（[`.github/workflows/android-build.yml`](.github/workflows/android-build.yml)）自动构建 `immich-mesh-sync-android-debug.apk`，直接在仓库 **Actions** 页面下载 Artifacts 中的 APK 安装到手机即可。
+- **方式 A（推荐，直接下载正式签名 APK）**：从仓库 **Releases** 页面下载正式签名版 `immich-mesh-sync-android-release.apk` 直接安装（由 [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) 自动构建并挂载，支持后续无缝覆盖升级）。
 - **方式 B（本地编译）**：用 **Android Studio** 打开 [`clients/android`](clients/android/)，USB 连接 Android 真机直接运行（或在 `clients/android` 下执行 `./gradlew assembleDebug`）。
-- 首次打开后，填写 `Coordinator 地址`（如 `http://192.168.x.x:8090`）、`SYNC_TOKEN` 和 `设备名称`，点击 **申请相册权限** 后点击 **一键同步**。
+- 首次打开后，填写 `Coordinator 地址`（如 `http://192.168.x.x:8090`）、`SYNC_TOKEN` 和 `设备名称`，授予相册与「所有文件访问权限」后点击 **预览同步** 或 **一键同步**。
+
+### 6. 运行 HarmonyOS 5/6/7 客户端
+
+- **方式 A（推荐，从 Releases 下载签名 HAP）**：从仓库 **Releases** 页面下载 `immich-mesh-sync-harmonyos-signed.hap`（由 [`.github/workflows/harmonyos-build.yml`](.github/workflows/harmonyos-build.yml) 基于华为官方 Command Line Tools 自动编译签名），通过 `hdc` 安装至真机：
+  ```bash
+  hdc install -r immich-mesh-sync-harmonyos-signed.hap
+  ```
+- **方式 B（自签名 / 二次开发）**：参考 [`clients/harmonyos/README.md`](clients/harmonyos/README.md) 配置你自己的 AGC Profile / Secrets 或使用 DevEco Studio 打开 [`clients/harmonyos`](clients/harmonyos/) 编译。
 
 ---
 
@@ -166,11 +176,12 @@ cargo clippy --all-targets
 
 ---
 
-## 详细文档
+## 路线图与详细文档
 
+- [项目路线图 (`ROADMAP.md`)](ROADMAP.md)
 - [English README (`README.en.md`)](README.en.md)
 - [同步协议规范 (`docs/protocol.md`)](docs/protocol.md)
 - [EXIF 与拍摄时间规范化策略 (`docs/exif-strategy.md`)](docs/exif-strategy.md)
 - [Android 客户端说明 (`clients/android/README.md`)](clients/android/README.md)
+- [HarmonyOS 5/6/7 客户端说明 (`clients/harmonyos/README.md`)](clients/harmonyos/README.md)
 - [iOS 客户端规划 (`clients/ios/README.md`)](clients/ios/README.md)
-- [HarmonyOS 7 客户端规划 (`clients/harmonyos/README.md`)](clients/harmonyos/README.md)

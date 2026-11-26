@@ -210,7 +210,7 @@ jobs:
 
       - name: Generate SHA256 checksums
         run: |
-          (cd dist && sha256sum *.hap > SHA256SUMS.txt)
+          (cd dist && sha256sum *.hap > SHA256SUMS-harmonyos.txt)
           ls -lh dist/
 
       - name: Upload HAP artifact

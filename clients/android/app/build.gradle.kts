@@ -13,8 +13,8 @@ android {
         applicationId = "com.immichmeshsync.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.6.2"
+        versionCode = 10
+        versionName = "0.7.0"
     }
 
     val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")

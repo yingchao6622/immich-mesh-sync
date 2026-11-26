@@ -1,8 +1,8 @@
 # immich-mesh-sync
 
-**[中文](README.md) | English**
+**[中文](README.md) | English | [Roadmap](ROADMAP.md)**
 
-Cross-platform (**Android / iOS / HarmonyOS 7**) full-mirror photo & video sync system designed for **100k+ media assets**, built on top of an existing **Immich** server.
+Cross-platform (**Android / HarmonyOS 5·6·7 / iOS**) full-mirror photo & video sync system designed for **100k+ media assets**, built on top of an existing **Immich** server.
 
 ## Table of Contents
 
@@ -15,9 +15,10 @@ Cross-platform (**Android / iOS / HarmonyOS 7**) full-mirror photo & video sync 
   - [3. Run locally with Cargo](#3-run-locally-with-cargo)
   - [4. Health check & bootstrap existing Immich library](#4-health-check--bootstrap-existing-immich-library)
   - [5. Run the Android client](#5-run-the-android-client)
+  - [6. Run the HarmonyOS 5/6/7 client](#6-run-the-harmonyos-567-client)
 - [Environment Variables](#environment-variables)
 - [Testing & Verification](#testing--verification)
-- [Documentation](#documentation)
+- [Roadmap & Documentation](#roadmap--documentation)
 
 ---
 
@@ -26,13 +27,13 @@ Cross-platform (**Android / iOS / HarmonyOS 7**) full-mirror photo & video sync 
 - **Immich as the Single Source of Truth**: Reuses your existing Immich deployment for original media storage, SHA-1 deduplication, thumbnails, transcoding, search, and Web UI review.
 - **Lightweight Coordinator (`server/`, Rust + Axum + SQLite WAL)**: Companion server-side brain running alongside Immich:
   - Tracks global asset lifecycle (`ACTIVE`, `ARCHIVED_RETENTION`, `DELETED_PERMANENT`) and per-device mappings (`(device_id, local_id) <-> immich_asset_id`).
-  - Supports Gzip-compressed manifests and completes **100k-asset manifest diffs in under 1 second**.
+  - Supports Gzip-compressed manifests up to 64 MB and completes **100k-asset manifest diffs in under 1 second**.
   - **Non-Destructive Retention + Deletion Circuit Breaker**: Local deletions on a phone never hard-delete originals; assets are archived into a dedicated Immich retention album (default `本地已删-待复核`). Exceeding the safety threshold (`> 50` items or `> 5%`, or an empty manifest) forces explicit user confirmation. Unarchiving in Immich Web UI automatically restores assets back to `ACTIVE`.
-  - **Immich Version Auto-Adaptation**: Automatically detects server version — uses `visibility: "archive"` on Immich v1.132+ / v2+, and falls back to `isArchived: true` on legacy versions.
-  - **Canonical Capture Time & EXIF Normalization**: Resolves `canonical_taken_at` from valid EXIF, filename timestamps, and 8-hour video UTC-shift calibration; supports on-demand lossless APP1/EXIF injection for non-EXIF JPEGs (`?patch_exif=true`) with `hash_aliases` double-hash tracking to prevent re-upload loops.
+  - **Immich Version Auto-Adaptation**: Automatically detects server version — fully tested against Immich v1 / v2 / v3.4+.
+  - **Canonical Capture Time & Magic-Byte Lossless EXIF Injection**: Resolves `canonical_taken_at` from valid EXIF, filename timestamps, and 8-hour video UTC-shift calibration; sniffs real file magic bytes to inject lossless JPEG `APP1` / PNG `eXIf` headers (`?patch_exif=true`) while preserving original timezone offsets, paired with `hash_aliases` double-hash tracking to prevent re-upload loops.
   - **Strictly Ordered Ascending Pulls**: Pulls missing `ACTIVE` assets ordered by `(canonical_taken_at ASC, immich_asset_id ASC)` for consistent gallery timelines across devices, automatically catching older backdated uploads and restored assets.
   - **Constant-Memory Streaming**: Streams uploads and downloads end-to-end to handle multi-GB 4K videos safely.
-- **Native Thin Shells (`clients/`)**: Foreground manual-trigger apps with zero complex local state machines.
+- **Native Clients (`clients/`)**: Both Android (Jetpack Compose) and Pure HarmonyOS 5/6/7 (ArkTS + ArkUI + `rcp` Keep-Alive + `TaskPool`) ship with 4-tab visual previews, selective album sync, and real-device verification.
 
 ---
 
@@ -40,10 +41,10 @@ Cross-platform (**Android / iOS / HarmonyOS 7**) full-mirror photo & video sync 
 
 | Component | Path | Tech Stack | Status |
 | --- | --- | --- | --- |
-| Coordinator Server (M1) | [`server/`](server/) | Rust 2024 + Axum + SQLite WAL | ✅ Implemented & tested on x86_64 and ARM64 |
-| Android Client (M2) | [`clients/android/`](clients/android/) | Kotlin + Jetpack Compose + `MediaStore` + OkHttp | ✅ Core sync flow implemented (open in Android Studio) |
-| iOS Client (M3) | [`clients/ios/`](clients/ios/) | Swift + SwiftUI + `PhotoKit` | 🚧 Planned (see client README) |
-| HarmonyOS 7 Client (M3) | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` | 🚧 Planned (see client README) |
+| Coordinator Server (M1) | [`server/`](server/) | Rust 2024 + Axum + SQLite WAL | ✅ Implemented & verified on x86_64 and ARM64 (GHCR multi-arch) |
+| Android Client (M2) | [`clients/android/`](clients/android/) | Kotlin + Jetpack Compose + `MediaStore` + OkHttp | ✅ Implemented & verified on device (signed Release APK CI) |
+| HarmonyOS 5/6/7 Client (M3a) | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` + `rcp` + `TaskPool` | ✅ Implemented & verified on HarmonyOS 7 device (signed HAP CI) |
+| iOS Client (M3b) | [`clients/ios/`](clients/ios/) | Swift + SwiftUI + `PhotoKit` | 🚧 Planned (see [`ROADMAP.md`](ROADMAP.md)) |
 
 ---
 
@@ -53,6 +54,7 @@ Cross-platform (**Android / iOS / HarmonyOS 7**) full-mirror photo & video sync 
 immich-mesh-sync/
 ├── README.md                 # 中文文档
 ├── README.en.md              # English Documentation (this file)
+├── ROADMAP.md                # Project Roadmap / 项目路线图
 ├── .env.example              # Environment variable template
 ├── docker-compose.yml        # Docker Compose deployment
 ├── docs/
@@ -63,15 +65,15 @@ immich-mesh-sync/
 │   ├── Dockerfile
 │   ├── src/
 │   │   ├── api/              # HTTP routes, Bearer auth, Gzip decompression, streaming I/O
-│   │   ├── exifnorm/         # EXIF parsing, filename timestamps, 8h video fix, lossless JPEG EXIF patch
-│   │   ├── immich/           # Immich REST client with automatic version adaptation
+│   │   ├── exifnorm/         # EXIF parsing, filename timestamps, 8h video fix, lossless JPEG/PNG EXIF patch
+│   │   ├── immich/           # Immich REST client with v1/v2/v3 version adaptation
 │   │   ├── store/            # SQLite WAL persistence & schema.sql
 │   │   └── syncengine/       # 100k diff, circuit breaker, hash dedup, pull & retention reconciliation
 │   └── tests/                # Mock-Immich E2E integration & 100k performance tests
 └── clients/
-    ├── android/              # Android native thin shell
-    ├── ios/                  # iOS native thin shell plan (M3)
-    └── harmonyos/            # HarmonyOS 7 native thin shell plan (M3)
+    ├── android/              # Android native client (M2)
+    ├── harmonyos/            # Pure HarmonyOS 5/6/7 native client (M3a)
+    └── ios/                  # iOS native client plan (M3b)
 ```
 
 ---
@@ -130,9 +132,17 @@ curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
 
 ### 5. Run the Android client
 
-- **Option A (Recommended, no Android Studio required)**: GitHub Actions ([`.github/workflows/android-build.yml`](.github/workflows/android-build.yml)) automatically builds `immich-mesh-sync-android-debug.apk` on pushes to `main`, releases, or manual runs (`workflow_dispatch`). Download the APK from the **Actions** tab and install it directly on your phone.
+- **Option A (Recommended, signed Release APK)**: Download `immich-mesh-sync-android-release.apk` from the **Releases** page (built & signed automatically by [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) for seamless in-place upgrades).
 - **Option B (Local build)**: Open [`clients/android`](clients/android/) in **Android Studio** and run over USB, or run `./gradlew assembleDebug` in `clients/android`.
-- Launch the app, enter `Coordinator URL` (e.g. `http://192.168.x.x:8090`), `SYNC_TOKEN`, and `Device Name`, grant gallery permissions, and tap **一键同步**.
+- Launch the app, enter `Coordinator URL` (e.g. `http://192.168.x.x:8090`), `SYNC_TOKEN`, and `Device Name`, grant gallery & All Files Access permissions, and tap **Preview** or **Sync**.
+
+### 6. Run the HarmonyOS 5/6/7 client
+
+- **Option A (Recommended, signed HAP from Releases)**: Download `immich-mesh-sync-harmonyos-signed.hap` from **Releases** (built & signed by [`.github/workflows/harmonyos-build.yml`](.github/workflows/harmonyos-build.yml) using Huawei's official Command Line Tools) and install via `hdc`:
+  ```bash
+  hdc install -r immich-mesh-sync-harmonyos-signed.hap
+  ```
+- **Option B (Self-sign / Development)**: Follow [`clients/harmonyos/README.md`](clients/harmonyos/README.md) to configure your own AGC Profile & GitHub Secrets, or open [`clients/harmonyos`](clients/harmonyos/) in DevEco Studio.
 
 ---
 
@@ -166,11 +176,12 @@ cargo clippy --all-targets
 
 ---
 
-## Documentation
+## Roadmap & Documentation
 
+- [Project Roadmap (`ROADMAP.md`)](ROADMAP.md)
 - [中文文档 (`README.md`)](README.md)
 - [Sync Protocol Specification (`docs/protocol.md`)](docs/protocol.md)
 - [EXIF & Timestamp Normalization Strategy (`docs/exif-strategy.md`)](docs/exif-strategy.md)
 - [Android Client Guide (`clients/android/README.md`)](clients/android/README.md)
+- [HarmonyOS 5/6/7 Client Guide (`clients/harmonyos/README.md`)](clients/harmonyos/README.md)
 - [iOS Client Plan (`clients/ios/README.md`)](clients/ios/README.md)
-- [HarmonyOS 7 Client Plan (`clients/harmonyos/README.md`)](clients/harmonyos/README.md)
