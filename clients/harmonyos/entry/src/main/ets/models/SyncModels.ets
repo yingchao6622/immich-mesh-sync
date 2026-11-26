@@ -29,6 +29,7 @@ export interface BootstrapResponse {
   imported_or_updated: number;
   active_count: number;
   archived_count: number;
+  pruned_count?: number;
 }
 
 export interface RegisterDeviceRequest {
@@ -110,6 +111,7 @@ export interface ConfirmDeletesResponse {
 export interface HashCheckItemDto {
   local_id: string;
   sha1: string;
+  payload_sha1?: string;
   file_size: number;
   modified_at: number;
 }
@@ -345,6 +347,8 @@ export class SyncOptions {
   enableArchiveDeletes: boolean = true;
   /** null = pull all cloud albums; non-null = pull only selected album keys (ALBUM_UNASSIGNED_KEY for null). */
   selectedPullAlbumKeys: string[] | null = null;
+  /** null = upload all local albums; non-null = upload only selected local album keys. */
+  selectedUploadAlbumKeys: string[] | null = null;
 
   clone(): SyncOptions {
     const c: SyncOptions = new SyncOptions();
@@ -352,6 +356,7 @@ export class SyncOptions {
     c.enablePull = this.enablePull;
     c.enableArchiveDeletes = this.enableArchiveDeletes;
     c.selectedPullAlbumKeys = this.selectedPullAlbumKeys !== null ? this.selectedPullAlbumKeys.slice() : null;
+    c.selectedUploadAlbumKeys = this.selectedUploadAlbumKeys !== null ? this.selectedUploadAlbumKeys.slice() : null;
     return c;
   }
 }

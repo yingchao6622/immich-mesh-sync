@@ -39,6 +39,8 @@ data class SyncOptions(
     val enableArchiveDeletes: Boolean = true,
     /** null = pull all cloud albums; non-null = pull only selected album names (null element = unassigned). */
     val selectedPullAlbums: Set<String?>? = null,
+    /** null = upload all local albums; non-null = upload only selected local bucket names (null element = unassigned). */
+    val selectedUploadAlbums: Set<String?>? = null,
 )
 
 data class LocalAlbumSummary(
@@ -387,13 +389,24 @@ class SyncRunner(
                 onLog("ℹ️ 提示：有 ${plan.manifest.pendingLocalCleanup.size} 张本机照片已在其他设备移入留存区")
             }
 
-            // 2. Multi-threaded SHA-1 + dedup link + high-concurrency two-lane upload
+            // 2. Multi-threaded SHA-1 (+ EXIF-stripped payload SHA-1) + dedup link + two-lane upload
             if (options.enableUpload && plan.uploadCandidates.isNotEmpty()) {
-                val needHash = plan.uploadCandidates
+                val selectedUploadSet = options.selectedUploadAlbums
+                val needHash = if (selectedUploadSet == null) {
+                    plan.uploadCandidates
+                } else {
+                    plan.uploadCandidates.filter { item ->
+                        val key = item.bucketName?.trim()?.ifEmpty { null }
+                        key in selectedUploadSet
+                    }
+                }
+                if (needHash.isEmpty()) {
+                    onLog("⏭️ 未勾选任何本机待上传相册，跳过上传阶段")
+                } else {
                 val hashTotal = needHash.size
                 val hashedDone = AtomicInteger(0)
                 val hashSem = Semaphore(settings.hashConcurrency.coerceIn(2, 12))
-                onLog("⚡ 使用 ${settings.hashConcurrency} 线程计算 ${hashTotal} 项流式 SHA-1 并查重...")
+                onLog("⚡ 使用 ${settings.hashConcurrency} 线程计算 ${hashTotal} 项流式 SHA-1（含去 EXIF 图像流指纹）并查重...")
                 updateProgress("多线程计算 SHA-1（${settings.hashConcurrency}线程）", 0, hashTotal)
 
                 val toUpload = mutableListOf<LocalMediaItem>()
@@ -406,7 +419,7 @@ class SyncRunner(
                                 hashSem.withPermit {
                                     gate("多线程计算 SHA-1", hashedDone.get(), hashTotal)
                                     try {
-                                        val sha1 = gallery.computeSha1Hex(item.contentUri)
+                                        val (sha1, payloadSha1) = gallery.computeRawAndPayloadSha1(item)
                                         val done = hashedDone.incrementAndGet()
                                         if (done % 10 == 0 || done == hashTotal) {
                                             updateProgress("多线程计算 SHA-1", done, hashTotal)
@@ -414,6 +427,7 @@ class SyncRunner(
                                         item to HashCheckItemDto(
                                             localId = item.localId,
                                             sha1 = sha1,
+                                            payloadSha1 = payloadSha1,
                                             fileSize = item.fileSize,
                                             modifiedAt = item.modifiedAtSeconds,
                                         )
@@ -526,6 +540,7 @@ class SyncRunner(
                     onLog("✅ 上传阶段完成：成功 ${uploadedCounter.get()}，秒传 ${linkedCounter.get()}")
                 } else {
                     onLog("⚡ 全部 ${linkedCounter.get()} 个新增文件均已秒传关联到 Immich 现有资产")
+                }
                 }
             } else if (!options.enableUpload) {
                 onLog("⏭️ 已按选择跳过上传阶段")

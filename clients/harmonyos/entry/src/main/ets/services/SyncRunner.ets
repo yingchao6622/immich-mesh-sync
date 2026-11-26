@@ -27,7 +27,7 @@ import {
 } from '../models/SyncModels';
 import { clampInt, formatBytes, sanitizeExtension, toErrorMessage } from '../utils/Formatters';
 import { CoordinatorApi } from './CoordinatorApi';
-import { GalleryRepository, HdrHeicConvertResult, PreparedImageResult } from './GalleryRepository';
+import { GalleryRepository, HdrHeicConvertResult, PreparedImageResult, RawAndPayloadSha1 } from './GalleryRepository';
 
 class SyncCancelledError extends Error {
   constructor() {
@@ -517,15 +517,24 @@ export class SyncRunner {
         onLog(`ℹ️ 提示：有 ${plan.manifest.pending_local_cleanup.length} 张本机照片已在其他设备移入留存区`);
       }
 
-      // 2. Concurrent SHA-1 dedup + dual-lane upload
+      // 2. Concurrent SHA-1 (+ EXIF-stripped payload SHA-1) dedup + dual-lane upload
       if (options.enableUpload && plan.uploadCandidates.length > 0) {
-        const needHash: LocalMediaItem[] = plan.uploadCandidates;
+        let needHash: LocalMediaItem[] = plan.uploadCandidates;
+        if (options.selectedUploadAlbumKeys !== null) {
+          const allowedUploadKeys: Set<string> = new Set<string>(options.selectedUploadAlbumKeys);
+          needHash = plan.uploadCandidates.filter((item: LocalMediaItem) => {
+            return allowedUploadKeys.has(albumKeyOf(item.albumName));
+          });
+        }
+        if (needHash.length === 0) {
+          onLog('⏭️ 未勾选任何本机待上传相册，跳过上传阶段');
+        } else {
         const hashTotal: number = needHash.length;
         let hashedDone: number = 0;
         const hashConc: number = clampInt(settings.hashConcurrency, 1, 8);
         const hashSem: AsyncSemaphore = new AsyncSemaphore(hashConc);
 
-        onLog(`⚡ 使用 ${hashConc} 并发计算 ${hashTotal} 项流式 SHA-1 并查重...`);
+        onLog(`⚡ 使用 ${hashConc} 并发计算 ${hashTotal} 项流式 SHA-1（含去 EXIF 图像流指纹）并查重...`);
         emitProgress(`并发计算 SHA-1（${hashConc}路）`, 0, hashTotal);
 
         const toUpload: LocalMediaItem[] = [];
@@ -538,14 +547,16 @@ export class SyncRunner {
             return hashSem.withPermit(async (): Promise<HashResultPair | null> => {
               await gate('并发计算 SHA-1', hashedDone, hashTotal);
               try {
-                const sha1: string = await this.gallery.computeSha1Hex(item.uri);
+                const isImg: boolean = item.mediaType.toUpperCase() === 'IMAGE';
+                const hashes: RawAndPayloadSha1 = await this.gallery.computeRawAndPayloadSha1(item.uri, isImg);
                 hashedDone++;
                 if (hashedDone % 10 === 0 || hashedDone === hashTotal) {
                   emitProgress('并发计算 SHA-1', hashedDone, hashTotal);
                 }
                 const dto: HashCheckItemDto = {
                   local_id: item.localId,
-                  sha1: sha1,
+                  sha1: hashes.rawSha1,
+                  payload_sha1: hashes.payloadSha1 !== null ? hashes.payloadSha1 : undefined,
                   file_size: item.fileSize,
                   modified_at: item.modifiedAtSeconds
                 };
@@ -676,6 +687,7 @@ export class SyncRunner {
           onLog(`✅ 上传阶段完成：成功 ${uploadedCount}，秒传 ${linkedCount}`);
         } else {
           onLog(`⚡ 全部 ${linkedCount} 个新增文件均已秒传关联到 Immich 现有资产`);
+        }
         }
       } else if (!options.enableUpload) {
         onLog('⏭️ 已按选择跳过上传阶段');

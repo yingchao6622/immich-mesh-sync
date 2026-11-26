@@ -69,6 +69,202 @@ function computeSha1Worker(uri: string): string {
   }
 }
 
+export class RawAndPayloadSha1 {
+  rawSha1: string = '';
+  payloadSha1: string | null = null;
+
+  constructor(rawSha1: string, payloadSha1: string | null) {
+    this.rawSha1 = rawSha1;
+    this.payloadSha1 = payloadSha1;
+  }
+}
+
+@Concurrent
+function computeRawAndPayloadSha1Worker(uri: string, includePayload: boolean): string {
+  let file: fileIo.File | null = null;
+  try {
+    file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+    const stat: fileIo.Stat = fileIo.statSync(file.fd);
+    const fileSize: number = stat.size;
+    const mdRaw: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
+    const hexChars: string = '0123456789abcdef';
+
+    const wantPayload: boolean = includePayload && fileSize >= 4 && fileSize <= 60 * 1024 * 1024;
+    let payloadHex: string = '';
+
+    if (wantPayload) {
+      const fullBuf: ArrayBuffer = new ArrayBuffer(fileSize);
+      const bytes: Uint8Array = new Uint8Array(fullBuf);
+      let off: number = 0;
+      const chunkBuf: ArrayBuffer = new ArrayBuffer(512 * 1024);
+      const chunkView: Uint8Array = new Uint8Array(chunkBuf);
+      while (off < fileSize) {
+        const n: number = fileIo.readSync(file.fd, chunkBuf);
+        if (n <= 0) {
+          break;
+        }
+        const take: number = Math.min(n, fileSize - off);
+        bytes.set(chunkView.subarray(0, take), off);
+        off += take;
+      }
+      const data: Uint8Array = off === fileSize ? bytes : bytes.subarray(0, off);
+      mdRaw.updateSync({ data: data });
+
+      // Metadata-stripped payload SHA-1 (byte-identical to Rust server compute_image_payload_sha1)
+      if (data.length >= 4 && data[0] === 0xff && data[1] === 0xd8) {
+        const mdPay: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
+        mdPay.updateSync({ data: new Uint8Array([0x4a, 0x50, 0x45, 0x47, 0x3a]) }); // "JPEG:"
+        let pos: number = 2;
+        let hashedAny: boolean = false;
+        let valid: boolean = true;
+        while (pos < data.length) {
+          if (data[pos] !== 0xff) {
+            valid = false;
+            break;
+          }
+          while (pos < data.length && data[pos] === 0xff) {
+            pos++;
+          }
+          if (pos >= data.length) {
+            break;
+          }
+          const marker: number = data[pos++];
+          if (marker === 0xd9) {
+            mdPay.updateSync({ data: new Uint8Array([0xff, 0xd9]) });
+            hashedAny = true;
+            break;
+          }
+          if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01 || marker === 0x00) {
+            continue;
+          }
+          if (marker === 0xda) {
+            let end: number = data.length;
+            while (end >= pos + 2 && !(data[end - 2] === 0xff && data[end - 1] === 0xd9)) {
+              end--;
+            }
+            if (end < pos + 2) {
+              end = data.length;
+            }
+            mdPay.updateSync({ data: new Uint8Array([0xff, 0xda]) });
+            mdPay.updateSync({ data: data.subarray(pos, end) });
+            hashedAny = true;
+            break;
+          }
+          if (pos + 2 > data.length) {
+            valid = false;
+            break;
+          }
+          const segLen: number = (data[pos] << 8) | data[pos + 1];
+          if (segLen < 2 || pos + segLen > data.length) {
+            valid = false;
+            break;
+          }
+          const isMeta: boolean = (marker >= 0xe0 && marker <= 0xef) || marker === 0xfe;
+          if (!isMeta) {
+            mdPay.updateSync({ data: new Uint8Array([0xff, marker]) });
+            mdPay.updateSync({ data: data.subarray(pos, pos + segLen) });
+            hashedAny = true;
+          }
+          pos += segLen;
+        }
+        if (valid && hashedAny) {
+          const pd: Uint8Array = mdPay.digestSync().data;
+          let pOut: string = '';
+          for (let i: number = 0; i < pd.length; i++) {
+            pOut += hexChars[(pd[i] >> 4) & 0x0f] + hexChars[pd[i] & 0x0f];
+          }
+          payloadHex = pOut;
+        }
+      } else if (
+        data.length >= 24 &&
+        data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47 &&
+        data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a
+      ) {
+        const mdPay: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
+        mdPay.updateSync({ data: new Uint8Array([0x50, 0x4e, 0x47, 0x3a]) }); // "PNG:"
+        let pos: number = 8;
+        let hashedIhdr: boolean = false;
+        let valid: boolean = true;
+        while (pos + 12 <= data.length) {
+          const len: number = ((data[pos] << 24) >>> 0) + (data[pos + 1] << 16) + (data[pos + 2] << 8) + data[pos + 3];
+          const t0: number = data[pos + 4];
+          const t1: number = data[pos + 5];
+          const t2: number = data[pos + 6];
+          const t3: number = data[pos + 7];
+          const dataStart: number = pos + 8;
+          const dataEnd: number = dataStart + len;
+          const nextPos: number = dataEnd + 4;
+          if (nextPos > data.length) {
+            valid = false;
+            break;
+          }
+          const isSkip: boolean =
+            (t0 === 0x65 && t1 === 0x58 && t2 === 0x49 && t3 === 0x66) || // eXIf
+            (t0 === 0x74 && t1 === 0x45 && t2 === 0x58 && t3 === 0x74) || // tEXt
+            (t0 === 0x69 && t1 === 0x54 && t2 === 0x58 && t3 === 0x74) || // iTXt
+            (t0 === 0x7a && t1 === 0x54 && t2 === 0x58 && t3 === 0x74) || // zTXt
+            (t0 === 0x74 && t1 === 0x49 && t2 === 0x4d && t3 === 0x45) || // tIME
+            (t0 === 0x70 && t1 === 0x48 && t2 === 0x59 && t3 === 0x73);   // pHYs
+          if (!isSkip) {
+            if (t0 === 0x49 && t1 === 0x48 && t2 === 0x44 && t3 === 0x52) { // IHDR
+              hashedIhdr = true;
+            }
+            mdPay.updateSync({ data: data.subarray(pos + 4, pos + 8) });
+            if (len > 0) {
+              mdPay.updateSync({ data: data.subarray(dataStart, dataEnd) });
+            }
+          }
+          pos = nextPos;
+          if (t0 === 0x49 && t1 === 0x45 && t2 === 0x4e && t3 === 0x44) { // IEND
+            break;
+          }
+        }
+        if (valid && hashedIhdr) {
+          const pd: Uint8Array = mdPay.digestSync().data;
+          let pOut: string = '';
+          for (let i: number = 0; i < pd.length; i++) {
+            pOut += hexChars[(pd[i] >> 4) & 0x0f] + hexChars[pd[i] & 0x0f];
+          }
+          payloadHex = pOut;
+        }
+      }
+    } else {
+      const chunkSize: number = 512 * 1024;
+      const buf: ArrayBuffer = new ArrayBuffer(chunkSize);
+      const fullView: Uint8Array = new Uint8Array(buf);
+      while (true) {
+        const readLen: number = fileIo.readSync(file.fd, buf);
+        if (readLen <= 0) {
+          break;
+        }
+        const slice: Uint8Array = readLen === chunkSize ? fullView : new Uint8Array(buf, 0, readLen);
+        mdRaw.updateSync({ data: slice });
+      }
+    }
+
+    const digest: cryptoFramework.DataBlob = mdRaw.digestSync();
+    const rawBytes: Uint8Array = digest.data;
+    let rawOut: string = '';
+    for (let i: number = 0; i < rawBytes.length; i++) {
+      const v: number = rawBytes[i];
+      rawOut += hexChars[(v >> 4) & 0x0f] + hexChars[v & 0x0f];
+    }
+    return `OK|${rawOut}|${payloadHex}`;
+  } catch (err) {
+    const e: Error = err as Error;
+    const msg: string = (e !== null && e !== undefined && e.message) ? e.message : String(err);
+    return `ERR|${msg}`;
+  } finally {
+    if (file !== null) {
+      try {
+        fileIo.closeSync(file);
+      } catch (_) {
+        // ignore
+      }
+    }
+  }
+}
+
 export class HdrHeicConvertResult {
   filePath: string = '';
   sha1Hex: string = '';
@@ -640,6 +836,23 @@ export class GalleryRepository {
     const str: string = String(raw);
     if (str.startsWith('OK|')) {
       return str.substring(3);
+    }
+    const reason: string = str.startsWith('ERR|') ? str.substring(4) : str;
+    throw new Error(`SHA-1 failed: ${reason}`);
+  }
+
+  async computeRawAndPayloadSha1(uri: string, includePayload: boolean): Promise<RawAndPayloadSha1> {
+    const raw: Object = await taskpool.execute(computeRawAndPayloadSha1Worker, uri, includePayload);
+    const str: string = String(raw);
+    if (str.startsWith('OK|')) {
+      const rest: string = str.substring(3);
+      const sep: number = rest.indexOf('|');
+      if (sep >= 0) {
+        const rawHex: string = rest.substring(0, sep);
+        const payHex: string = rest.substring(sep + 1);
+        return new RawAndPayloadSha1(rawHex, payHex.length > 0 ? payHex : null);
+      }
+      return new RawAndPayloadSha1(rest, null);
     }
     const reason: string = str.startsWith('ERR|') ? str.substring(4) : str;
     throw new Error(`SHA-1 failed: ${reason}`);

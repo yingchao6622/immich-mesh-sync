@@ -168,6 +168,125 @@ class GalleryRepository(private val context: Context) {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
+    /**
+     * Computes `(rawSha1, payloadSha1)` for dedup checking.
+     * For JPEG/PNG images (<= 60 MB), also computes the metadata-stripped image payload SHA-1
+     * (byte-identical to server `compute_image_payload_sha1`) so EXIF-stripped old copies link
+     * directly to EXIF-repaired cloud originals without duplicate uploads.
+     */
+    fun computeRawAndPayloadSha1(item: LocalMediaItem): Pair<String, String?> {
+        val isCandidateImage = item.mediaType.equals("IMAGE", ignoreCase = true) &&
+            item.fileSize in 4L..(60L * 1024L * 1024L)
+        if (!isCandidateImage) {
+            return computeSha1Hex(item.contentUri) to null
+        }
+
+        val input = resolver.openInputStream(item.contentUri)
+            ?: error("Cannot open ${item.contentUri} for hashing")
+        val bytes = input.use { it.readBytes() }
+        val rawSha1 = MessageDigest.getInstance("SHA-1")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+        val payloadSha1 = computeImagePayloadSha1(bytes)
+        return rawSha1 to payloadSha1
+    }
+
+    private fun computeImagePayloadSha1(bytes: ByteArray): String? {
+        if (bytes.size >= 4 && (bytes[0].toInt() and 0xFF) == 0xFF && (bytes[1].toInt() and 0xFF) == 0xD8) {
+            return computeJpegPayloadSha1(bytes)
+        }
+        if (bytes.size >= 24 &&
+            (bytes[0].toInt() and 0xFF) == 0x89 &&
+            bytes[1].toInt() == 0x50 && bytes[2].toInt() == 0x4E && bytes[3].toInt() == 0x47 &&
+            bytes[4].toInt() == 0x0D && bytes[5].toInt() == 0x0A &&
+            bytes[6].toInt() == 0x1A && bytes[7].toInt() == 0x0A
+        ) {
+            return computePngPayloadSha1(bytes)
+        }
+        return null
+    }
+
+    private fun computeJpegPayloadSha1(bytes: ByteArray): String? {
+        val digest = MessageDigest.getInstance("SHA-1")
+        digest.update("JPEG:".toByteArray(Charsets.US_ASCII))
+        var pos = 2
+        var hashedAny = false
+        val markerBuf = ByteArray(2)
+        markerBuf[0] = 0xFF.toByte()
+
+        while (pos < bytes.size) {
+            if ((bytes[pos].toInt() and 0xFF) != 0xFF) return null
+            while (pos < bytes.size && (bytes[pos].toInt() and 0xFF) == 0xFF) pos++
+            if (pos >= bytes.size) break
+            val marker = bytes[pos].toInt() and 0xFF
+            pos++
+
+            if (marker == 0xD9) {
+                markerBuf[1] = 0xD9.toByte()
+                digest.update(markerBuf)
+                hashedAny = true
+                break
+            }
+            if (marker in 0xD0..0xD7 || marker == 0x01 || marker == 0x00) continue
+            if (marker == 0xDA) {
+                var end = bytes.size
+                while (end >= pos + 2 && !((bytes[end - 2].toInt() and 0xFF) == 0xFF && (bytes[end - 1].toInt() and 0xFF) == 0xD9)) {
+                    end--
+                }
+                if (end < pos + 2) end = bytes.size
+                markerBuf[1] = 0xDA.toByte()
+                digest.update(markerBuf)
+                digest.update(bytes, pos, end - pos)
+                hashedAny = true
+                break
+            }
+            if (pos + 2 > bytes.size) return null
+            val segLen = ((bytes[pos].toInt() and 0xFF) shl 8) or (bytes[pos + 1].toInt() and 0xFF)
+            if (segLen < 2 || pos + segLen > bytes.size) return null
+
+            val isMetadata = (marker in 0xE0..0xEF) || marker == 0xFE
+            if (!isMetadata) {
+                markerBuf[1] = marker.toByte()
+                digest.update(markerBuf)
+                digest.update(bytes, pos, segLen)
+                hashedAny = true
+            }
+            pos += segLen
+        }
+        if (!hashedAny) return null
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun computePngPayloadSha1(bytes: ByteArray): String? {
+        val digest = MessageDigest.getInstance("SHA-1")
+        digest.update("PNG:".toByteArray(Charsets.US_ASCII))
+        var pos = 8
+        var hashedIhdr = false
+        val skipTypes = setOf("eXIf", "tEXt", "iTXt", "zTXt", "tIME", "pHYs")
+
+        while (pos + 12 <= bytes.size) {
+            val len = ((bytes[pos].toInt() and 0xFF) shl 24) or
+                ((bytes[pos + 1].toInt() and 0xFF) shl 16) or
+                ((bytes[pos + 2].toInt() and 0xFF) shl 8) or
+                (bytes[pos + 3].toInt() and 0xFF)
+            if (len < 0) return null
+            val typeStr = String(bytes, pos + 4, 4, Charsets.US_ASCII)
+            val dataStart = pos + 8
+            val nextPos = dataStart.toLong() + len.toLong() + 4L
+            if (nextPos > bytes.size.toLong()) return null
+
+            if (typeStr !in skipTypes) {
+                if (typeStr == "IHDR") hashedIhdr = true
+                digest.update(bytes, pos + 4, 4)
+                digest.update(bytes, dataStart, len)
+            }
+            pos = nextPos.toInt()
+            if (typeStr == "IEND") break
+        }
+        if (!hashedIhdr) return null
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     private fun sanitizeAlbumFolder(raw: String?): String? {
         val cleaned = raw
             ?.trim()

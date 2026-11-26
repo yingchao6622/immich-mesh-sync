@@ -151,6 +151,10 @@ fun VisualPreviewTab(
     val allAlbumKeys = remember(cloudAlbums) { cloudAlbums.map { it.albumName }.toSet() }
     val effectiveSelected = options.selectedPullAlbums ?: allAlbumKeys
 
+    val uploadAlbums = plan.uploadAlbums
+    val allUploadKeys = remember(uploadAlbums) { uploadAlbums.map { it.albumName }.toSet() }
+    val effectiveSelectedUploads = options.selectedUploadAlbums ?: allUploadKeys
+
     BackHandler(enabled = openedAlbum != null) {
         openedAlbum = null
     }
@@ -183,6 +187,17 @@ fun VisualPreviewTab(
             LocalAlbumDetailScreen(
                 album = opened.album,
                 thumbLoader = thumbLoader,
+                isChecked = options.enableUpload && (opened.album.albumName in effectiveSelectedUploads),
+                onToggleChecked = { checked ->
+                    val next = effectiveSelectedUploads.toMutableSet()
+                    if (checked) next.add(opened.album.albumName) else next.remove(opened.album.albumName)
+                    onOptionsChange(
+                        options.copy(
+                            enableUpload = next.isNotEmpty() || options.enableUpload,
+                            selectedUploadAlbums = next,
+                        )
+                    )
+                },
                 onBack = { openedAlbum = null },
                 onItemClick = { item -> lightbox = LightboxTarget.Local(item) },
             )
@@ -210,6 +225,8 @@ fun VisualPreviewTab(
                 options = options,
                 effectiveSelected = effectiveSelected,
                 allAlbumKeys = allAlbumKeys,
+                effectiveSelectedUploads = effectiveSelectedUploads,
+                allUploadKeys = allUploadKeys,
                 isBusy = isBusy,
                 thumbLoader = thumbLoader,
                 onOptionsChange = onOptionsChange,
@@ -238,6 +255,8 @@ private fun AlbumOverviewScreen(
     options: SyncOptions,
     effectiveSelected: Set<String?>,
     allAlbumKeys: Set<String?>,
+    effectiveSelectedUploads: Set<String?>,
+    allUploadKeys: Set<String?>,
     isBusy: Boolean,
     thumbLoader: ThumbnailLoader,
     onOptionsChange: (SyncOptions) -> Unit,
@@ -249,6 +268,13 @@ private fun AlbumOverviewScreen(
 ) {
     val cloudAlbums = plan.manifest.pullSummary.albums
     val deletedCandidates = plan.manifest.deletedCandidates
+    val selectedUploadAlbumCount = plan.uploadAlbums.count { it.albumName in effectiveSelectedUploads }
+    val selectedUploadCount = plan.uploadAlbums
+        .filter { it.albumName in effectiveSelectedUploads }
+        .sumOf { it.count }
+    val selectedUploadBytes = plan.uploadAlbums
+        .filter { it.albumName in effectiveSelectedUploads }
+        .sumOf { it.totalBytes }
     val selectedAlbumCount = cloudAlbums.count { it.albumName in effectiveSelected }
     val selectedPullCount = if (cloudAlbums.isEmpty()) {
         plan.manifest.pullSummary.missingCount
@@ -322,7 +348,7 @@ private fun AlbumOverviewScreen(
                                 onClick = { onOptionsChange(options.copy(enableUpload = !options.enableUpload)) },
                                 label = {
                                     Text(
-                                        "上传 ${plan.uploadCandidates.size}",
+                                        "上传 $selectedUploadCount",
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -399,20 +425,61 @@ private fun AlbumOverviewScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = "本机待上传相册（${plan.uploadAlbums.size} 个 · ${plan.uploadCandidates.size} 项 · ${formatBytes(plan.uploadCandidateBytes)}）",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "本机待上传相册（已选 $selectedUploadAlbumCount / ${plan.uploadAlbums.size} 个）",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = "共 $selectedUploadCount 项 · ${formatBytes(selectedUploadBytes)} · 含去 EXIF 图像流自动去重",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            TextButton(
+                                onClick = {
+                                    onOptionsChange(
+                                        options.copy(
+                                            enableUpload = true,
+                                            selectedUploadAlbums = allUploadKeys,
+                                        )
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) {
+                                Text("全选", style = MaterialTheme.typography.labelMedium)
+                            }
+                            TextButton(
+                                onClick = {
+                                    onOptionsChange(options.copy(selectedUploadAlbums = emptySet()))
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) {
+                                Text("全不选", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
                     }
                 }
 
                 items(plan.uploadAlbums, key = { "local:${it.albumName ?: "__null__"}" }) { alb ->
+                    val isChecked = options.enableUpload && (alb.albumName in effectiveSelectedUploads)
                     LocalAlbumCoverCard(
                         album = alb,
                         thumbLoader = thumbLoader,
-                        enabled = options.enableUpload,
+                        isChecked = isChecked,
+                        onToggleChecked = { checked ->
+                            val next = effectiveSelectedUploads.toMutableSet()
+                            if (checked) next.add(alb.albumName) else next.remove(alb.albumName)
+                            onOptionsChange(
+                                options.copy(
+                                    enableUpload = next.isNotEmpty() || options.enableUpload,
+                                    selectedUploadAlbums = next,
+                                )
+                            )
+                        },
                         onClick = { onOpenLocalAlbum(alb) },
                     )
                 }
@@ -519,7 +586,7 @@ private fun AlbumOverviewScreen(
                     .padding(horizontal = 16.dp, vertical = 10.dp),
             ) {
                 val canStart = !isBusy && (
-                    options.enableUpload ||
+                    (options.enableUpload && (plan.uploadAlbums.isEmpty() || selectedUploadAlbumCount > 0)) ||
                         (options.enablePull && (cloudAlbums.isEmpty() || selectedAlbumCount > 0)) ||
                         options.enableArchiveDeletes
                     )
@@ -533,8 +600,8 @@ private fun AlbumOverviewScreen(
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     val parts = mutableListOf<String>()
-                    if (options.enableUpload && plan.uploadCandidates.isNotEmpty()) {
-                        parts.add("上传 ${plan.uploadCandidates.size}")
+                    if (options.enableUpload && selectedUploadCount > 0) {
+                        parts.add("上传 $selectedUploadCount")
                     }
                     if (options.enablePull && selectedPullCount > 0) {
                         parts.add("拉取 $selectedPullCount · ${formatBytes(selectedPullBytes)}")
@@ -665,7 +732,8 @@ private fun CloudAlbumCoverCard(
 private fun LocalAlbumCoverCard(
     album: LocalAlbumSummary,
     thumbLoader: ThumbnailLoader,
-    enabled: Boolean,
+    isChecked: Boolean,
+    onToggleChecked: (Boolean) -> Unit,
     onClick: () -> Unit,
 ) {
     val displayName = album.albumName?.takeIf { it.isNotBlank() } ?: "未分类"
@@ -714,15 +782,34 @@ private fun LocalAlbumCoverCard(
                         .padding(6.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(
-                            if (enabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                            if (isChecked) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
                             else Color.Black.copy(alpha = 0.55f)
                         )
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = if (enabled) "待上传" else "已跳过",
+                        text = if (isChecked) "待上传" else "已跳过",
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.45f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Checkbox(
+                        checked = isChecked,
+                        onCheckedChange = onToggleChecked,
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = MaterialTheme.colorScheme.primary,
+                            uncheckedColor = Color.White,
+                            checkmarkColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
                     )
                 }
             }
@@ -930,6 +1017,8 @@ private fun CloudAlbumDetailScreen(
 private fun LocalAlbumDetailScreen(
     album: LocalAlbumSummary,
     thumbLoader: ThumbnailLoader,
+    isChecked: Boolean,
+    onToggleChecked: (Boolean) -> Unit,
     onBack: () -> Unit,
     onItemClick: (LocalMediaItem) -> Unit,
 ) {
@@ -959,6 +1048,13 @@ private fun LocalAlbumDetailScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(end = 4.dp),
+                ) {
+                    Text("上传", style = MaterialTheme.typography.labelMedium)
+                    Checkbox(checked = isChecked, onCheckedChange = onToggleChecked)
                 }
             }
         }

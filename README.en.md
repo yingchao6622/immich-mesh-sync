@@ -118,17 +118,30 @@ cd server
 cargo run --release
 ```
 
-### 4. Health check & bootstrap existing Immich library
+### 4. Web Admin Dashboard & bootstrapping existing Immich library
+
+Open **`http://<HOST_IP>:8090/`** in your browser and sign in with your `SYNC_TOKEN` to access the embedded **Web Admin Dashboard** (zero extra containers):
+- Inspect Immich connectivity/version, active/retention/pruned asset counters, metadata-stripped image payload dedup index coverage, and connected devices;
+- One-click **Bootstrap Immich** (automatically prunes merged/deleted ghost records) and **Build Image Payload Dedup Index** (`payload_sha1`) with live progress bar;
+- Review the retention album (`本地已删-待复核`) with thumbnails and high-res lightbox, and restore selected assets back to `ACTIVE` in one click.
+
+Or via CLI:
 
 ```bash
 # Verify coordinator health, Immich connectivity, detected version, and retention album
 curl http://127.0.0.1:8090/api/v1/health \
   -H "Authorization: Bearer $SYNC_TOKEN"
 
-# Import existing Immich library (timeline + archive) into coordinator SQLite
+# Import existing Immich library (timeline + archive) and prune vanished ghost assets
 curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
   -H "Authorization: Bearer $SYNC_TOKEN"
 ```
+
+> **Deduplication guide for existing phones** (if you previously used Immich's official mobile backup across devices or have EXIF-stripped copies on an older Android phone):
+> 1. Turn off auto-backup in the official Immich mobile apps;
+> 2. Run **Administration → Jobs → Duplicate Detection** in Immich Web and merge existing duplicates under **Utilities → Duplicates** (keeping the EXIF-intact originals);
+> 3. Open the Coordinator Web Dashboard (`http://<HOST_IP>:8090/`), click **Bootstrap Immich** (prunes merged ghost IDs), then click **Build Image Payload Dedup Index**;
+> 4. Scan & preview on Android / HarmonyOS (you can now toggle individual local upload albums too): EXIF-stripped copies automatically link via `payload_sha1` without re-uploading.
 
 ### 5. Run the Android client
 

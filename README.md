@@ -118,17 +118,30 @@ cd server
 cargo run --release
 ```
 
-### 4. 健康检查与初始化已有 Immich 图库
+### 4. Web 管理控制台与初始化已有 Immich 图库
+
+启动后直接用浏览器打开 **`http://<宿主机IP>:8090/`**，输入 `.env` 中的 `SYNC_TOKEN` 即可进入内置 **Web 管理控制台**（零额外容器）：
+- 查看 Immich 连通状态、活跃 / 留存 / 已清理资产统计、去 EXIF 图像流索引覆盖率与已接入设备列表；
+- 一键触发 **「引导导入 Immich（含自动清理已合并/删除的幽灵资产）」** 与 **「构建去 EXIF 图像流去重索引（`payload_sha1`）」**；
+- 带缩略图网格与高清灯箱可视化复核 **留存相册（`本地已删-待复核`）**，支持勾选一键恢复回活跃库。
+
+也可以通过命令行触发健康检查与引导导入：
 
 ```bash
 # 健康检查（验证 Immich 连通性、版本探测与留存相册就绪状态）
 curl http://127.0.0.1:8090/api/v1/health \
   -H "Authorization: Bearer $SYNC_TOKEN"
 
-# 扫描已有 Immich 图库（timeline + archive）并写入协调服务 SQLite
+# 扫描已有 Immich 图库（timeline + archive）写入 SQLite，并自动清理已合并/删除的幽灵记录
 curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
   -H "Authorization: Bearer $SYNC_TOKEN"
 ```
+
+> **存量旧机防重复同步指南**（此前在多台手机开过 Immich 官方 App 自动备份，或旧安卓里存有无 EXIF 原图）：
+> 1. 先关闭各台手机上 **Immich 官方 App 的自动备份**（双向镜像统一交给 `immich-mesh-sync`）；
+> 2. 在 Immich Web 的 **管理 → 任务 → 重复项检测** 跑一遍，并在 **实用工具 → 重复项** 合并历史重复图（优先保留带 EXIF 原图）；
+> 3. 打开本服务 Web 控制台（`http://<宿主机IP>:8090/`），依次点击 **「引导导入 Immich（含清理幽灵）」** 与 **「构建图像流去重索引」**；
+> 4. 再用 Android / HarmonyOS 客户端扫描预览（可按本地相册逐个勾选要上传的目录），相同画面仅缺 EXIF 的旧图将通过 `payload_sha1` 自动关联不重复上传；完成后可在 Android 端点击 **「校准已拉取时间」** 对齐本机相册日期。
 
 ### 5. 运行 Android 客户端
 

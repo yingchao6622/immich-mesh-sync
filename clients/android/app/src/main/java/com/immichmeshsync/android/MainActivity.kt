@@ -241,7 +241,10 @@ private fun ImmichMeshSyncApp(
             try {
                 val plan = runner.scanAndPreview(settings, onLog = ::appendLog)
                 syncPlan = plan
-                syncOptions = syncOptions.copy(selectedPullAlbums = null)
+                syncOptions = syncOptions.copy(
+                    selectedPullAlbums = null,
+                    selectedUploadAlbums = null,
+                )
                 if (jumpToPreview) {
                     currentTab = AppTab.PREVIEW
                 }

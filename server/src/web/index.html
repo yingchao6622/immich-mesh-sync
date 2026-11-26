@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Immich Mesh Sync — 协调服务控制台</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --surface: #131a2e;
+      --surface-2: #1b2540;
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #eef2ff;
+      --muted: #94a3b8;
+      --primary: #4f8cff;
+      --primary-hover: #3b7bff;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --radius: 14px;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f4f6fb;
+        --surface: #ffffff;
+        --surface-2: #f8fafc;
+        --border: rgba(15, 23, 42, 0.09);
+        --text: #0f172a;
+        --muted: #64748b;
+        --primary: #2563eb;
+        --primary-hover: #1d4ed8;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1180px; margin: 0 auto; padding: 20px 18px 48px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 14px 18px; margin-bottom: 18px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-dot {
+      width: 34px; height: 34px; border-radius: 10px;
+      background: linear-gradient(135deg, #4f8cff, #7c3aed);
+      display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 16px;
+    }
+    .brand h1 { margin: 0; font-size: 17px; font-weight: 700; }
+    .brand small { color: var(--muted); font-size: 12px; display: block; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+      border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: var(--surface-2); border: 1px solid var(--border);
+    }
+    .pill.ok { color: var(--green); border-color: rgba(34,197,94,0.35); }
+    .pill.err { color: var(--red); border-color: rgba(239,68,68,0.35); }
+    .pill.warn { color: var(--amber); border-color: rgba(245,158,11,0.35); }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+      padding: 8px 14px; border-radius: 10px; font-size: 13px; font-weight: 600;
+      cursor: pointer; transition: 0.15s ease;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--primary); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .btn.primary:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn.success { background: rgba(34,197,94,0.16); border-color: rgba(34,197,94,0.4); color: var(--green); }
+    .btn.danger { background: rgba(239,68,68,0.12); border-color: rgba(239,68,68,0.35); color: var(--red); }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 16px 18px; margin-bottom: 16px;
+    }
+    .kpi { padding: 16px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+    .kpi-label { color: var(--muted); font-size: 12px; font-weight: 600; }
+    .kpi-value { font-size: 26px; font-weight: 800; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .section-head {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; margin-bottom: 12px;
+    }
+    .section-head h2 { margin: 0; font-size: 15px; font-weight: 700; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .actions-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .progress-wrap { margin-top: 12px; }
+    .progress-bar {
+      width: 100%; height: 8px; border-radius: 999px; background: var(--surface-2);
+      overflow: hidden; border: 1px solid var(--border);
+    }
+    .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #4f8cff, #22c55e); transition: width 0.25s; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .ret-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+      gap: 10px;
+    }
+    .ret-item {
+      position: relative; border: 1px solid var(--border); border-radius: 12px;
+      overflow: hidden; background: var(--surface-2); transition: border-color 0.15s;
+    }
+    .ret-item.selected { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(79,140,255,0.28); }
+    .ret-thumb-box { position: relative; aspect-ratio: 1 / 1; background: #090d1a; cursor: pointer; overflow: hidden; }
+    .ret-thumb-box img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .ret-thumb-placeholder { width: 100%; height: 100%; display: grid; place-items: center; color: var(--muted); font-size: 12px; }
+    .ret-check {
+      position: absolute; top: 8px; left: 8px; width: 22px; height: 22px;
+      accent-color: var(--primary); cursor: pointer;
+    }
+    .ret-badge {
+      position: absolute; bottom: 6px; right: 6px; background: rgba(0,0,0,0.65);
+      color: #fff; font-size: 10px; padding: 2px 6px; border-radius: 6px;
+    }
+    .ret-meta { padding: 8px 10px; }
+    .ret-name { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ret-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .login-box {
+      max-width: 420px; margin: 12vh auto; padding: 26px 24px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
+    }
+    .input {
+      width: 100%; padding: 10px 12px; border-radius: 10px; font-size: 14px;
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+      outline: none;
+    }
+    .input:focus { border-color: var(--primary); }
+    .toast {
+      position: fixed; right: 18px; bottom: 18px; z-index: 90; max-width: 420px;
+      padding: 12px 16px; border-radius: 12px; font-size: 13px; font-weight: 600;
+      background: var(--surface); border: 1px solid var(--border);
+      box-shadow: 0 10px 30px rgba(0,0,0,0.35); display: none;
+    }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.78); z-index: 100;
+      display: none; align-items: center; justify-content: center; padding: 18px;
+    }
+    .modal {
+      width: min(760px, 100%); max-height: 92vh; overflow: auto;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
+    }
+    .modal-img-wrap { background: #000; display: grid; place-items: center; max-height: 62vh; overflow: hidden; }
+    .modal-img-wrap img { max-width: 100%; max-height: 62vh; object-fit: contain; }
+    .modal-body { padding: 16px 18px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; align-items: center; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <!-- Login View -->
+  <div id="loginView" class="login-box">
+    <div class="brand" style="margin-bottom: 16px;">
+      <div class="brand-dot">M</div>
+      <div>
+        <h1>Immich Mesh Sync</h1>
+        <small>协调服务 Web 管理面板</small>
+      </div>
+    </div>
+    <p class="muted" style="margin: 0 0 14px;">请输入部署时配置的 <span class="mono">SYNC_TOKEN</span> 登录控制台。</p>
+    <form id="loginForm" style="display:flex; flex-direction:column; gap:12px;">
+      <input id="tokenInput" class="input" type="password" placeholder="输入 SYNC_TOKEN" autocomplete="current-password" required />
+      <div id="loginError" class="muted" style="color: var(--red); display:none;"></div>
+      <button type="submit" class="btn primary" style="width:100%; padding:10px;">登录控制台</button>
+    </form>
+  </div>
+
+  <!-- Main Dashboard -->
+  <div id="appView" class="container hidden">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot">M</div>
+        <div>
+          <h1>Immich Mesh Sync <span id="verTag" class="mono" style="font-weight:500;color:var(--muted);"></span></h1>
+          <small id="immichUrlText">正在连接协调服务...</small>
+        </div>
+      </div>
+      <div class="actions-row">
+        <span id="immichBadge" class="pill">检测中...</span>
+        <button id="refreshBtn" class="btn">刷新</button>
+        <button id="logoutBtn" class="btn">退出</button>
+      </div>
+    </header>
+
+    <section class="grid-4">
+      <div class="kpi">
+        <div class="kpi-label">活跃云端资产（ACTIVE）</div>
+        <div id="kpiActive" class="kpi-value">-</div>
+        <div class="kpi-sub">跨设备全量镜像事实源</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">留存待复核（ARCHIVED）</div>
+        <div id="kpiRetention" class="kpi-value" style="color: var(--amber);">-</div>
+        <div id="kpiRetentionAlbum" class="kpi-sub">留存相册：-</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">已清理幽灵 / 永久删除</div>
+        <div id="kpiDeleted" class="kpi-value" style="color: var(--muted);">-</div>
+        <div class="kpi-sub">Immich 合并重复或清空后自动清理</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">去 EXIF 图像流索引覆盖</div>
+        <div id="kpiPayload" class="kpi-value" style="color: var(--green);">-</div>
+        <div id="kpiPayloadSub" class="kpi-sub">JPEG / PNG 无 EXIF 防重复</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>服务端核心维护任务</h2>
+          <div class="muted">在 Immich Web 合并重复项后，先点「引导导入 Immich」清理幽灵记录，再点「构建图像流去重索引」即可彻底防止旧安卓无 EXIF 照片重复上传。</div>
+        </div>
+      </div>
+      <div class="actions-row">
+        <button id="bootstrapBtn" class="btn primary">引导导入 Immich（含清理幽灵）</button>
+        <button id="indexPayloadBtn" class="btn success">构建 / 增量更新图像流去重索引</button>
+      </div>
+      <div id="payloadProgressWrap" class="progress-wrap">
+        <div style="display:flex; justify-content:space-between; font-size:12px; color:var(--muted); margin-bottom:6px;">
+          <span id="payloadMsg">尚未运行</span>
+          <span id="payloadPct" class="mono"></span>
+        </div>
+        <div class="progress-bar"><div id="payloadFill" class="progress-fill"></div></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>已接入设备（<span id="deviceCount">0</span>）</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>设备名称</th>
+              <th>平台</th>
+              <th>Device ID</th>
+              <th>已关联本机资产</th>
+              <th>最近同步时间</th>
+            </tr>
+          </thead>
+          <tbody id="devicesTbody">
+            <tr><td colspan="5" class="muted">加载中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>留存待复核相册（<span id="retTotal">0</span> 项）</h2>
+          <div class="muted">手机端删除的照片不会物理删除，均在此安全留存；可勾选一键恢复回活跃库（自动在 Immich 取消归档）。</div>
+        </div>
+        <div class="actions-row">
+          <button id="retSelectAllBtn" class="btn">全选当前页</button>
+          <button id="retClearSelBtn" class="btn">取消选择</button>
+          <button id="retRestoreBtn" class="btn primary" disabled>恢复选中项（0）</button>
+        </div>
+      </div>
+      <div id="retEmpty" class="muted hidden" style="padding: 18px 0;">当前没有处于留存待复核状态的资产。</div>
+      <div id="retGrid" class="ret-grid"></div>
+      <div style="text-align:center; margin-top:14px;">
+        <button id="retLoadMoreBtn" class="btn hidden">加载更多</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- Lightbox Modal -->
+  <div id="lightboxBackdrop" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-img-wrap">
+        <img id="lightboxImg" alt="预览大图" />
+      </div>
+      <div class="modal-body">
+        <div>
+          <div id="lightboxName" style="font-weight:700; font-size:14px;"></div>
+          <div id="lightboxMeta" class="muted" style="font-size:12px;"></div>
+        </div>
+        <div class="actions-row">
+          <button id="lightboxRestoreBtn" class="btn primary">恢复此资产</button>
+          <button id="lightboxCloseBtn" class="btn">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const TOKEN_KEY = "ims_admin_sync_token";
+    let authToken = localStorage.getItem(TOKEN_KEY) || "";
+    let pollTimer = null;
+    let retentionItems = [];
+    let retentionTotal = 0;
+    let retentionOffset = 0;
+    const RETENTION_PAGE = 48;
+    const selectedIds = new Set();
+    const blobUrls = [];
+    let currentLightboxItem = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    function showToast(msg, isErr = false) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.style.borderColor = isErr ? "var(--red)" : "var(--green)";
+      el.style.display = "block";
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = "none"; }, 4200);
+    }
+
+    function fmtBytes(b) {
+      if (!b || b <= 0) return "0 B";
+      const u = ["B", "KB", "MB", "GB", "TB"];
+      let v = b, i = 0;
+      while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+      return i === 0 ? `${b} B` : `${v.toFixed(1)} ${u[i]}`;
+    }
+
+    function fmtTime(sec) {
+      if (!sec || sec <= 0) return "-";
+      const d = new Date(sec * 1000);
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    async function apiFetch(path, opts = {}) {
+      const headers = Object.assign({ "Authorization": `Bearer ${authToken}` }, opts.headers || {});
+      const resp = await fetch(path, Object.assign({}, opts, { headers }));
+      if (resp.status === 401) {
+        logout("SYNC_TOKEN 无效或已失效，请重新登录");
+        throw new Error("未授权 (401)");
+      }
+      if (!resp.ok) {
+        const txt = await resp.text();
+        throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 200)}`);
+      }
+      return resp;
+    }
+
+    async function fetchThumbBlobUrl(assetId, size = "thumbnail") {
+      try {
+        const resp = await apiFetch(`/api/v1/sync/thumbnail/${encodeURIComponent(assetId)}?size=${size}`);
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        blobUrls.push(url);
+        return url;
+      } catch {
+        return null;
+      }
+    }
+
+    function revokeAllBlobs() {
+      while (blobUrls.length) {
+        URL.revokeObjectURL(blobUrls.pop());
+      }
+    }
+
+    function logout(errMsg = "") {
+      clearInterval(pollTimer);
+      pollTimer = null;
+      authToken = "";
+      localStorage.removeItem(TOKEN_KEY);
+      revokeAllBlobs();
+      $("appView").classList.add("hidden");
+      $("loginView").classList.remove("hidden");
+      if (errMsg) {
+        $("loginError").textContent = errMsg;
+        $("loginError").style.display = "block";
+      } else {
+        $("loginError").style.display = "none";
+      }
+    }
+
+    function renderPayloadStatus(st) {
+      $("payloadMsg").textContent = st.message || "尚未运行";
+      const pct = st.total_candidates > 0 ? Math.min(100, Math.round((st.processed / st.total_candidates) * 100)) : (st.running ? 5 : 0);
+      $("payloadPct").textContent = st.total_candidates > 0 ? `${st.processed} / ${st.total_candidates} (${pct}%)` : "";
+      $("payloadFill").style.width = `${st.running ? Math.max(4, pct) : pct}%`;
+      $("indexPayloadBtn").disabled = !!st.running;
+      $("indexPayloadBtn").textContent = st.running ? "后台索引进行中..." : "构建 / 增量更新图像流去重索引";
+
+      if (st.running && !pollTimer) {
+        pollTimer = setInterval(pollPayloadStatus, 1200);
+      } else if (!st.running && pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        loadOverview();
+      }
+    }
+
+    async function pollPayloadStatus() {
+      try {
+        const resp = await apiFetch("/api/v1/admin/payload-index-status");
+        const st = await resp.json();
+        renderPayloadStatus(st);
+      } catch {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    async function loadOverview() {
+      const resp = await apiFetch("/api/v1/admin/overview");
+      const data = await resp.json();
+
+      $("verTag").textContent = `v${data.version}`;
+      $("immichUrlText").textContent = `Immich: ${data.immich_base_url}`;
+      const badge = $("immichBadge");
+      if (data.immich_reachable) {
+        badge.className = "pill ok";
+        badge.textContent = `● Immich ${data.immich_version || "OK"} 已连通`;
+      } else {
+        badge.className = "pill err";
+        badge.textContent = "● Immich 不可达";
+      }
+
+      const s = data.stats;
+      $("kpiActive").textContent = s.active_count.toLocaleString();
+      $("kpiRetention").textContent = s.archived_retention_count.toLocaleString();
+      $("kpiRetentionAlbum").textContent = `留存相册：${data.retention_album_name}`;
+      $("kpiDeleted").textContent = s.deleted_permanent_count.toLocaleString();
+      const cov = s.indexable_image_count > 0 ? Math.round((s.payload_indexed_count / s.indexable_image_count) * 100) : 100;
+      $("kpiPayload").textContent = `${cov}%`;
+      $("kpiPayloadSub").textContent = `已索引 ${s.payload_indexed_count.toLocaleString()} / ${s.indexable_image_count.toLocaleString()} 张 JPEG/PNG`;
+
+      renderPayloadStatus(data.payload_index);
+
+      const devs = data.devices || [];
+      $("deviceCount").textContent = devs.length;
+      const tbody = $("devicesTbody");
+      if (devs.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无已注册设备</td></tr>';
+      } else {
+        const platLabel = { android: "Android", harmonyos: "HarmonyOS", ios: "iOS" };
+        tbody.innerHTML = devs.map((d) => `
+          <tr>
+            <td style="font-weight:600;">${escapeHtml(d.device_name || d.device_id)}</td>
+            <td><span class="pill">${platLabel[d.platform] || d.platform}</span></td>
+            <td class="mono">${escapeHtml(d.device_id)}</td>
+            <td class="mono">${Number(d.present_count).toLocaleString()}</td>
+            <td class="mono">${fmtTime(d.last_sync_at)}</td>
+          </tr>
+        `).join("");
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function updateRestoreButton() {
+      const n = selectedIds.size;
+      $("retRestoreBtn").textContent = `恢复选中项（${n}）`;
+      $("retRestoreBtn").disabled = n === 0;
+    }
+
+    async function loadRetention(reset = true) {
+      if (reset) {
+        retentionItems = [];
+        retentionOffset = 0;
+        selectedIds.clear();
+        revokeAllBlobs();
+        $("retGrid").innerHTML = "";
+        updateRestoreButton();
+      }
+      const resp = await apiFetch(`/api/v1/admin/retention?limit=${RETENTION_PAGE}&offset=${retentionOffset}`);
+      const data = await resp.json();
+      retentionTotal = data.total;
+      $("retTotal").textContent = retentionTotal;
+
+      const batch = data.items || [];
+      retentionItems.push(...batch);
+      retentionOffset += batch.length;
+
+      $("retEmpty").classList.toggle("hidden", retentionTotal > 0);
+      $("retLoadMoreBtn").classList.toggle("hidden", retentionOffset >= retentionTotal);
+
+      for (const item of batch) {
+        const card = document.createElement("div");
+        card.className = "ret-item";
+        card.dataset.id = item.immich_asset_id;
+        card.innerHTML = `
+          <div class="ret-thumb-box">
+            <div class="ret-thumb-placeholder">加载中...</div>
+            <input type="checkbox" class="ret-check" />
+            ${item.media_type === "VIDEO" ? '<span class="ret-badge">视频</span>' : ''}
+          </div>
+          <div class="ret-meta">
+            <div class="ret-name" title="${escapeHtml(item.original_filename)}">${escapeHtml(item.original_filename)}</div>
+            <div class="ret-sub">${fmtTime(item.canonical_taken_at)} · ${fmtBytes(item.file_size)}</div>
+          </div>
+        `;
+        const cb = card.querySelector(".ret-check");
+        cb.addEventListener("click", (e) => e.stopPropagation());
+        cb.addEventListener("change", () => {
+          if (cb.checked) {
+            selectedIds.add(item.immich_asset_id);
+            card.classList.add("selected");
+          } else {
+            selectedIds.delete(item.immich_asset_id);
+            card.classList.remove("selected");
+          }
+          updateRestoreButton();
+        });
+        card.querySelector(".ret-thumb-box").addEventListener("click", () => openLightbox(item));
+        $("retGrid").appendChild(card);
+
+        fetchThumbBlobUrl(item.immich_asset_id, "thumbnail").then((url) => {
+          const box = card.querySelector(".ret-thumb-box");
+          const ph = box.querySelector(".ret-thumb-placeholder");
+          if (url && ph) {
+            const img = document.createElement("img");
+            img.src = url;
+            img.alt = item.original_filename;
+            ph.replaceWith(img);
+          } else if (ph) {
+            ph.textContent = "无缩略图";
+          }
+        });
+      }
+    }
+
+    async function openLightbox(item) {
+      currentLightboxItem = item;
+      $("lightboxName").textContent = item.original_filename;
+      $("lightboxMeta").textContent = `拍摄时间：${fmtTime(item.canonical_taken_at)} · ${fmtBytes(item.file_size)} · ${item.media_type}`;
+      $("lightboxImg").src = "";
+      $("lightboxBackdrop").style.display = "flex";
+      const url = await fetchThumbBlobUrl(item.immich_asset_id, "preview");
+      if (url && currentLightboxItem && currentLightboxItem.immich_asset_id === item.immich_asset_id) {
+        $("lightboxImg").src = url;
+      }
+    }
+
+    async function restoreIds(ids) {
+      if (!ids.length) return;
+      if (!confirm(`确认恢复这 ${ids.length} 项留存照片回活跃库（将在 Immich 取消归档并同步回各设备）？`)) return;
+      try {
+        const resp = await apiFetch("/api/v1/admin/retention/restore", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ asset_ids: ids }),
+        });
+        const res = await resp.json();
+        showToast(`✅ 已恢复 ${res.restored_count} 项资产至活跃库`);
+        $("lightboxBackdrop").style.display = "none";
+        await Promise.all([loadOverview(), loadRetention(true)]);
+      } catch (err) {
+        showToast(`恢复失败：${err.message}`, true);
+      }
+    }
+
+    async function bootApp() {
+      try {
+        await loadOverview();
+        $("loginView").classList.add("hidden");
+        $("appView").classList.remove("hidden");
+        await loadRetention(true);
+      } catch (err) {
+        logout(`连接失败：${err.message}`);
+      }
+    }
+
+    $("loginForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      authToken = $("tokenInput").value.trim();
+      if (!authToken) return;
+      localStorage.setItem(TOKEN_KEY, authToken);
+      $("loginError").style.display = "none";
+      await bootApp();
+    });
+
+    $("logoutBtn").addEventListener("click", () => logout());
+    $("refreshBtn").addEventListener("click", async () => {
+      try {
+        await Promise.all([loadOverview(), loadRetention(true)]);
+        showToast("已刷新最新状态");
+      } catch (e) { showToast(e.message, true); }
+    });
+
+    $("bootstrapBtn").addEventListener("click", async () => {
+      const btn = $("bootstrapBtn");
+      btn.disabled = true;
+      btn.textContent = "引导导入中...";
+      try {
+        const resp = await apiFetch("/api/v1/admin/bootstrap-immich", { method: "POST" });
+        const res = await resp.json();
+        showToast(`✅ 导入完成：更新 ${res.imported_or_updated} 项（活跃 ${res.active_count} / 留存 ${res.archived_count} / 清理幽灵 ${res.pruned_count || 0}）`);
+        await Promise.all([loadOverview(), loadRetention(true)]);
+      } catch (err) {
+        showToast(`引导导入失败：${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "引导导入 Immich（含清理幽灵）";
+      }
+    });
+
+    $("indexPayloadBtn").addEventListener("click", async () => {
+      try {
+        const resp = await apiFetch("/api/v1/admin/index-payload-hashes", { method: "POST" });
+        const st = await resp.json();
+        renderPayloadStatus(st);
+        showToast(st.message);
+      } catch (err) {
+        showToast(`启动索引失败：${err.message}`, true);
+      }
+    });
+
+    $("retSelectAllBtn").addEventListener("click", () => {
+      document.querySelectorAll(".ret-item").forEach((card) => {
+        const cb = card.querySelector(".ret-check");
+        cb.checked = true;
+        selectedIds.add(card.dataset.id);
+        card.classList.add("selected");
+      });
+      updateRestoreButton();
+    });
+
+    $("retClearSelBtn").addEventListener("click", () => {
+      document.querySelectorAll(".ret-item").forEach((card) => {
+        card.querySelector(".ret-check").checked = false;
+        card.classList.remove("selected");
+      });
+      selectedIds.clear();
+      updateRestoreButton();
+    });
+
+    $("retRestoreBtn").addEventListener("click", () => restoreIds(Array.from(selectedIds)));
+    $("retLoadMoreBtn").addEventListener("click", () => loadRetention(false));
+    $("lightboxCloseBtn").addEventListener("click", () => { $("lightboxBackdrop").style.display = "none"; });
+    $("lightboxBackdrop").addEventListener("click", (e) => {
+      if (e.target === $("lightboxBackdrop")) $("lightboxBackdrop").style.display = "none";
+    });
+    $("lightboxRestoreBtn").addEventListener("click", () => {
+      if (currentLightboxItem) restoreIds([currentLightboxItem.immich_asset_id]);
+    });
+
+    if (authToken) {
+      bootApp();
+    }
+  </script>
+</body>
+</html>

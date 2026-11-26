@@ -411,6 +411,155 @@ fn crc32_ieee(slices: &[&[u8]]) -> u32 {
     !crc
 }
 
+/// Computes a metadata-stripped SHA-1 over the compressed image payload for JPEG and PNG files.
+///
+/// - **JPEG (`FF D8`)**: Skips `APP0..APP15` (`FF E0..FF EF`, including EXIF/XMP/JFIF/ICC) and
+///   `COM` (`FF FE`) comment segments, hashing `DQT`/`SOF`/`DHT`/`DRI` and `SOS..EOI`.
+/// - **PNG (`\x89PNG\r\n\x1a\n`)**: Skips `eXIf`, `tEXt`, `iTXt`, `zTXt`, `tIME`, and `pHYs`
+///   metadata chunks, hashing image chunks (`IHDR`, `PLTE`, `IDAT`, `IEND`, etc.).
+///
+/// Two copies of the same photo where one had EXIF stripped or losslessly repaired produce
+/// the exact same payload SHA-1 with cryptographic zero-false-positive precision.
+pub fn compute_image_payload_sha1(bytes: &[u8]) -> Option<String> {
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        return compute_jpeg_payload_sha1(bytes);
+    }
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return compute_png_payload_sha1(bytes);
+    }
+    None
+}
+
+pub fn compute_image_payload_sha1_file(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > 80 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    compute_image_payload_sha1(&bytes)
+}
+
+fn compute_jpeg_payload_sha1(bytes: &[u8]) -> Option<String> {
+    use sha1::{Digest, Sha1};
+
+    let mut hasher = Sha1::new();
+    hasher.update(b"JPEG:");
+
+    let mut pos = 2usize;
+    let mut hashed_any = false;
+
+    while pos < bytes.len() {
+        // Seek next 0xFF marker prefix
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+
+        // EOI (End of Image)
+        if marker == 0xD9 {
+            hasher.update([0xFF, 0xD9]);
+            hashed_any = true;
+            break;
+        }
+        // Standalone markers with no length payload (RST0..RST7, TEM)
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 || marker == 0x00 {
+            continue;
+        }
+        // SOS (Start of Scan): hash SOS header + entire entropy-coded scan stream to end
+        if marker == 0xDA {
+            // Trim trailing garbage after final EOI if present
+            let mut end = bytes.len();
+            while end >= pos + 2 && !(bytes[end - 2] == 0xFF && bytes[end - 1] == 0xD9) {
+                end -= 1;
+            }
+            if end < pos + 2 {
+                end = bytes.len();
+            }
+            hasher.update([0xFF, 0xDA]);
+            hasher.update(&bytes[pos..end]);
+            hashed_any = true;
+            break;
+        }
+
+        if pos + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return None;
+        }
+
+        // Skip APP0..APP15 (EXIF/XMP/JFIF/ICC) and COM (comment) metadata segments
+        let is_metadata_seg = (0xE0..=0xEF).contains(&marker) || marker == 0xFE;
+        if !is_metadata_seg {
+            hasher.update([0xFF, marker]);
+            hasher.update(&bytes[pos..pos + seg_len]);
+            hashed_any = true;
+        }
+        pos += seg_len;
+    }
+
+    if !hashed_any {
+        return None;
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn compute_png_payload_sha1(bytes: &[u8]) -> Option<String> {
+    use sha1::{Digest, Sha1};
+
+    let mut hasher = Sha1::new();
+    hasher.update(b"PNG:");
+
+    let mut pos = 8usize;
+    let mut hashed_ihdr = false;
+
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]) as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len)?;
+        let next_pos = data_end.checked_add(4)?;
+        if next_pos > bytes.len() {
+            return None;
+        }
+
+        let is_metadata_chunk = matches!(
+            chunk_type,
+            b"eXIf" | b"tEXt" | b"iTXt" | b"zTXt" | b"tIME" | b"pHYs"
+        );
+        if !is_metadata_chunk {
+            if chunk_type == b"IHDR" {
+                hashed_ihdr = true;
+            }
+            hasher.update(chunk_type);
+            hasher.update(&bytes[data_start..data_end]);
+        }
+
+        pos = next_pos;
+        if chunk_type == b"IEND" {
+            break;
+        }
+    }
+
+    if !hashed_ihdr {
+        return None;
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,6 +615,12 @@ mod tests {
 
         // Re-injecting on an already-EXIF JPEG returns None
         assert!(inject_jpeg_exif_lossless(&patched, target_epoch, 28800).is_none());
+
+        // Metadata-stripped payload SHA-1 MUST match between bare JPEG and EXIF-injected JPEG!
+        assert_eq!(
+            compute_image_payload_sha1(&minimal_jpeg),
+            compute_image_payload_sha1(&patched)
+        );
     }
 
     #[test]
@@ -512,6 +667,12 @@ mod tests {
 
         // Re-injecting on a PNG that already has eXIf returns None
         assert!(inject_png_exif_lossless(&patched, target_epoch, 28800).is_none());
+
+        // Metadata-stripped payload SHA-1 MUST match between bare PNG and eXIf-injected PNG!
+        assert_eq!(
+            compute_image_payload_sha1(&png),
+            compute_image_payload_sha1(&patched)
+        );
     }
 
     #[test]

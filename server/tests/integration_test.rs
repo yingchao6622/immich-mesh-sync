@@ -1671,6 +1671,168 @@ async fn test_large_harmonyos_manifest_over_2mb_succeeds() {
     assert_eq!(resp.need_hash_local_ids.len(), 25_000);
 }
 
+#[tokio::test]
+async fn test_payload_sha1_dedup_ghost_pruning_and_web_admin() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(3, 4, 2)));
+    let immich_url = start_mock_immich(mock_state.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(immich_url, &tmp);
 
+    // 1. Web Admin Dashboard HTML at GET /
+    let web_resp = app
+        .clone()
+        .oneshot(Request::builder().method("GET").uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(web_resp.status(), StatusCode::OK);
+    let html_bytes = web_resp.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&html_bytes);
+    assert!(html.contains("Immich Mesh Sync"));
+    assert!(html.contains("/api/v1/admin/overview"));
 
+    // Register two devices
+    for (id, platform, name) in [
+        ("iphone-a", "ios", "iPhone Pro"),
+        ("android-b", "android", "Old Android"),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/devices/register",
+            json!({"device_id": id, "platform": platform, "device_name": name}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
 
+    // 2. Build two copies of the exact same JPEG image: one bare (no EXIF) and one EXIF-injected
+    let bare_jpeg = vec![
+        0xFF, 0xD8,
+        0xFF, 0xDB, 0x00, 0x04, 0x00, 0x01,
+        0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02, 0x11, 0x22, 0x33,
+        0xFF, 0xD9,
+    ];
+    let exif_jpeg = coordinator::exifnorm::inject_jpeg_exif_lossless(&bare_jpeg, 1732360000, 28800)
+        .expect("inject EXIF");
+    assert_ne!(bare_jpeg, exif_jpeg);
+
+    let bare_payload = coordinator::exifnorm::compute_image_payload_sha1(&bare_jpeg).unwrap();
+    let exif_payload = coordinator::exifnorm::compute_image_payload_sha1(&exif_jpeg).unwrap();
+    assert_eq!(bare_payload, exif_payload);
+
+    // iPhone uploads EXIF-repaired copy
+    let (ct, mp) = build_multipart_upload("iphone-a", "ios-1", "IMG_001.jpg", 1732360000, &exif_jpeg);
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/upload")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .header(header::CONTENT_TYPE, ct)
+                .body(Body::from(mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let uploaded: UploadResponse =
+        serde_json::from_slice(&up_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(!uploaded.duplicate);
+
+    // Old Android checks hashes with bare (EXIF-stripped) raw SHA-1 + matching payload_sha1 -> auto LINKED!
+    let bare_raw_sha1 = hex::encode(Sha1::digest(&bare_jpeg));
+    assert_ne!(bare_raw_sha1, uploaded.raw_sha1);
+    let (st, chk_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/check-hashes",
+        json!({
+            "device_id": "android-b",
+            "items": [{
+                "local_id": "img:999",
+                "sha1": bare_raw_sha1,
+                "payload_sha1": bare_payload,
+                "file_size": bare_jpeg.len(),
+                "modified_at": 1732360000
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let chk: CheckHashesResponse = serde_json::from_value(chk_val).unwrap();
+    assert!(chk.missing_local_ids.is_empty());
+    assert_eq!(chk.linked.len(), 1);
+    assert_eq!(chk.linked[0].immich_asset_id, uploaded.immich_asset_id);
+
+    // 3. Admin overview reflects stats, payload index coverage & both devices
+    let (st, ov_val) = send_json(&app, "GET", "/api/v1/admin/overview", json!(null)).await;
+    assert_eq!(st, StatusCode::OK);
+    let ov: coordinator::models::AdminOverviewResponse = serde_json::from_value(ov_val).unwrap();
+    assert!(ov.immich_reachable);
+    assert_eq!(ov.stats.active_count, 1);
+    assert_eq!(ov.stats.payload_indexed_count, 1);
+    assert_eq!(ov.devices.len(), 2);
+
+    // 4. Ghost pruning: seed an extra asset in coordinator SQLite that no longer exists in Immich,
+    //    then run bootstrap-immich -> vanished ghost is automatically pruned to DELETED_PERMANENT!
+    engine
+        .store
+        .upsert_asset(&AssetRecord {
+            immich_asset_id: "ghost-merged-dup".to_string(),
+            raw_sha1: "deadbeef00000000000000000000000000000000".to_string(),
+            media_type: MediaType::Image,
+            mime_type: "image/jpeg".to_string(),
+            original_filename: "DUP.jpg".to_string(),
+            file_size: 1234,
+            canonical_taken_at: 1700000000,
+            tz_offset_seconds: 28800,
+            exif_status: ExifStatus::Ok,
+            global_status: GlobalStatus::Active,
+            live_photo_video_id: None,
+            album_name: None,
+            updated_at: 1700000000,
+        })
+        .unwrap();
+
+    let (st, boot_val) = send_json(&app, "POST", "/api/v1/admin/bootstrap-immich", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let boot: BootstrapResponse = serde_json::from_value(boot_val).unwrap();
+    assert_eq!(boot.pruned_count, 1);
+    assert_eq!(
+        engine.store.get_asset("ghost-merged-dup").unwrap().unwrap().global_status,
+        GlobalStatus::DeletedPermanent
+    );
+
+    // 5. Retention list + restore via Web Admin API
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/confirm-deletes",
+        json!({ "device_id": "android-b", "local_ids": ["img:999"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, ret_val) = send_json(&app, "GET", "/api/v1/admin/retention?limit=20&offset=0", json!(null)).await;
+    assert_eq!(st, StatusCode::OK);
+    let ret: coordinator::models::RetentionListResponse = serde_json::from_value(ret_val).unwrap();
+    assert_eq!(ret.total, 1);
+    assert_eq!(ret.items[0].immich_asset_id, uploaded.immich_asset_id);
+
+    let (st, restore_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/retention/restore",
+        json!({ "asset_ids": [uploaded.immich_asset_id] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let restored: coordinator::models::RestoreRetentionResponse =
+        serde_json::from_value(restore_val).unwrap();
+    assert_eq!(restored.restored_count, 1);
+    assert_eq!(
+        engine.store.get_asset(&uploaded.immich_asset_id).unwrap().unwrap().global_status,
+        GlobalStatus::Active
+    );
+}

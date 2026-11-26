@@ -158,6 +158,7 @@ impl Platform {
 pub enum HashAliasKind {
     Raw,
     ExifPatched,
+    ImagePayload,
 }
 
 impl HashAliasKind {
@@ -165,6 +166,7 @@ impl HashAliasKind {
         match self {
             HashAliasKind::Raw => "RAW",
             HashAliasKind::ExifPatched => "EXIF_PATCHED",
+            HashAliasKind::ImagePayload => "IMAGE_PAYLOAD",
         }
     }
 }
@@ -226,6 +228,8 @@ pub struct BootstrapResponse {
     pub imported_or_updated: usize,
     pub active_count: usize,
     pub archived_count: usize,
+    #[serde(default)]
+    pub pruned_count: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -321,6 +325,8 @@ pub struct ConfirmDeletesResponse {
 pub struct HashCheckItem {
     pub local_id: String,
     pub sha1: String,
+    #[serde(default)]
+    pub payload_sha1: Option<String>,
     pub file_size: i64,
     pub modified_at: i64,
 }
@@ -444,4 +450,85 @@ pub struct DeviceTimestampItem {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeviceTimestampsResponse {
     pub items: Vec<DeviceTimestampItem>,
+}
+
+// --- Web Admin Dashboard & Payload Index DTOs ---
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PayloadIndexStatus {
+    pub running: bool,
+    pub total_candidates: usize,
+    pub processed: usize,
+    pub indexed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub last_started_at: Option<i64>,
+    pub last_finished_at: Option<i64>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminDeviceSummary {
+    pub device_id: String,
+    pub platform: Platform,
+    pub device_name: String,
+    pub present_count: i64,
+    pub last_pull_taken_at: i64,
+    pub last_sync_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminAssetStats {
+    pub active_count: i64,
+    pub archived_retention_count: i64,
+    pub deleted_permanent_count: i64,
+    pub indexable_image_count: i64,
+    pub payload_indexed_count: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AdminOverviewResponse {
+    pub version: String,
+    pub immich_base_url: String,
+    pub immich_reachable: bool,
+    pub immich_version: Option<String>,
+    pub retention_album_name: String,
+    pub retention_album_id: Option<String>,
+    pub stats: AdminAssetStats,
+    pub devices: Vec<AdminDeviceSummary>,
+    pub payload_index: PayloadIndexStatus,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RetentionListQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetentionAssetItem {
+    pub immich_asset_id: String,
+    pub original_filename: String,
+    pub media_type: MediaType,
+    pub mime_type: String,
+    pub file_size: i64,
+    pub canonical_taken_at: i64,
+    pub album_name: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RetentionListResponse {
+    pub total: i64,
+    pub items: Vec<RetentionAssetItem>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RestoreRetentionRequest {
+    pub asset_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RestoreRetentionResponse {
+    pub restored_count: usize,
 }

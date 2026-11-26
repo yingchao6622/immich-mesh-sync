@@ -140,20 +140,29 @@ impl Store {
     }
 
     pub fn upsert_assets_batch(&self, assets: &[AssetRecord]) -> AppResult<usize> {
-        self.upsert_assets_batch_inner(assets, false)
+        let (imported, _) = self.upsert_assets_batch_inner(assets, false, None)?;
+        Ok(imported)
     }
 
-    pub fn upsert_assets_batch_authoritative(&self, assets: &[AssetRecord]) -> AppResult<usize> {
-        self.upsert_assets_batch_inner(assets, true)
+    /// Authoritative full-library sync from Immich: overwrites album assignments and marks any
+    /// previously tracked asset missing from Immich (e.g., merged duplicates or emptied trash)
+    /// as `DELETED_PERMANENT` so devices never hit 404 when pulling.
+    pub fn upsert_assets_batch_authoritative(
+        &self,
+        assets: &[AssetRecord],
+        sync_ts: i64,
+    ) -> AppResult<(usize, usize)> {
+        self.upsert_assets_batch_inner(assets, true, Some(sync_ts))
     }
 
     fn upsert_assets_batch_inner(
         &self,
         assets: &[AssetRecord],
         overwrite_album: bool,
-    ) -> AppResult<usize> {
+        prune_before_ts: Option<i64>,
+    ) -> AppResult<(usize, usize)> {
         if assets.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -222,8 +231,22 @@ impl Store {
                 }
             }
         }
+
+        let pruned = if let Some(cutoff_ts) = prune_before_ts {
+            tx.execute(
+                r#"
+                UPDATE assets
+                SET global_status = 'DELETED_PERMANENT', updated_at = ?1
+                WHERE updated_at < ?1 AND global_status != 'DELETED_PERMANENT'
+                "#,
+                params![cutoff_ts],
+            )?
+        } else {
+            0
+        };
+
         tx.commit()?;
-        Ok(assets.len())
+        Ok((assets.len(), pruned))
     }
 
     pub fn get_asset(&self, immich_asset_id: &str) -> AppResult<Option<AssetRecord>> {
@@ -281,6 +304,72 @@ impl Store {
             )
             .optional()?;
         Ok(row)
+    }
+
+    pub fn lookup_active_or_archived_by_payload_sha1(
+        &self,
+        payload_sha1: &str,
+    ) -> AppResult<Option<(String, GlobalStatus)>> {
+        let conn = self.lock()?;
+        let clean = payload_sha1.trim().to_lowercase();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let key = format!("payload:{clean}");
+        let row = conn
+            .query_row(
+                r#"
+                SELECT a.immich_asset_id, a.global_status
+                FROM hash_aliases h
+                JOIN assets a ON a.immich_asset_id = h.immich_asset_id
+                WHERE h.sha1 = ?1
+                  AND a.global_status != 'DELETED_PERMANENT'
+                "#,
+                params![key],
+                |r| {
+                    let status_str: String = r.get(1)?;
+                    Ok((r.get(0)?, GlobalStatus::from_db(&status_str)))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_hash_alias(
+        &self,
+        sha1: &str,
+        immich_asset_id: &str,
+        kind: HashAliasKind,
+        now: i64,
+    ) -> AppResult<()> {
+        let conn = self.lock()?;
+        let norm = sha1.trim().to_lowercase();
+        if norm.is_empty() {
+            return Ok(());
+        }
+        if kind == HashAliasKind::ImagePayload {
+            let key = if norm.starts_with("payload:") {
+                norm
+            } else {
+                format!("payload:{norm}")
+            };
+            conn.execute(
+                r#"
+                INSERT OR REPLACE INTO hash_aliases (sha1, immich_asset_id, kind, created_at)
+                VALUES (?1, ?2, ?3, ?4)
+                "#,
+                params![key, immich_asset_id, kind.as_str(), now],
+            )?;
+        } else {
+            conn.execute(
+                r#"
+                INSERT OR IGNORE INTO hash_aliases (sha1, immich_asset_id, kind, created_at)
+                VALUES (?1, ?2, ?3, ?4)
+                "#,
+                params![norm, immich_asset_id, kind.as_str(), now],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn upsert_device_asset(&self, rec: &DeviceAssetRecord) -> AppResult<()> {
@@ -755,5 +844,154 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn list_unindexed_payload_image_ids(&self) -> AppResult<Vec<(String, String)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT a.immich_asset_id, a.original_filename
+            FROM assets a
+            WHERE a.global_status = 'ACTIVE'
+              AND a.media_type = 'IMAGE'
+              AND (
+                  LOWER(a.mime_type) IN ('image/jpeg', 'image/jpg', 'image/png')
+                  OR LOWER(a.original_filename) LIKE '%.jpg'
+                  OR LOWER(a.original_filename) LIKE '%.jpeg'
+                  OR LOWER(a.original_filename) LIKE '%.png'
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM hash_aliases ha
+                  WHERE ha.immich_asset_id = a.immich_asset_id
+                    AND ha.kind = 'IMAGE_PAYLOAD'
+              )
+            ORDER BY a.canonical_taken_at DESC
+            "#,
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_admin_asset_stats(&self) -> AppResult<crate::models::AdminAssetStats> {
+        let conn = self.lock()?;
+        let active_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM assets WHERE global_status = 'ACTIVE'",
+            [],
+            |r| r.get(0),
+        )?;
+        let archived_retention_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM assets WHERE global_status = 'ARCHIVED_RETENTION'",
+            [],
+            |r| r.get(0),
+        )?;
+        let deleted_permanent_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM assets WHERE global_status = 'DELETED_PERMANENT'",
+            [],
+            |r| r.get(0),
+        )?;
+        let indexable_image_count: i64 = conn.query_row(
+            r#"
+            SELECT COUNT(*) FROM assets
+            WHERE global_status = 'ACTIVE'
+              AND media_type = 'IMAGE'
+              AND (
+                  LOWER(mime_type) IN ('image/jpeg', 'image/jpg', 'image/png')
+                  OR LOWER(original_filename) LIKE '%.jpg'
+                  OR LOWER(original_filename) LIKE '%.jpeg'
+                  OR LOWER(original_filename) LIKE '%.png'
+              )
+            "#,
+            [],
+            |r| r.get(0),
+        )?;
+        let payload_indexed_count: i64 = conn.query_row(
+            r#"
+            SELECT COUNT(DISTINCT ha.immich_asset_id)
+            FROM hash_aliases ha
+            JOIN assets a ON a.immich_asset_id = ha.immich_asset_id
+            WHERE ha.kind = 'IMAGE_PAYLOAD'
+              AND a.global_status = 'ACTIVE'
+            "#,
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(crate::models::AdminAssetStats {
+            active_count,
+            archived_retention_count,
+            deleted_permanent_count,
+            indexable_image_count,
+            payload_indexed_count,
+        })
+    }
+
+    pub fn list_admin_devices(&self) -> AppResult<Vec<crate::models::AdminDeviceSummary>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT d.device_id, d.platform, d.device_name,
+                   d.last_pull_taken_at, d.last_sync_at,
+                   COUNT(da.local_id) AS present_count
+            FROM devices d
+            LEFT JOIN device_assets da
+              ON da.device_id = d.device_id AND da.state = 'PRESENT'
+            GROUP BY d.device_id
+            ORDER BY d.last_sync_at DESC
+            "#,
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let plat: String = r.get(1)?;
+                Ok(crate::models::AdminDeviceSummary {
+                    device_id: r.get(0)?,
+                    platform: Platform::from_db(&plat),
+                    device_name: r.get(2)?,
+                    last_pull_taken_at: r.get(3)?,
+                    last_sync_at: r.get(4)?,
+                    present_count: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_retention_assets(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> AppResult<(i64, Vec<crate::models::RetentionAssetItem>)> {
+        let conn = self.lock()?;
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM assets WHERE global_status = 'ARCHIVED_RETENTION'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT immich_asset_id, original_filename, media_type, mime_type,
+                   file_size, canonical_taken_at, album_name, updated_at
+            FROM assets
+            WHERE global_status = 'ARCHIVED_RETENTION'
+            ORDER BY updated_at DESC, canonical_taken_at DESC
+            LIMIT ?1 OFFSET ?2
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64, offset as i64], |r| {
+                let mt: String = r.get(2)?;
+                Ok(crate::models::RetentionAssetItem {
+                    immich_asset_id: r.get(0)?,
+                    original_filename: r.get(1)?,
+                    media_type: MediaType::from_db(&mt),
+                    mime_type: r.get(3)?,
+                    file_size: r.get(4)?,
+                    canonical_taken_at: r.get(5)?,
+                    album_name: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((total, rows))
     }
 }

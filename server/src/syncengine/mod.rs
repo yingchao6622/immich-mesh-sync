@@ -1,19 +1,23 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
 
 use crate::config::Config;
 use crate::error::{AppError, AppResult};
-use crate::exifnorm::normalize_capture_time;
+use crate::exifnorm::{
+    compute_image_payload_sha1, compute_image_payload_sha1_file, normalize_capture_time,
+};
 use crate::immich::ImmichClient;
 use crate::models::{
-    AckCleanedRequest, AckCleanedResponse, AckPulledRequest, AckPulledResponse, AssetOrigin,
-    AssetRecord, BootstrapResponse, CheckHashesRequest, CheckHashesResponse, ConfirmDeletesRequest,
-    ConfirmDeletesResponse, DeletedCandidate, DeviceAssetRecord, DeviceAssetState, ExifStatus,
-    GlobalStatus, LinkedItem, ManifestRequest, ManifestResponse, MediaType, PendingLocalCleanup,
-    PullBatchQuery, PullBatchResponse, PullSummary, UploadResponse,
+    AckCleanedRequest, AckCleanedResponse, AckPulledRequest, AckPulledResponse,
+    AdminOverviewResponse, AssetOrigin, AssetRecord, BootstrapResponse, CheckHashesRequest,
+    CheckHashesResponse, ConfirmDeletesRequest, ConfirmDeletesResponse, DeletedCandidate,
+    DeviceAssetRecord, DeviceAssetState, ExifStatus, GlobalStatus, HashAliasKind, LinkedItem,
+    ManifestRequest, ManifestResponse, MediaType, PayloadIndexStatus, PendingLocalCleanup,
+    PullBatchQuery, PullBatchResponse, PullSummary, RestoreRetentionResponse,
+    RetentionListResponse, UploadResponse,
 };
 use crate::store::Store;
 
@@ -21,6 +25,7 @@ pub struct SyncEngine {
     pub config: Config,
     pub store: Arc<Store>,
     pub immich: Arc<ImmichClient>,
+    pub payload_index_status: Arc<RwLock<PayloadIndexStatus>>,
 }
 
 impl SyncEngine {
@@ -29,6 +34,10 @@ impl SyncEngine {
             config,
             store,
             immich,
+            payload_index_status: Arc::new(RwLock::new(PayloadIndexStatus {
+                message: "尚未运行".to_string(),
+                ..Default::default()
+            })),
         }
     }
 
@@ -65,15 +74,17 @@ impl SyncEngine {
             .collect();
 
         let store = self.store.clone();
-        let imported =
-            tokio::task::spawn_blocking(move || store.upsert_assets_batch_authoritative(&records))
-                .await
-                .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+        let (imported, pruned) = tokio::task::spawn_blocking(move || {
+            store.upsert_assets_batch_authoritative(&records, now)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
 
         Ok(BootstrapResponse {
             imported_or_updated: imported,
             active_count,
             archived_count,
+            pruned_count: pruned,
         })
     }
 
@@ -294,14 +305,39 @@ impl SyncEngine {
         let mut linked = Vec::new();
         let mut unresolved = Vec::new();
 
-        // 1. Check coordinator's local hash_aliases (covers both RAW and EXIF_PATCHED hashes!)
+        // 1. Check coordinator's local hash_aliases (covers RAW, EXIF_PATCHED, and metadata-stripped IMAGE_PAYLOAD!)
         for item in req.items {
             let norm_sha1 = item.sha1.trim().to_lowercase();
+            let norm_payload = item
+                .payload_sha1
+                .as_deref()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty());
+
             let store = self.store.clone();
             let sha_clone = norm_sha1.clone();
-            let found = tokio::task::spawn_blocking(move || store.lookup_asset_by_sha1(&sha_clone))
-                .await
-                .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+            let payload_clone = norm_payload.clone();
+            let found = tokio::task::spawn_blocking(move || -> AppResult<Option<(String, GlobalStatus)>> {
+                if let Some((aid, gs)) = store.lookup_asset_by_sha1(&sha_clone)? {
+                    if gs != GlobalStatus::DeletedPermanent {
+                        return Ok(Some((aid, gs)));
+                    }
+                    if let Some(ref psha) = payload_clone {
+                        if let Some(live) = store.lookup_active_or_archived_by_payload_sha1(psha)? {
+                            return Ok(Some(live));
+                        }
+                    }
+                    return Ok(Some((aid, gs)));
+                }
+                if let Some(ref psha) = payload_clone {
+                    if let Some(live) = store.lookup_active_or_archived_by_payload_sha1(psha)? {
+                        return Ok(Some(live));
+                    }
+                }
+                Ok(None)
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
 
             if let Some((immich_asset_id, global_status)) = found {
                 let rec = DeviceAssetRecord {
@@ -456,13 +492,32 @@ impl SyncEngine {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        // Check hash alias first (prevents resurrecting archived assets or double-uploading patched files)
+        let payload_sha1 = if media_type == MediaType::Image {
+            compute_image_payload_sha1_file(temp_file_path)
+        } else {
+            None
+        };
+
+        // Check hash aliases first (RAW, EXIF_PATCHED, and metadata-stripped IMAGE_PAYLOAD)
         let alias_hit = {
             let store = self.store.clone();
             let sha = norm_sha1.clone();
-            tokio::task::spawn_blocking(move || store.lookup_asset_by_sha1(&sha))
-                .await
-                .map_err(|e| AppError::Internal(format!("join error: {e}")))??
+            let psha = payload_sha1.clone();
+            tokio::task::spawn_blocking(move || -> AppResult<Option<(String, GlobalStatus)>> {
+                if let Some((aid, gs)) = store.lookup_asset_by_sha1(&sha)? {
+                    if gs != GlobalStatus::DeletedPermanent {
+                        return Ok(Some((aid, gs)));
+                    }
+                }
+                if let Some(ref p) = psha {
+                    if let Some(live) = store.lookup_active_or_archived_by_payload_sha1(p)? {
+                        return Ok(Some(live));
+                    }
+                }
+                Ok(None)
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("join error: {e}")))??
         };
 
         if let Some((existing_id, _status)) = alias_hit {
@@ -573,9 +628,14 @@ impl SyncEngine {
         };
 
         let store = self.store.clone();
+        let asset_id_for_alias = outcome.id.clone();
+        let psha_for_alias = payload_sha1;
         tokio::task::spawn_blocking(move || -> AppResult<()> {
             store.upsert_asset(&asset_rec)?;
             store.upsert_device_asset(&dev_rec)?;
+            if let Some(ref psha) = psha_for_alias {
+                store.upsert_hash_alias(psha, &asset_id_for_alias, HashAliasKind::ImagePayload, now)?;
+            }
             Ok(())
         })
         .await
@@ -677,5 +737,229 @@ impl SyncEngine {
         })
         .await
         .map_err(|e| AppError::Internal(format!("join error: {e}")))?
+    }
+
+    // --- Web Admin Dashboard & Background Payload Hash Indexer ---
+
+    pub fn get_payload_index_status(&self) -> PayloadIndexStatus {
+        self.payload_index_status
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn get_admin_overview(&self) -> AppResult<AdminOverviewResponse> {
+        let store = self.store.clone();
+        let (stats, devices) = tokio::task::spawn_blocking(move || {
+            let stats = store.get_admin_asset_stats()?;
+            let devices = store.list_admin_devices()?;
+            Ok::<_, AppError>((stats, devices))
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+        let (immich_reachable, immich_version, retention_album_id) =
+            match self.immich.detect_server_info().await {
+                Ok(info) => {
+                    let aid = self.immich.ensure_retention_album().await.ok();
+                    (true, Some(info.version), aid)
+                }
+                Err(_) => (false, None, self.immich.cached_retention_album_id()),
+            };
+
+        Ok(AdminOverviewResponse {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            immich_base_url: self.config.immich_base_url.clone(),
+            immich_reachable,
+            immich_version,
+            retention_album_name: self.config.retention_album_name.clone(),
+            retention_album_id,
+            stats,
+            devices,
+            payload_index: self.get_payload_index_status(),
+        })
+    }
+
+    pub async fn list_retention_assets(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> AppResult<RetentionListResponse> {
+        let safe_limit = limit.clamp(1, 200);
+        let store = self.store.clone();
+        let (total, items) = tokio::task::spawn_blocking(move || {
+            store.list_retention_assets(safe_limit, offset)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+        Ok(RetentionListResponse { total, items })
+    }
+
+    pub async fn restore_retention_assets(
+        &self,
+        asset_ids: Vec<String>,
+    ) -> AppResult<RestoreRetentionResponse> {
+        if asset_ids.is_empty() {
+            return Ok(RestoreRetentionResponse { restored_count: 0 });
+        }
+        self.immich.restore_from_retention(&asset_ids).await?;
+        let count = asset_ids.len();
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            store.set_global_status_batch(&asset_ids, GlobalStatus::Active)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+        Ok(RestoreRetentionResponse {
+            restored_count: count,
+        })
+    }
+
+    /// Starts an incremental background task that streams unindexed active JPEG/PNG assets from
+    /// Immich and computes their metadata-stripped `IMAGE_PAYLOAD` SHA-1 aliases.
+    pub async fn start_payload_hash_indexing(&self) -> AppResult<PayloadIndexStatus> {
+        {
+            let guard = self
+                .payload_index_status
+                .read()
+                .map_err(|_| AppError::Internal("payload_index_status lock poisoned".to_string()))?;
+            if guard.running {
+                return Ok(guard.clone());
+            }
+        }
+
+        let store = self.store.clone();
+        let candidates = tokio::task::spawn_blocking(move || store.list_unindexed_payload_image_ids())
+            .await
+            .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+        let now = Utc::now().timestamp();
+        let total = candidates.len();
+        if total == 0 {
+            let done_status = PayloadIndexStatus {
+                running: false,
+                total_candidates: 0,
+                processed: 0,
+                indexed: 0,
+                skipped: 0,
+                failed: 0,
+                last_started_at: Some(now),
+                last_finished_at: Some(now),
+                message: "所有活跃 JPEG/PNG 图片均已完成图像流去重索引".to_string(),
+            };
+            if let Ok(mut guard) = self.payload_index_status.write() {
+                *guard = done_status.clone();
+            }
+            return Ok(done_status);
+        }
+
+        let initial = PayloadIndexStatus {
+            running: true,
+            total_candidates: total,
+            processed: 0,
+            indexed: 0,
+            skipped: 0,
+            failed: 0,
+            last_started_at: Some(now),
+            last_finished_at: None,
+            message: format!("正在后台为 {total} 张 JPEG/PNG 图片建立去 EXIF 纯图像流去重索引..."),
+        };
+        if let Ok(mut guard) = self.payload_index_status.write() {
+            *guard = initial.clone();
+        }
+
+        let status_arc = self.payload_index_status.clone();
+        let immich = self.immich.clone();
+        let store_bg = self.store.clone();
+
+        tokio::spawn(async move {
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            let mut handles = Vec::with_capacity(candidates.len());
+
+            for (asset_id, _filename) in candidates {
+                let permit = match sem.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                let immich = immich.clone();
+                let store = store_bg.clone();
+                let status_arc = status_arc.clone();
+
+                handles.push(tokio::spawn(async move {
+                    let _permit = permit;
+                    enum Outcome {
+                        Indexed,
+                        Skipped,
+                        Failed,
+                    }
+
+                    let outcome = match immich.download_original(&asset_id).await {
+                        Ok(resp) => match resp.bytes().await {
+                            Ok(bytes) => {
+                                let psha = tokio::task::spawn_blocking(move || {
+                                    compute_image_payload_sha1(&bytes)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+
+                                if let Some(hash) = psha {
+                                    let aid = asset_id.clone();
+                                    let ts = Utc::now().timestamp();
+                                    let saved = tokio::task::spawn_blocking(move || {
+                                        store.upsert_hash_alias(
+                                            &hash,
+                                            &aid,
+                                            HashAliasKind::ImagePayload,
+                                            ts,
+                                        )
+                                    })
+                                    .await;
+                                    match saved {
+                                        Ok(Ok(())) => Outcome::Indexed,
+                                        _ => Outcome::Failed,
+                                    }
+                                } else {
+                                    Outcome::Skipped
+                                }
+                            }
+                            Err(_) => Outcome::Failed,
+                        },
+                        Err(_) => Outcome::Failed,
+                    };
+
+                    if let Ok(mut st) = status_arc.write() {
+                        st.processed += 1;
+                        match outcome {
+                            Outcome::Indexed => st.indexed += 1,
+                            Outcome::Skipped => st.skipped += 1,
+                            Outcome::Failed => st.failed += 1,
+                        }
+                        st.message = format!(
+                            "索引进行中：已处理 {}/{}（成功 {} / 跳过 {} / 失败 {}）",
+                            st.processed, st.total_candidates, st.indexed, st.skipped, st.failed
+                        );
+                    }
+                }));
+            }
+
+            for h in handles {
+                let _ = h.await;
+            }
+
+            let finished_at = Utc::now().timestamp();
+            if let Ok(mut st) = status_arc.write() {
+                st.running = false;
+                st.last_finished_at = Some(finished_at);
+                st.message = format!(
+                    "索引完成：新增 {} 项，跳过 {} 项，失败 {} 项",
+                    st.indexed, st.skipped, st.failed
+                );
+            }
+        });
+
+        Ok(initial)
     }
 }

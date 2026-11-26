@@ -260,6 +260,53 @@ impl ImmichClient {
         Ok(album_id)
     }
 
+    /// Unarchive assets in Immich (restoring back to timeline) and remove them from the retention album.
+    pub async fn restore_from_retention(&self, asset_ids: &[String]) -> AppResult<()> {
+        if asset_ids.is_empty() {
+            return Ok(());
+        }
+        let info = self.detect_server_info().await?;
+        let update_url = format!("{}/api/assets", self.base_url);
+        let payload = if info.uses_visibility_api {
+            json!({
+                "ids": asset_ids,
+                "visibility": "timeline"
+            })
+        } else {
+            json!({
+                "ids": asset_ids,
+                "isArchived": false
+            })
+        };
+
+        let resp = self
+            .http
+            .put(&update_url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("PUT /api/assets restore failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AppError::Immich(format!(
+                "PUT /api/assets restore failed ({status}): {body}"
+            )));
+        }
+
+        if let Ok(album_id) = self.ensure_retention_album().await {
+            let album_url = format!("{}/api/albums/{}/assets", self.base_url, album_id);
+            let _ = self
+                .http
+                .delete(&album_url)
+                .json(&json!({ "ids": asset_ids }))
+                .send()
+                .await;
+        }
+        Ok(())
+    }
+
     /// Find or create an Immich album by name (cached) and add an asset to it.
     pub async fn ensure_album_and_add_asset(
         &self,

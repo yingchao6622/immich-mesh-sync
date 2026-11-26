@@ -36,6 +36,7 @@ data class BootstrapResponse(
     @SerialName("imported_or_updated") val importedOrUpdated: Int,
     @SerialName("active_count") val activeCount: Int,
     @SerialName("archived_count") val archivedCount: Int,
+    @SerialName("pruned_count") val prunedCount: Int = 0,
 )
 
 @Serializable
@@ -129,6 +130,7 @@ data class ConfirmDeletesResponse(
 data class HashCheckItemDto(
     @SerialName("local_id") val localId: String,
     val sha1: String,
+    @SerialName("payload_sha1") val payloadSha1: String? = null,
     @SerialName("file_size") val fileSize: Long,
     @SerialName("modified_at") val modifiedAt: Long,
 )

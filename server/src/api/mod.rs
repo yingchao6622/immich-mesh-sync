@@ -4,7 +4,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -16,11 +16,14 @@ use tower_http::trace::TraceLayer;
 use crate::error::{AppError, AppResult};
 use crate::exifnorm::{inject_jpeg_exif_lossless, inject_png_exif_lossless};
 use crate::models::{
-    AckCleanedRequest, AckPulledRequest, CheckHashesRequest, ConfirmDeletesRequest, ExifStatus,
-    HealthResponse, ManifestRequest, MediaType, PullBatchQuery, RegisterDeviceRequest,
-    RegisterDeviceResponse,
+    AckCleanedRequest, AckPulledRequest, AdminOverviewResponse, CheckHashesRequest,
+    ConfirmDeletesRequest, ExifStatus, HealthResponse, ManifestRequest, MediaType,
+    PayloadIndexStatus, PullBatchQuery, RegisterDeviceRequest, RegisterDeviceResponse,
+    RestoreRetentionRequest, RestoreRetentionResponse, RetentionListQuery, RetentionListResponse,
 };
 use crate::syncengine::SyncEngine;
+
+const ADMIN_WEB_HTML: &str = include_str!("../web/index.html");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -31,6 +34,20 @@ pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/v1/health", get(handle_health))
         .route("/api/v1/admin/bootstrap-immich", post(handle_bootstrap))
+        .route("/api/v1/admin/overview", get(handle_admin_overview))
+        .route(
+            "/api/v1/admin/index-payload-hashes",
+            post(handle_start_payload_index),
+        )
+        .route(
+            "/api/v1/admin/payload-index-status",
+            get(handle_payload_index_status),
+        )
+        .route("/api/v1/admin/retention", get(handle_admin_retention_list))
+        .route(
+            "/api/v1/admin/retention/restore",
+            post(handle_admin_retention_restore),
+        )
         .route("/api/v1/devices/register", post(handle_register_device))
         .route(
             "/api/v1/sync/manifest",
@@ -66,10 +83,15 @@ pub fn build_router(state: AppState) -> Router {
         ));
 
     Router::new()
+        .route("/", get(handle_web_index))
         .merge(protected)
         .layer(RequestDecompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn handle_web_index() -> Html<&'static str> {
+    Html(ADMIN_WEB_HTML)
 }
 
 async fn bearer_auth_middleware(
@@ -123,6 +145,45 @@ async fn handle_bootstrap(
     State(state): State<AppState>,
 ) -> AppResult<Json<crate::models::BootstrapResponse>> {
     let res = state.engine.bootstrap_from_immich().await?;
+    Ok(Json(res))
+}
+
+async fn handle_admin_overview(
+    State(state): State<AppState>,
+) -> AppResult<Json<AdminOverviewResponse>> {
+    let res = state.engine.get_admin_overview().await?;
+    Ok(Json(res))
+}
+
+async fn handle_start_payload_index(
+    State(state): State<AppState>,
+) -> AppResult<Json<PayloadIndexStatus>> {
+    let res = state.engine.start_payload_hash_indexing().await?;
+    Ok(Json(res))
+}
+
+async fn handle_payload_index_status(
+    State(state): State<AppState>,
+) -> AppResult<Json<PayloadIndexStatus>> {
+    Ok(Json(state.engine.get_payload_index_status()))
+}
+
+async fn handle_admin_retention_list(
+    State(state): State<AppState>,
+    Query(query): Query<RetentionListQuery>,
+) -> AppResult<Json<RetentionListResponse>> {
+    let res = state
+        .engine
+        .list_retention_assets(query.limit.unwrap_or(48), query.offset.unwrap_or(0))
+        .await?;
+    Ok(Json(res))
+}
+
+async fn handle_admin_retention_restore(
+    State(state): State<AppState>,
+    Json(req): Json<RestoreRetentionRequest>,
+) -> AppResult<Json<RestoreRetentionResponse>> {
+    let res = state.engine.restore_retention_assets(req.asset_ids).await?;
     Ok(Json(res))
 }
 
