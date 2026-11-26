@@ -378,10 +378,12 @@ async fn handle_download(
                     .bytes()
                     .await
                     .map_err(|e| AppError::Immich(format!("read upstream bytes failed: {e}")))?;
-                let patched = if is_jpeg {
+                let patched = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
                     inject_jpeg_exif_lossless(&bytes, meta.canonical_taken_at, meta.tz_offset_seconds)
-                } else {
+                } else if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
                     inject_png_exif_lossless(&bytes, meta.canonical_taken_at, meta.tz_offset_seconds)
+                } else {
+                    None
                 };
                 if let Some(patched_bytes) = patched {
                     let mut resp = (StatusCode::OK, patched_bytes).into_response();

@@ -27,7 +27,7 @@ import {
 } from '../models/SyncModels';
 import { clampInt, formatBytes, sanitizeExtension, toErrorMessage } from '../utils/Formatters';
 import { CoordinatorApi } from './CoordinatorApi';
-import { GalleryRepository, HdrHeicConvertResult } from './GalleryRepository';
+import { GalleryRepository, HdrHeicConvertResult, PreparedImageResult } from './GalleryRepository';
 
 class SyncCancelledError extends Error {
   constructor() {
@@ -927,13 +927,50 @@ export class SyncRunner {
                       }
                     );
 
+                    let effectiveExt: string = fileExt;
                     let overrideExt: string | null = null;
                     let hdrConverted: boolean = false;
                     let hdrFallbackUsed: boolean = false;
+
+                    if (!isVideo) {
+                      const prepared: PreparedImageResult = await this.gallery.ensureImageRealExtAndExif(
+                        dl.filePath,
+                        effectiveExt,
+                        dlDir,
+                        asset.immich_asset_id,
+                        settings.patchExifForNonExifImages,
+                        asset.canonical_taken_at,
+                        asset.tz_offset_seconds
+                      );
+                      if (prepared.realExt !== effectiveExt) {
+                        effectiveExt = prepared.realExt;
+                        overrideExt = prepared.realExt;
+                      }
+                      if (prepared.exifPatched && prepared.sha1Hex !== null && prepared.fileSize > 0) {
+                        dl = new DownloadedFileResult(
+                          prepared.filePath,
+                          prepared.sha1Hex,
+                          prepared.fileSize,
+                          true,
+                          dl.downloadMs,
+                          dl.verifyMs
+                        );
+                      } else if (prepared.filePath !== dl.filePath) {
+                        dl = new DownloadedFileResult(
+                          prepared.filePath,
+                          dl.sha1Hex,
+                          dl.fileSize,
+                          dl.exifPatched,
+                          dl.downloadMs,
+                          dl.verifyMs
+                        );
+                      }
+                    }
+
                     if (
                       settings.convertHdrHeicToSdrJpg &&
                       !isVideo &&
-                      (fileExt === 'heic' || fileExt === 'heif')
+                      (effectiveExt === 'heic' || effectiveExt === 'heif')
                     ) {
                       const sdrJpgPath: string = `${dlDir}/${asset.immich_asset_id}_sdr.jpg`;
                       const converted: HdrHeicConvertResult | null = await this.gallery.convertHdrHeicIfNeeded(

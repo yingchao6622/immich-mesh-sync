@@ -227,18 +227,18 @@ function buildMinimalExifApp1(dtStr: string, tzStr: string): Uint8Array {
 
 /**
  * Losslessly inserts an APP1 EXIF DateTimeOriginal segment right after JPEG SOI (FF D8)
- * if the JPEG does not already contain an Exif APP1 marker.
+ * if the JPEG does not already contain an Exif APP1 marker. Returns true when modified.
  */
-function injectExifDateIntoJpegFile(jpgPath: string, dtStr: string, tzStr: string): void {
+function injectExifDateIntoJpegFile(jpgPath: string, dtStr: string, tzStr: string): boolean {
   if (dtStr.length !== 19 || tzStr.length !== 6) {
-    return;
+    return false;
   }
   let rf: fileIo.File | null = null;
   let wf: fileIo.File | null = null;
   try {
     const stat: fileIo.Stat = fileIo.statSync(jpgPath);
     if (stat.size < 4 || stat.size > 80 * 1024 * 1024) {
-      return;
+      return false;
     }
     const rawBuf: ArrayBuffer = new ArrayBuffer(stat.size);
     rf = fileIo.openSync(jpgPath, fileIo.OpenMode.READ_ONLY);
@@ -246,11 +246,11 @@ function injectExifDateIntoJpegFile(jpgPath: string, dtStr: string, tzStr: strin
     fileIo.closeSync(rf);
     rf = null;
     if (readLen < 4) {
-      return;
+      return false;
     }
     const bytes: Uint8Array = new Uint8Array(rawBuf, 0, readLen);
     if (bytes[0] !== 0xff || bytes[1] !== 0xd8) {
-      return;
+      return false;
     }
 
     // Check if an Exif APP1 segment already exists
@@ -277,7 +277,7 @@ function injectExifDateIntoJpegFile(jpgPath: string, dtStr: string, tzStr: strin
         bytes[p + 8] === 0x00 &&
         bytes[p + 9] === 0x00
       ) {
-        return; // Already has EXIF APP1
+        return false; // Already has EXIF APP1
       }
       p += 2 + segLen;
     }
@@ -293,8 +293,10 @@ function injectExifDateIntoJpegFile(jpgPath: string, dtStr: string, tzStr: strin
     fileIo.writeSync(wf.fd, patched.buffer, { length: patched.byteLength });
     fileIo.closeSync(wf);
     wf = null;
+    return true;
   } catch (_) {
     // Best-effort EXIF date injection; original converted JPEG remains valid
+    return false;
   } finally {
     if (rf !== null) {
       try {
@@ -310,6 +312,75 @@ function injectExifDateIntoJpegFile(jpgPath: string, dtStr: string, tzStr: strin
         // ignore
       }
     }
+  }
+}
+
+/**
+ * Inspects actual file header magic bytes to detect disguised formats
+ * (e.g. QQ/WeChat JPEG photos saved with a .png filename extension).
+ */
+function sniffRealImageExtension(filePath: string): string | null {
+  let rf: fileIo.File | null = null;
+  try {
+    rf = fileIo.openSync(filePath, fileIo.OpenMode.READ_ONLY);
+    const hdrBuf: ArrayBuffer = new ArrayBuffer(12);
+    const n: number = fileIo.readSync(rf.fd, hdrBuf);
+    if (n < 4) {
+      return null;
+    }
+    const b: Uint8Array = new Uint8Array(hdrBuf, 0, n);
+    if (b[0] === 0xff && b[1] === 0xd8) {
+      return 'jpg';
+    }
+    if (n >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+      return 'png';
+    }
+    if (
+      n >= 12 &&
+      b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+      b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50
+    ) {
+      return 'webp';
+    }
+    if (n >= 12 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) {
+      const brand: string = String.fromCharCode(b[8], b[9], b[10], b[11]).toLowerCase();
+      if (brand === 'heic' || brand === 'heix' || brand === 'mif1' || brand === 'msf1' || brand === 'hevc') {
+        return 'heic';
+      }
+    }
+    return null;
+  } catch (_) {
+    return null;
+  } finally {
+    if (rf !== null) {
+      try {
+        fileIo.closeSync(rf);
+      } catch (_) {
+        // ignore
+      }
+    }
+  }
+}
+
+export class PreparedImageResult {
+  filePath: string = '';
+  realExt: string = '';
+  sha1Hex: string | null = null;
+  fileSize: number = 0;
+  exifPatched: boolean = false;
+
+  constructor(
+    filePath: string,
+    realExt: string,
+    sha1Hex: string | null,
+    fileSize: number,
+    exifPatched: boolean
+  ) {
+    this.filePath = filePath;
+    this.realExt = realExt;
+    this.sha1Hex = sha1Hex;
+    this.fileSize = fileSize;
+    this.exifPatched = exifPatched;
   }
 }
 
@@ -874,6 +945,109 @@ export class GalleryRepository {
         }
       }
     }
+  }
+
+  /**
+   * Detects disguised image extensions via magic bytes (e.g. QQ/WeChat JPEG saved as .png)
+   * and ensures JPEG images that lack EXIF DateTimeOriginal (including files with a stub APP1 header
+   * stripped of capture dates by watermark/chat apps) receive the exact wall-clock DateTimeOriginal
+   * before HarmonyOS MediaLibrary indexes them.
+   */
+  async ensureImageRealExtAndExif(
+    filePath: string,
+    currentExt: string,
+    dlDir: string,
+    assetId: string,
+    patchExif: boolean,
+    canonicalTakenAtSec: number,
+    tzOffsetSeconds: number
+  ): Promise<PreparedImageResult> {
+    let finalPath: string = filePath;
+    let finalExt: string = currentExt.toLowerCase();
+
+    const sniffed: string | null = sniffRealImageExtension(filePath);
+    if (sniffed !== null && sniffed !== finalExt) {
+      const renamedPath: string = `${dlDir}/${assetId}.${sniffed}`;
+      try {
+        if (fileIo.accessSync(renamedPath)) {
+          fileIo.unlinkSync(renamedPath);
+        }
+        fileIo.renameSync(filePath, renamedPath);
+        finalPath = renamedPath;
+        finalExt = sniffed;
+      } catch (_) {
+        // Keep original path if rename fails
+      }
+    }
+
+    let exifPatched: boolean = false;
+    if (patchExif && finalExt === 'jpg' && Number.isFinite(canonicalTakenAtSec) && canonicalTakenAtSec >= 631152000) {
+      let src: image.ImageSource | null = null;
+      try {
+        src = image.createImageSource(finalPath);
+        let existingDate: string | null = null;
+        try {
+          existingDate = normalizeExifDateString(await src.getImageProperty(image.PropertyKey.DATE_TIME_ORIGINAL));
+        } catch (_) {
+          existingDate = null;
+        }
+        if (existingDate === null) {
+          const dtStr: string = formatExifWallClockFromEpoch(canonicalTakenAtSec, tzOffsetSeconds);
+          const localTzSec: number = localDeviceTzOffsetSeconds(canonicalTakenAtSec);
+          const effectiveTzSec: number = (Number.isFinite(tzOffsetSeconds) && tzOffsetSeconds !== 0)
+            ? tzOffsetSeconds
+            : localTzSec;
+          const tzStr: string = formatTzOffsetString(effectiveTzSec);
+
+          // Release ImageSource before lossless APP1 rewrite if file has no EXIF APP1 yet
+          await src.release();
+          src = null;
+
+          const insertedApp1: boolean = injectExifDateIntoJpegFile(finalPath, dtStr, tzStr);
+          if (insertedApp1) {
+            exifPatched = true;
+          } else {
+            // File already has an EXIF APP1 block (e.g. Make/Orientation stub without DateTimeOriginal);
+            // update it in-place via HarmonyOS ImageSource.modifyImageProperty.
+            src = image.createImageSource(finalPath);
+            try {
+              await src.modifyImageProperty(image.PropertyKey.DATE_TIME_ORIGINAL, dtStr);
+              try {
+                await src.modifyImageProperty(image.PropertyKey.DATE_TIME, dtStr);
+              } catch (_) {
+                // optional
+              }
+              try {
+                await src.modifyImageProperty(image.PropertyKey.OFFSET_TIME_ORIGINAL, tzStr);
+              } catch (_) {
+                // optional
+              }
+              exifPatched = true;
+            } catch (_) {
+              exifPatched = false;
+            }
+          }
+        }
+      } catch (_) {
+        // Best-effort EXIF check; keep original downloaded image
+      } finally {
+        if (src !== null) {
+          try {
+            await src.release();
+          } catch (_) {
+            // ignore
+          }
+        }
+      }
+    }
+
+    if (exifPatched) {
+      const stat: fileIo.Stat = fileIo.statSync(finalPath);
+      const sha1Hex: string = await this.computeSha1Hex(finalPath);
+      return new PreparedImageResult(finalPath, finalExt, sha1Hex, stat.size, true);
+    }
+
+    return new PreparedImageResult(finalPath, finalExt, null, 0, false);
   }
 
   /**
