@@ -27,7 +27,7 @@ import {
 } from '../models/SyncModels';
 import { clampInt, formatBytes, sanitizeExtension, toErrorMessage } from '../utils/Formatters';
 import { CoordinatorApi } from './CoordinatorApi';
-import { GalleryRepository } from './GalleryRepository';
+import { GalleryRepository, HdrHeicConvertResult } from './GalleryRepository';
 
 class SyncCancelledError extends Error {
   constructor() {
@@ -186,6 +186,8 @@ interface DownloadTaskOutcome {
   result: DownloadedFileResult | null;
   errorMsg: string | null;
   cancelled: boolean;
+  overrideExt: string | null;
+  hdrConverted: boolean;
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -742,6 +744,55 @@ export class SyncRunner {
 
           await this.gallery.refreshUserAlbumCache();
 
+          // Check which target cloud albums match an existing HarmonyOS User Album
+          const targetAlbumNames: string[] = [];
+          const seenAlbumNames: Set<string> = new Set<string>();
+          if (selectedAlbumsForApi !== null) {
+            for (let i: number = 0; i < selectedAlbumsForApi.length; i++) {
+              const rawName: string | null = selectedAlbumsForApi[i];
+              const effectiveName: string = (rawName !== null && rawName.trim().length > 0)
+                ? rawName.trim()
+                : settings.defaultUnassignedAlbum.trim();
+              if (effectiveName.length > 0 && !seenAlbumNames.has(effectiveName)) {
+                seenAlbumNames.add(effectiveName);
+                targetAlbumNames.push(effectiveName);
+              }
+            }
+          } else {
+            for (let i: number = 0; i < allAlbums.length; i++) {
+              if (allAlbums[i].missing_count <= 0) {
+                continue;
+              }
+              const rawName: string | null = allAlbums[i].album_name;
+              const effectiveName: string = (rawName !== null && rawName.trim().length > 0)
+                ? rawName.trim()
+                : settings.defaultUnassignedAlbum.trim();
+              if (effectiveName.length > 0 && !seenAlbumNames.has(effectiveName)) {
+                seenAlbumNames.add(effectiveName);
+                targetAlbumNames.push(effectiveName);
+              }
+            }
+          }
+          const matchedUserAlbums: string[] = [];
+          const missingUserAlbums: string[] = [];
+          for (let i: number = 0; i < targetAlbumNames.length; i++) {
+            const name: string = targetAlbumNames[i];
+            if (this.gallery.hasMatchingUserAlbum(name)) {
+              matchedUserAlbums.push(name);
+            } else {
+              missingUserAlbums.push(name);
+            }
+          }
+          if (matchedUserAlbums.length > 0) {
+            onLog(`📁 已匹配本机用户相册（拉取后自动归册）：${matchedUserAlbums.join('、')}`);
+          }
+          if (missingUserAlbums.length > 0) {
+            onLog(
+              `⚠️ 鸿蒙系统禁止三方应用自动新建相册，本机未找到同名用户相册：${missingUserAlbums.join('、')}。` +
+              `照片将安全保存至「图库/Immich Mesh Sync」，如需自动归入对应相册，请先在华为图库手动新建同名用户相册后再同步。`
+            );
+          }
+
           const dlDir: string = `${this.context.cacheDir}/pull_tmp`;
           try {
             if (!fileIo.accessSync(dlDir)) {
@@ -844,6 +895,7 @@ export class SyncRunner {
               const batchStartMs: number = Date.now();
               let batchBytes: number = 0;
               let batchInserted: number = 0;
+              let batchHdrConverted: number = 0;
               let sumNetMs: number = 0;
               let sumVerifyMs: number = 0;
               let sumInsertMs: number = 0;
@@ -858,7 +910,7 @@ export class SyncRunner {
                       asset.mime_type.toLowerCase().startsWith('video/');
                     const fileExt: string = sanitizeExtension(asset.original_filename, asset.mime_type, isVideo);
                     const tmpPath: string = `${dlDir}/${asset.immich_asset_id}.${fileExt}`;
-                    const dl: DownloadedFileResult = await this.withRetry(
+                    let dl: DownloadedFileResult = await this.withRetry(
                       settings.maxRetries,
                       `下载 ${asset.original_filename}`,
                       onLog,
@@ -872,12 +924,65 @@ export class SyncRunner {
                         );
                       }
                     );
-                    return { asset: asset, result: dl, errorMsg: null, cancelled: false };
+
+                    let overrideExt: string | null = null;
+                    let hdrConverted: boolean = false;
+                    if (
+                      settings.convertHdrHeicToSdrJpg &&
+                      !isVideo &&
+                      (fileExt === 'heic' || fileExt === 'heif')
+                    ) {
+                      const sdrJpgPath: string = `${dlDir}/${asset.immich_asset_id}_sdr.jpg`;
+                      const converted: HdrHeicConvertResult | null = await this.gallery.convertHdrHeicIfNeeded(
+                        dl.filePath,
+                        sdrJpgPath,
+                        asset.canonical_taken_at,
+                        async (): Promise<ArrayBuffer | null> => {
+                          return await api.fetchThumbnailBytes(asset.immich_asset_id, 'preview');
+                        }
+                      );
+                      if (converted !== null) {
+                        safeDeleteFile(dl.filePath);
+                        dl = new DownloadedFileResult(
+                          converted.filePath,
+                          converted.sha1Hex,
+                          converted.fileSize,
+                          true,
+                          dl.downloadMs,
+                          dl.verifyMs
+                        );
+                        overrideExt = 'jpg';
+                        hdrConverted = true;
+                      }
+                    }
+
+                    return {
+                      asset: asset,
+                      result: dl,
+                      errorMsg: null,
+                      cancelled: false,
+                      overrideExt: overrideExt,
+                      hdrConverted: hdrConverted
+                    };
                   } catch (err) {
                     if (err instanceof SyncCancelledError) {
-                      return { asset: asset, result: null, errorMsg: null, cancelled: true };
+                      return {
+                        asset: asset,
+                        result: null,
+                        errorMsg: null,
+                        cancelled: true,
+                        overrideExt: null,
+                        hdrConverted: false
+                      };
                     }
-                    return { asset: asset, result: null, errorMsg: toErrorMessage(err as Object), cancelled: false };
+                    return {
+                      asset: asset,
+                      result: null,
+                      errorMsg: toErrorMessage(err as Object),
+                      cancelled: false,
+                      overrideExt: null,
+                      hdrConverted: false
+                    };
                   }
                 });
               });
@@ -919,13 +1024,17 @@ export class SyncRunner {
                     asset,
                     dl.filePath,
                     settings.defaultUnassignedAlbum,
-                    true
+                    true,
+                    outcome.overrideExt
                   );
                   sumInsertMs += (Date.now() - tInsStart);
                   sumNetMs += dl.downloadMs;
                   sumVerifyMs += dl.verifyMs;
                   batchBytes += dl.fileSize;
                   batchInserted++;
+                  if (outcome.hdrConverted) {
+                    batchHdrConverted++;
+                  }
 
                   if (inserted.addedToAlbumName !== null && inserted.createdAsset !== null) {
                     let list: photoAccessHelper.PhotoAsset[] | undefined =
@@ -977,9 +1086,10 @@ export class SyncRunner {
               const avgNet: number = Math.round(sumNetMs / denom);
               const avgVerify: number = Math.round(sumVerifyMs / denom);
               const avgInsert: number = Math.round(sumInsertMs / denom);
+              const hdrNote: string = batchHdrConverted > 0 ? ` · HDR兼容转JPG ${batchHdrConverted} 项` : '';
               onLog(
                 `✓ 已升序落盘 ${batchInserted} 项（累计 ${pulledCount}）· ` +
-                `均速 ${formatBytes(batchSpeedBps)}/s · 单项均值: 下载 ${avgNet}ms / 校验 ${avgVerify}ms / 入库 ${avgInsert}ms / 归册 ${batchAlbumMs}ms`
+                `均速 ${formatBytes(batchSpeedBps)}/s${hdrNote} · 单项均值: 下载 ${avgNet}ms / 校验 ${avgVerify}ms / 入库 ${avgInsert}ms / 归册 ${batchAlbumMs}ms`
               );
 
               if (!batch.has_more) {

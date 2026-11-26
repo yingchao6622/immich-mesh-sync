@@ -69,9 +69,209 @@ function computeSha1Worker(uri: string): string {
   }
 }
 
+export class HdrHeicConvertResult {
+  filePath: string = '';
+  sha1Hex: string = '';
+  fileSize: number = 0;
+  usedServerFallback: boolean = false;
+
+  constructor(filePath: string, sha1Hex: string, fileSize: number, usedServerFallback: boolean) {
+    this.filePath = filePath;
+    this.sha1Hex = sha1Hex;
+    this.fileSize = fileSize;
+    this.usedServerFallback = usedServerFallback;
+  }
+}
+
+function padExif2(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`;
+}
+
+function writeU16LE(buf: Uint8Array, off: number, val: number): void {
+  buf[off] = val & 0xff;
+  buf[off + 1] = (val >> 8) & 0xff;
+}
+
+function writeU32LE(buf: Uint8Array, off: number, val: number): void {
+  buf[off] = val & 0xff;
+  buf[off + 1] = (val >> 8) & 0xff;
+  buf[off + 2] = (val >> 16) & 0xff;
+  buf[off + 3] = (val >>> 24) & 0xff;
+}
+
+function writeAsciiBytes(buf: Uint8Array, off: number, text: string): number {
+  for (let i: number = 0; i < text.length; i++) {
+    buf[off + i] = text.charCodeAt(i) & 0x7f;
+  }
+  buf[off + text.length] = 0;
+  return off + text.length + 1;
+}
+
+/**
+ * Builds a standard JPEG APP1 Exif 2.31 segment containing DateTimeOriginal, DateTimeDigitized,
+ * and OffsetTimeOriginal using the device's local timezone so HarmonyOS Photos preserves timeline order.
+ */
+function buildMinimalExifApp1(epochSeconds: number): Uint8Array {
+  const d: Date = new Date(epochSeconds * 1000);
+  const dtStr: string = `${d.getFullYear()}:${padExif2(d.getMonth() + 1)}:${padExif2(d.getDate())} ` +
+    `${padExif2(d.getHours())}:${padExif2(d.getMinutes())}:${padExif2(d.getSeconds())}`;
+  const tzMinEast: number = -d.getTimezoneOffset();
+  const sign: string = tzMinEast >= 0 ? '+' : '-';
+  const absMin: number = Math.abs(tzMinEast);
+  const tzStr: string = `${sign}${padExif2(Math.floor(absMin / 60))}:${padExif2(absMin % 60)}`;
+
+  // Little-Endian TIFF (115 bytes):
+  // [0..8] TIFF header, [8..26] IFD0 (ExifIFDPointer->26), [26..68] ExifIFD (3 tags), [68..115] ASCII strings
+  const tiffLen: number = 68 + 20 + 20 + 7;
+  const app1TotalLen: number = 2 + 6 + tiffLen; // length field (2) + "Exif\0\0" (6) + tiff
+  const out: Uint8Array = new Uint8Array(2 + app1TotalLen);
+
+  // APP1 marker + big-endian length + "Exif\0\0"
+  out[0] = 0xff;
+  out[1] = 0xe1;
+  out[2] = (app1TotalLen >> 8) & 0xff;
+  out[3] = app1TotalLen & 0xff;
+  out[4] = 0x45; // 'E'
+  out[5] = 0x78; // 'x'
+  out[6] = 0x69; // 'i'
+  out[7] = 0x66; // 'f'
+  out[8] = 0x00;
+  out[9] = 0x00;
+
+  const base: number = 10;
+  // TIFF header ("II", 42, IFD0 offset 8)
+  out[base] = 0x49;
+  out[base + 1] = 0x49;
+  writeU16LE(out, base + 2, 42);
+  writeU32LE(out, base + 4, 8);
+
+  // IFD0 @ 8
+  writeU16LE(out, base + 8, 1);
+  writeU16LE(out, base + 10, 0x8769);
+  writeU16LE(out, base + 12, 4);
+  writeU32LE(out, base + 14, 1);
+  writeU32LE(out, base + 18, 26);
+  writeU32LE(out, base + 22, 0);
+
+  // ExifIFD @ 26 (3 entries)
+  writeU16LE(out, base + 26, 3);
+  // 0x9003 DateTimeOriginal (20 bytes @ 68)
+  writeU16LE(out, base + 28, 0x9003);
+  writeU16LE(out, base + 30, 2);
+  writeU32LE(out, base + 32, 20);
+  writeU32LE(out, base + 36, 68);
+  // 0x9004 DateTimeDigitized (20 bytes @ 88)
+  writeU16LE(out, base + 40, 0x9004);
+  writeU16LE(out, base + 42, 2);
+  writeU32LE(out, base + 44, 20);
+  writeU32LE(out, base + 48, 88);
+  // 0x9011 OffsetTimeOriginal (7 bytes @ 108)
+  writeU16LE(out, base + 52, 0x9011);
+  writeU16LE(out, base + 54, 2);
+  writeU32LE(out, base + 56, 7);
+  writeU32LE(out, base + 60, 108);
+  // Next IFD = 0
+  writeU32LE(out, base + 64, 0);
+
+  let pos: number = base + 68;
+  pos = writeAsciiBytes(out, pos, dtStr);
+  pos = writeAsciiBytes(out, pos, dtStr);
+  writeAsciiBytes(out, pos, tzStr);
+  return out;
+}
+
+/**
+ * Losslessly inserts an APP1 EXIF DateTimeOriginal segment right after JPEG SOI (FF D8)
+ * if the JPEG does not already contain an Exif APP1 marker.
+ */
+function injectExifDateIntoJpegFile(jpgPath: string, epochSeconds: number): void {
+  if (!Number.isFinite(epochSeconds) || epochSeconds < 631152000) {
+    return;
+  }
+  let rf: fileIo.File | null = null;
+  let wf: fileIo.File | null = null;
+  try {
+    const stat: fileIo.Stat = fileIo.statSync(jpgPath);
+    if (stat.size < 4 || stat.size > 80 * 1024 * 1024) {
+      return;
+    }
+    const rawBuf: ArrayBuffer = new ArrayBuffer(stat.size);
+    rf = fileIo.openSync(jpgPath, fileIo.OpenMode.READ_ONLY);
+    const readLen: number = fileIo.readSync(rf.fd, rawBuf);
+    fileIo.closeSync(rf);
+    rf = null;
+    if (readLen < 4) {
+      return;
+    }
+    const bytes: Uint8Array = new Uint8Array(rawBuf, 0, readLen);
+    if (bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+      return;
+    }
+
+    // Check if an Exif APP1 segment already exists
+    let p: number = 2;
+    while (p + 4 <= bytes.length) {
+      if (bytes[p] !== 0xff) {
+        break;
+      }
+      const marker: number = bytes[p + 1];
+      if (marker === 0xda || marker === 0xd9) {
+        break;
+      }
+      const segLen: number = ((bytes[p + 2] & 0xff) << 8) | (bytes[p + 3] & 0xff);
+      if (segLen < 2 || p + 2 + segLen > bytes.length) {
+        break;
+      }
+      if (
+        marker === 0xe1 &&
+        segLen >= 8 &&
+        bytes[p + 4] === 0x45 &&
+        bytes[p + 5] === 0x78 &&
+        bytes[p + 6] === 0x69 &&
+        bytes[p + 7] === 0x66 &&
+        bytes[p + 8] === 0x00 &&
+        bytes[p + 9] === 0x00
+      ) {
+        return; // Already has EXIF APP1
+      }
+      p += 2 + segLen;
+    }
+
+    const app1: Uint8Array = buildMinimalExifApp1(epochSeconds);
+    const patched: Uint8Array = new Uint8Array(bytes.length + app1.length);
+    patched[0] = 0xff;
+    patched[1] = 0xd8;
+    patched.set(app1, 2);
+    patched.set(bytes.subarray(2), 2 + app1.length);
+
+    wf = fileIo.openSync(jpgPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+    fileIo.writeSync(wf.fd, patched.buffer, { length: patched.byteLength });
+    fileIo.closeSync(wf);
+    wf = null;
+  } catch (_) {
+    // Best-effort EXIF date injection; original converted JPEG remains valid
+  } finally {
+    if (rf !== null) {
+      try {
+        fileIo.closeSync(rf);
+      } catch (_) {
+        // ignore
+      }
+    }
+    if (wf !== null) {
+      try {
+        fileIo.closeSync(wf);
+      } catch (_) {
+        // ignore
+      }
+    }
+  }
+}
+
 export class GalleryRepository {
   private context: common.UIAbilityContext;
   private userAlbumCache: Map<string, photoAccessHelper.Album> = new Map<string, photoAccessHelper.Album>();
+  private userAlbumLowerCache: Map<string, string> = new Map<string, string>();
 
   constructor(context: common.UIAbilityContext) {
     this.context = context;
@@ -334,6 +534,7 @@ export class GalleryRepository {
    */
   async refreshUserAlbumCache(): Promise<void> {
     this.userAlbumCache.clear();
+    this.userAlbumLowerCache.clear();
     const helper: photoAccessHelper.PhotoAccessHelper = this.getHelper();
     const predicates: dataSharePredicates.DataSharePredicates = new dataSharePredicates.DataSharePredicates();
     let fetchResult: photoAccessHelper.FetchResult<photoAccessHelper.Album> | null = null;
@@ -349,6 +550,10 @@ export class GalleryRepository {
         const name: string = (album.albumName || '').trim();
         if (name.length > 0) {
           this.userAlbumCache.set(name, album);
+          const lower: string = name.toLowerCase();
+          if (!this.userAlbumLowerCache.has(lower)) {
+            this.userAlbumLowerCache.set(lower, name);
+          }
         }
       }
     } catch (_) {
@@ -356,6 +561,178 @@ export class GalleryRepository {
     } finally {
       if (fetchResult !== null) {
         fetchResult.close();
+      }
+    }
+  }
+
+  /**
+   * Resolves a cloud album name to an existing HarmonyOS User Album name (exact or case-insensitive).
+   */
+  resolveMatchedUserAlbum(desiredAlbum: string): string | null {
+    const clean: string = desiredAlbum.trim();
+    if (clean.length === 0) {
+      return null;
+    }
+    if (this.userAlbumCache.has(clean)) {
+      return clean;
+    }
+    const matched: string | undefined = this.userAlbumLowerCache.get(clean.toLowerCase());
+    return matched !== undefined ? matched : null;
+  }
+
+  hasMatchingUserAlbum(albumName: string): boolean {
+    return this.resolveMatchedUserAlbum(albumName) !== null;
+  }
+
+  /**
+   * Checks whether a downloaded HEIC/HEIF file is HDR (e.g. iOS 10-bit PQ HDR screenshot that
+   * HarmonyOS Photos mislabels as HDR Vivid and renders black).
+   * - Normal SDR HEIC (!info.isHdr): returns null immediately (zero touch, lossless original).
+   * - HDR HEIC (info.isHdr === true):
+   *   Tier 1: Decodes locally as SDR PixelMap, verifies decoded pixels aren't all-black, and packs
+   *           to full-resolution 95% SDR JPEG + injects original EXIF DateTimeOriginal.
+   *   Tier 2: If HarmonyOS's local HEIF decoder outputs an all-black frame for Apple 10-bit PQ HEIC,
+   *           falls back to Immich's server-rendered SDR preview, converts to JPEG + injects EXIF date.
+   */
+  async convertHdrHeicIfNeeded(
+    heicFilePath: string,
+    targetJpgPath: string,
+    canonicalTakenAtSec: number,
+    fetchFallbackPreview: () => Promise<ArrayBuffer | null>
+  ): Promise<HdrHeicConvertResult | null> {
+    let src: image.ImageSource | null = null;
+    let probePm: image.PixelMap | null = null;
+    let fullPm: image.PixelMap | null = null;
+    let previewSrc: image.ImageSource | null = null;
+    let packer: image.ImagePacker | null = null;
+    let outFile: fileIo.File | null = null;
+
+    try {
+      src = image.createImageSource(heicFilePath);
+      const info: image.ImageInfo = src.getImageInfoSync();
+      if (!info.isHdr) {
+        return null;
+      }
+
+      // Tier 1 probe: check whether HarmonyOS's native HEIF decoder produces real SDR pixels or all-black
+      let localDecodeUsable: boolean = false;
+      try {
+        probePm = await src.createPixelMap({
+          desiredDynamicRange: image.DecodingDynamicRange.SDR,
+          desiredPixelFormat: image.PixelMapFormat.RGBA_8888,
+          desiredSize: { width: 64, height: 64 }
+        });
+        const byteCount: number = probePm.getPixelBytesNumber();
+        if (byteCount > 0) {
+          const probeBuf: ArrayBuffer = new ArrayBuffer(byteCount);
+          probePm.readPixelsToBufferSync(probeBuf);
+          const pixels: Uint8Array = new Uint8Array(probeBuf);
+          // Sample across the 64x64 RGBA buffer; if any RGB channel > 8, local SDR decode succeeded
+          const stride: number = Math.max(4, Math.floor(pixels.length / 256) * 4);
+          for (let i: number = 0; i + 2 < pixels.length; i += stride) {
+            if (pixels[i] > 8 || pixels[i + 1] > 8 || pixels[i + 2] > 8) {
+              localDecodeUsable = true;
+              break;
+            }
+          }
+        }
+      } catch (_) {
+        localDecodeUsable = false;
+      } finally {
+        if (probePm !== null) {
+          try {
+            await probePm.release();
+          } catch (_) {
+            // ignore
+          }
+          probePm = null;
+        }
+      }
+
+      packer = image.createImagePacker();
+      const packOpts: image.PackingOption = {
+        format: 'image/jpeg',
+        quality: 95,
+        desiredDynamicRange: image.PackingDynamicRange.SDR,
+        needsPackProperties: false
+      };
+
+      let usedServerFallback: boolean = false;
+      outFile = fileIo.openSync(
+        targetJpgPath,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
+      );
+
+      if (localDecodeUsable) {
+        fullPm = await src.createPixelMap({
+          desiredDynamicRange: image.DecodingDynamicRange.SDR
+        });
+        await packer.packToFile(fullPm, outFile.fd, packOpts);
+      } else {
+        // Tier 2: Immich server-rendered SDR preview (properly tone-mapped by libvips/libheif)
+        const previewBytes: ArrayBuffer | null = await fetchFallbackPreview();
+        if (previewBytes === null || previewBytes.byteLength <= 0) {
+          return null;
+        }
+        previewSrc = image.createImageSource(previewBytes);
+        await packer.packToFile(previewSrc, outFile.fd, packOpts);
+        usedServerFallback = true;
+      }
+
+      fileIo.closeSync(outFile);
+      outFile = null;
+
+      injectExifDateIntoJpegFile(targetJpgPath, canonicalTakenAtSec);
+      const stat: fileIo.Stat = fileIo.statSync(targetJpgPath);
+      if (stat.size <= 0) {
+        return null;
+      }
+      const sha1Hex: string = await this.computeSha1Hex(targetJpgPath);
+      return new HdrHeicConvertResult(targetJpgPath, sha1Hex, stat.size, usedServerFallback);
+    } catch (_) {
+      try {
+        if (fileIo.accessSync(targetJpgPath)) {
+          fileIo.unlinkSync(targetJpgPath);
+        }
+      } catch (_) {
+        // ignore
+      }
+      return null;
+    } finally {
+      if (outFile !== null) {
+        try {
+          fileIo.closeSync(outFile);
+        } catch (_) {
+          // ignore
+        }
+      }
+      if (fullPm !== null) {
+        try {
+          await fullPm.release();
+        } catch (_) {
+          // ignore
+        }
+      }
+      if (previewSrc !== null) {
+        try {
+          await previewSrc.release();
+        } catch (_) {
+          // ignore
+        }
+      }
+      if (src !== null) {
+        try {
+          await src.release();
+        } catch (_) {
+          // ignore
+        }
+      }
+      if (packer !== null) {
+        try {
+          await packer.release();
+        } catch (_) {
+          // ignore
+        }
       }
     }
   }
@@ -369,7 +746,8 @@ export class GalleryRepository {
     item: PullAssetItemDto,
     downloadedFilePath: string,
     defaultAlbumName: string,
-    deferAlbumLink: boolean = false
+    deferAlbumLink: boolean = false,
+    overrideExt: string | null = null
   ): Promise<InsertedAssetResult> {
     const helper: photoAccessHelper.PhotoAccessHelper = this.getHelper();
     const isVideo: boolean = item.media_type.toUpperCase() === 'VIDEO' ||
@@ -377,7 +755,9 @@ export class GalleryRepository {
     const photoType: photoAccessHelper.PhotoType = isVideo
       ? photoAccessHelper.PhotoType.VIDEO
       : photoAccessHelper.PhotoType.IMAGE;
-    const ext: string = sanitizeExtension(item.original_filename, item.mime_type, isVideo);
+    const ext: string = (overrideExt !== null && overrideExt.trim().length > 0)
+      ? overrideExt.trim().toLowerCase()
+      : sanitizeExtension(item.original_filename, item.mime_type, isVideo);
     const title: string = extractBaseTitle(item.original_filename);
 
     const createOptions: photoAccessHelper.CreateOptions = {
@@ -414,9 +794,7 @@ export class GalleryRepository {
     const desiredAlbum: string = (item.album_name !== null && item.album_name !== undefined && item.album_name.trim().length > 0)
       ? item.album_name.trim()
       : defaultAlbumName.trim();
-    const matchedAlbum: string | null = (desiredAlbum.length > 0 && this.userAlbumCache.has(desiredAlbum))
-      ? desiredAlbum
-      : null;
+    const matchedAlbum: string | null = this.resolveMatchedUserAlbum(desiredAlbum);
 
     if (deferAlbumLink) {
       return new InsertedAssetResult(createdUri, actualModSec, matchedAlbum, matchedAlbum !== null ? createdAsset : null);
@@ -437,10 +815,11 @@ export class GalleryRepository {
    * Adds multiple newly created PhotoAssets into a cached HarmonyOS User Album in a single Binder IPC.
    */
   async addAssetsToUserAlbumBatch(albumName: string, assets: photoAccessHelper.PhotoAsset[]): Promise<number> {
-    if (assets.length === 0 || !this.userAlbumCache.has(albumName)) {
+    const resolved: string | null = this.resolveMatchedUserAlbum(albumName);
+    if (assets.length === 0 || resolved === null) {
       return 0;
     }
-    const targetAlbum: photoAccessHelper.Album | undefined = this.userAlbumCache.get(albumName);
+    const targetAlbum: photoAccessHelper.Album | undefined = this.userAlbumCache.get(resolved);
     if (targetAlbum === undefined) {
       return 0;
     }

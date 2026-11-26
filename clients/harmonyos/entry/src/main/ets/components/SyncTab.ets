@@ -8,6 +8,30 @@ import {
 import { formatBytes, formatSpeed } from '../utils/Formatters';
 
 @Component
+struct SyncStatTile {
+  @Prop label: string = '';
+  @Prop value: number = 0;
+  @Prop accentColor: string = '#2563EB';
+
+  build() {
+    Column({ space: 4 }) {
+      Text(`${this.value}`)
+        .fontSize(20)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(this.accentColor)
+      Text(this.label)
+        .fontSize(12)
+        .fontColor('#64748B')
+    }
+    .layoutWeight(1)
+    .padding({ top: 10, bottom: 10 })
+    .backgroundColor('#F8FAFC')
+    .borderRadius(12)
+    .alignItems(HorizontalAlign.Center)
+  }
+}
+
+@Component
 export struct SyncTab {
   @Prop hasPermissions: boolean = false;
   @Link progress: SyncProgress;
@@ -42,24 +66,6 @@ export struct SyncTab {
       default:
         return '#475569';
     }
-  }
-
-  @Builder
-  StatTile(label: string, value: number, accentColor: string) {
-    Column({ space: 4 }) {
-      Text(`${value}`)
-        .fontSize(20)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(accentColor)
-      Text(label)
-        .fontSize(12)
-        .fontColor('#64748B')
-    }
-    .layoutWeight(1)
-    .padding({ top: 10, bottom: 10 })
-    .backgroundColor('#F8FAFC')
-    .borderRadius(12)
-    .alignItems(HorizontalAlign.Center)
   }
 
   build() {
@@ -142,10 +148,10 @@ export struct SyncTab {
           }
 
           Row({ space: 8 }) {
-            this.StatTile('上传', this.progress.uploadedCount, '#2563EB')
-            this.StatTile('秒传', this.progress.linkedCount, '#0D9488')
-            this.StatTile('拉取', this.progress.pulledCount, '#7C3AED')
-            this.StatTile('留存', this.progress.archivedCount, '#D97706')
+            SyncStatTile({ label: '上传', value: this.progress.uploadedCount, accentColor: '#2563EB' })
+            SyncStatTile({ label: '秒传', value: this.progress.linkedCount, accentColor: '#0D9488' })
+            SyncStatTile({ label: '拉取', value: this.progress.pulledCount, accentColor: '#7C3AED' })
+            SyncStatTile({ label: '留存', value: this.progress.archivedCount, accentColor: '#D97706' })
           }
           .width('100%')
 

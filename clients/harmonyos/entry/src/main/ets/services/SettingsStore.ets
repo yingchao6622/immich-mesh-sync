@@ -58,6 +58,7 @@ export class SettingsStore {
     s.pullBatchSize = clampInt(Number(await p.get('pull_batch_size', 100)), 20, 500);
     s.maxRetries = clampInt(Number(await p.get('max_retries', 3)), 0, 5);
     s.patchExifForNonExifImages = Boolean(await p.get('patch_exif', true));
+    s.convertHdrHeicToSdrJpg = Boolean(await p.get('convert_hdr_heic_to_sdr_jpg', true));
     s.keepScreenOn = Boolean(await p.get('keep_screen_on', true));
     const defaultAlbum: string = String(await p.get('default_unassigned_album', 'Camera')).trim();
     s.defaultUnassignedAlbum = defaultAlbum.length > 0 ? defaultAlbum : 'Camera';
@@ -80,6 +81,7 @@ export class SettingsStore {
     await p.put('pull_batch_size', clampInt(s.pullBatchSize, 20, 500));
     await p.put('max_retries', clampInt(s.maxRetries, 0, 5));
     await p.put('patch_exif', s.patchExifForNonExifImages);
+    await p.put('convert_hdr_heic_to_sdr_jpg', s.convertHdrHeicToSdrJpg);
     await p.put('keep_screen_on', s.keepScreenOn);
     await p.put('default_unassigned_album', s.defaultUnassignedAlbum.trim() || 'Camera');
     await p.put('sync_albums_on_upload', s.syncAlbumsOnUpload);

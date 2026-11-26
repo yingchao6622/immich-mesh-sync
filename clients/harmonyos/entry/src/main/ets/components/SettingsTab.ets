@@ -1,6 +1,77 @@
 import { SyncSettings } from '../models/SyncModels';
 
 @Component
+struct SettingSliderRow {
+  @Prop label: string = '';
+  @Prop value: number = 0;
+  @Prop min: number = 0;
+  @Prop max: number = 10;
+  @Prop step: number = 1;
+  @Prop unit: string = '';
+  onValueChange: (v: number) => void = () => {};
+
+  build() {
+    Column({ space: 4 }) {
+      Row() {
+        Text(this.label)
+          .fontSize(14)
+          .fontColor('#1E293B')
+        Blank()
+        Text(`${Math.round(this.value)}${this.unit}`)
+          .fontSize(13)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#2563EB')
+      }
+      .width('100%')
+
+      Slider({
+        value: this.value,
+        min: this.min,
+        max: this.max,
+        step: this.step,
+        style: SliderStyle.OutSet
+      })
+        .blockColor('#2563EB')
+        .selectedColor('#2563EB')
+        .trackColor('#CBD5E1')
+        .onChange((v: number) => this.onValueChange(v))
+    }
+    .width('100%')
+  }
+}
+
+@Component
+struct SettingSwitchRow {
+  @Prop title: string = '';
+  @Prop subtitle: string = '';
+  @Prop isOn: boolean = false;
+  onToggleChange: (v: boolean) => void = () => {};
+
+  build() {
+    Row({ space: 12 }) {
+      Column({ space: 2 }) {
+        Text(this.title)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#0F172A')
+        Text(this.subtitle)
+          .fontSize(12)
+          .fontColor('#64748B')
+          .lineHeight(17)
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      Toggle({ type: ToggleType.Switch, isOn: this.isOn })
+        .selectedColor('#2563EB')
+        .onChange((checked: boolean) => this.onToggleChange(checked))
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+  }
+}
+
+@Component
 export struct SettingsTab {
   @Prop @Watch('onInitialSettingsChange') initialSettings: SyncSettings = new SyncSettings();
   @Prop isBusy: boolean = false;
@@ -17,6 +88,7 @@ export struct SettingsTab {
   @State pullBatchSize: number = 100;
   @State maxRetries: number = 3;
   @State patchExif: boolean = true;
+  @State convertHdrHeicToSdrJpg: boolean = true;
   @State keepScreenOn: boolean = true;
   @State syncAlbumsOnUpload: boolean = true;
   @State defaultUnassignedAlbum: string = 'Camera';
@@ -41,6 +113,7 @@ export struct SettingsTab {
     this.pullBatchSize = s.pullBatchSize;
     this.maxRetries = s.maxRetries;
     this.patchExif = s.patchExifForNonExifImages;
+    this.convertHdrHeicToSdrJpg = s.convertHdrHeicToSdrJpg;
     this.keepScreenOn = s.keepScreenOn;
     this.syncAlbumsOnUpload = s.syncAlbumsOnUpload;
     this.defaultUnassignedAlbum = s.defaultUnassignedAlbum;
@@ -59,64 +132,11 @@ export struct SettingsTab {
     next.pullBatchSize = Math.round(this.pullBatchSize);
     next.maxRetries = Math.round(this.maxRetries);
     next.patchExifForNonExifImages = this.patchExif;
+    next.convertHdrHeicToSdrJpg = this.convertHdrHeicToSdrJpg;
     next.keepScreenOn = this.keepScreenOn;
     next.syncAlbumsOnUpload = this.syncAlbumsOnUpload;
     next.defaultUnassignedAlbum = this.defaultUnassignedAlbum.trim() || 'Camera';
     this.onSave(next);
-  }
-
-  @Builder
-  SliderRow(label: string, value: number, min: number, max: number, step: number, unit: string, onChange: (v: number) => void) {
-    Column({ space: 4 }) {
-      Row() {
-        Text(label)
-          .fontSize(14)
-          .fontColor('#1E293B')
-        Blank()
-        Text(`${Math.round(value)}${unit}`)
-          .fontSize(13)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#2563EB')
-      }
-      .width('100%')
-
-      Slider({
-        value: value,
-        min: min,
-        max: max,
-        step: step,
-        style: SliderStyle.OutSet
-      })
-        .blockColor('#2563EB')
-        .selectedColor('#2563EB')
-        .trackColor('#CBD5E1')
-        .onChange((v: number) => onChange(v))
-    }
-    .width('100%')
-  }
-
-  @Builder
-  SwitchRow(title: string, subtitle: string, isOn: boolean, onChange: (v: boolean) => void) {
-    Row({ space: 12 }) {
-      Column({ space: 2 }) {
-        Text(title)
-          .fontSize(14)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#0F172A')
-        Text(subtitle)
-          .fontSize(12)
-          .fontColor('#64748B')
-          .lineHeight(17)
-      }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-
-      Toggle({ type: ToggleType.Switch, isOn: isOn })
-        .selectedColor('#2563EB')
-        .onChange((checked: boolean) => onChange(checked))
-    }
-    .width('100%')
-    .alignItems(VerticalAlign.Center)
   }
 
   build() {
@@ -201,23 +221,71 @@ export struct SettingsTab {
             .fontWeight(FontWeight.Bold)
             .fontColor('#0F172A')
 
-          this.SliderRow('SHA-1 并发路数', this.hashConcurrency, 1, 8, 1, ' 路', (v: number) => {
-            this.hashConcurrency = v;
+          SettingSliderRow({
+            label: 'SHA-1 并发路数',
+            value: this.hashConcurrency,
+            min: 1,
+            max: 8,
+            step: 1,
+            unit: ' 路',
+            onValueChange: (v: number) => {
+              this.hashConcurrency = v;
+            }
           })
-          this.SliderRow('小文件上传并发', this.smallUploadConcurrency, 1, 12, 1, ' 路', (v: number) => {
-            this.smallUploadConcurrency = v;
+          SettingSliderRow({
+            label: '小文件上传并发',
+            value: this.smallUploadConcurrency,
+            min: 1,
+            max: 12,
+            step: 1,
+            unit: ' 路',
+            onValueChange: (v: number) => {
+              this.smallUploadConcurrency = v;
+            }
           })
-          this.SliderRow('大视频上传并发', this.largeUploadConcurrency, 1, 4, 1, ' 路', (v: number) => {
-            this.largeUploadConcurrency = v;
+          SettingSliderRow({
+            label: '大视频上传并发',
+            value: this.largeUploadConcurrency,
+            min: 1,
+            max: 4,
+            step: 1,
+            unit: ' 路',
+            onValueChange: (v: number) => {
+              this.largeUploadConcurrency = v;
+            }
           })
-          this.SliderRow('拉取下载并发', this.downloadConcurrency, 1, 16, 1, ' 路', (v: number) => {
-            this.downloadConcurrency = v;
+          SettingSliderRow({
+            label: '拉取下载并发',
+            value: this.downloadConcurrency,
+            min: 1,
+            max: 16,
+            step: 1,
+            unit: ' 路',
+            onValueChange: (v: number) => {
+              this.downloadConcurrency = v;
+            }
           })
-          this.SliderRow('单次拉取批次大小', this.pullBatchSize, 20, 300, 20, ' 项', (v: number) => {
-            this.pullBatchSize = v;
+          SettingSliderRow({
+            label: '单次拉取批次大小',
+            value: this.pullBatchSize,
+            min: 20,
+            max: 300,
+            step: 20,
+            unit: ' 项',
+            onValueChange: (v: number) => {
+              this.pullBatchSize = v;
+            }
           })
-          this.SliderRow('单文件失败重试次数', this.maxRetries, 0, 5, 1, ' 次', (v: number) => {
-            this.maxRetries = v;
+          SettingSliderRow({
+            label: '单文件失败重试次数',
+            value: this.maxRetries,
+            min: 0,
+            max: 5,
+            step: 1,
+            unit: ' 次',
+            onValueChange: (v: number) => {
+              this.maxRetries = v;
+            }
           })
         }
         .width('100%')
@@ -233,32 +301,41 @@ export struct SettingsTab {
             .fontWeight(FontWeight.Bold)
             .fontColor('#0F172A')
 
-          this.SwitchRow(
-            '无 EXIF 图片自动无损补写拍摄时间',
-            '拉取缺失 EXIF 的 JPEG/PNG（微信、QQ、截屏等）时，由服务端动态无损注入拍摄时间，不重编码画质。',
-            this.patchExif,
-            (v: boolean) => {
+          SettingSwitchRow({
+            title: '无 EXIF 图片自动无损补写拍摄时间',
+            subtitle: '拉取缺失 EXIF 的 JPEG/PNG（微信、QQ、截屏等）时，由服务端动态无损注入拍摄时间，不重编码画质。',
+            isOn: this.patchExif,
+            onToggleChange: (v: boolean) => {
               this.patchExif = v;
             }
-          )
+          })
 
-          this.SwitchRow(
-            '上传时携带鸿蒙用户相册名称',
-            '将本机用户相册名称上报至服务端，便于跨设备保持一致的相册归类。',
-            this.syncAlbumsOnUpload,
-            (v: boolean) => {
+          SettingSwitchRow({
+            title: 'HDR HEIF 自动转 SDR JPG（防黑屏）',
+            subtitle: '修复 iPhone 10-bit HDR HEIC 截图在鸿蒙图库显示黑屏的问题（保留拍摄时间，普通 SDR HEIC 不受影响）。',
+            isOn: this.convertHdrHeicToSdrJpg,
+            onToggleChange: (v: boolean) => {
+              this.convertHdrHeicToSdrJpg = v;
+            }
+          })
+
+          SettingSwitchRow({
+            title: '上传时携带鸿蒙用户相册名称',
+            subtitle: '将本机用户相册名称上报至服务端，便于跨设备保持一致的相册归类。',
+            isOn: this.syncAlbumsOnUpload,
+            onToggleChange: (v: boolean) => {
               this.syncAlbumsOnUpload = v;
             }
-          )
+          })
 
-          this.SwitchRow(
-            '同步期间保持屏幕常亮',
-            '避免前台长时间批量同步时锁屏导致系统中断网络或媒体写入。',
-            this.keepScreenOn,
-            (v: boolean) => {
+          SettingSwitchRow({
+            title: '同步期间保持屏幕常亮',
+            subtitle: '避免前台长时间批量同步时锁屏导致系统中断网络或媒体写入。',
+            isOn: this.keepScreenOn,
+            onToggleChange: (v: boolean) => {
               this.keepScreenOn = v;
             }
-          )
+          })
 
           Column({ space: 4 }) {
             Text('未分类照片默认归属相册名')

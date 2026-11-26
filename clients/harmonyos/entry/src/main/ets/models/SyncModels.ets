@@ -308,6 +308,7 @@ export class SyncSettings {
   pullBatchSize: number = 100;
   maxRetries: number = 3;
   patchExifForNonExifImages: boolean = true;
+  convertHdrHeicToSdrJpg: boolean = true;
   keepScreenOn: boolean = true;
   defaultUnassignedAlbum: string = 'Camera';
   syncAlbumsOnUpload: boolean = true;
@@ -330,6 +331,7 @@ export class SyncSettings {
     c.pullBatchSize = this.pullBatchSize;
     c.maxRetries = this.maxRetries;
     c.patchExifForNonExifImages = this.patchExifForNonExifImages;
+    c.convertHdrHeicToSdrJpg = this.convertHdrHeicToSdrJpg;
     c.keepScreenOn = this.keepScreenOn;
     c.defaultUnassignedAlbum = this.defaultUnassignedAlbum;
     c.syncAlbumsOnUpload = this.syncAlbumsOnUpload;
