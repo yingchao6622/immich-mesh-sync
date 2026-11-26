@@ -1,0 +1,85 @@
+name: iOS IPA Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "clients/ios/**"
+      - ".github/workflows/ios-build.yml"
+  pull_request:
+    paths:
+      - "clients/ios/**"
+      - ".github/workflows/ios-build.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    name: Build iOS IPA (Xcode 16)
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen
+          xcodegen --version
+          xcodebuild -version
+
+      - name: Generate Xcode project
+        working-directory: clients/ios
+        run: xcodegen generate
+
+      - name: Build Unsigned Release iOS App
+        working-directory: clients/ios
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ImmichMeshSync.xcodeproj \
+            -scheme ImmichMeshSync \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package Unsigned IPA (for AltStore / SideStore / Sideloadly / TrollStore)
+        run: |
+          set -euo pipefail
+          mkdir -p dist Payload
+          APP_PATH="clients/ios/build/DerivedData/Build/Products/Release-iphoneos/ImmichMeshSync.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::Built ImmichMeshSync.app not found at $APP_PATH"
+            find clients/ios/build -maxdepth 5
+            exit 1
+          fi
+          cp -R "$APP_PATH" Payload/
+          zip -qry dist/immich-mesh-sync-ios-unsigned.ipa Payload
+          rm -rf Payload
+          (cd dist && shasum -a 256 *.ipa > SHA256SUMS-ios.txt)
+          ls -lh dist/
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: immich-mesh-sync-ios-ipa
+          path: dist/
+          retention-days: 30
+
+      - name: Attach IPA to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" dist/* --clobber

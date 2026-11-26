@@ -44,7 +44,7 @@ Cross-platform (**Android / HarmonyOS 5·6·7 / iOS**) full-mirror photo & video
 | Coordinator Server (M1) | [`server/`](server/) | Rust 2024 + Axum + SQLite WAL | ✅ Implemented & verified on x86_64 and ARM64 (GHCR multi-arch) |
 | Android Client (M2) | [`clients/android/`](clients/android/) | Kotlin + Jetpack Compose + `MediaStore` + OkHttp | ✅ Implemented & verified on device (signed Release APK CI) |
 | HarmonyOS 5/6/7 Client (M3a) | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` + `rcp` + `TaskPool` | ✅ Implemented & verified on HarmonyOS 7 device (signed HAP CI) |
-| iOS Client (M3b) | [`clients/ios/`](clients/ios/) | Swift + SwiftUI + `PhotoKit` | 🚧 Planned (see [`ROADMAP.md`](ROADMAP.md)) |
+| iOS Client (M3b) | [`clients/ios/`](clients/ios/) | Swift + SwiftUI + `PhotoKit` + `ImageIO` | 🧪 Full sync flow & GitHub Actions IPA build implemented (ready for device testing) |
 
 ---
 

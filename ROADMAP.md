@@ -37,29 +37,35 @@
 
 ---
 
-## 🔜 近期规划 / Near-Term (`v0.8.x`)
+## 🚧 进行中 / In Progress (`v0.8.0`)
+
+### M3b — iOS 原生客户端 (`clients/ios/`)
+- [x] **纯 Swift + SwiftUI + `PhotoKit` 原生架构**：零第三方运行时依赖，完整实现 `v1` 协议与 Android / HarmonyOS 双端全功能拉齐（含 4 标签 UI、「本机已删 · 待留存」可视化卡片、魔数伪装格式修正、无损 `ImageIO` EXIF 补写、自动创建并归入 iOS 相册与本地元数据扫描缓存）。
+- [x] **GitHub Actions `macos-15` 自动构建 IPA 流水线**：基于 XcodeGen 自动编译产出 `immich-mesh-sync-ios-unsigned.ipa`（支持 AltStore / SideStore / Sideloadly / TrollStore 安装）。
+- [ ] **iOS 真机全量实测验证**：验证 5 万+ 图库首扫速度、4K 大视频上传、升序入库与 iOS 相册归类表现，完成实测后发布 `v0.8.0` 正式版。
+- [ ] **Live Photo（实况照片）与 ProRAW 原生配对往返同步**。
+
+---
+
+## 🔜 近期规划 / Near-Term (`v0.8.x` — 体验打磨组合包)
 
 - [ ] **HarmonyOS 正式 ACL Release 签名证书切换**
   - 完成华为 AGC `READ_IMAGEVIDEO` / `WRITE_IMAGEVIDEO` 正式 Release 权限审批后，由短期调试 Profile 平滑切换为长期 Release 签名。
 - [ ] **服务端可选全分辨率 HEIC 兼容转码（Opt-in）**
   - 在 Coordinator 侧提供可选的 `libheif` / `ffmpeg` 高质量转码参数（如 `?heic_compat=standard_heic|jpg`），将 iOS 10-bit/4:4:4 特殊 HEIC 截图按 100% 原分辨率转为 Android / 鸿蒙通用兼容的标准 8-bit 4:2:0 `.heic` 或 `.jpg`，无需依赖 Immich 预览图分辨率。
-- [ ] **显式 `Option<i32>` 时区语义增强**
-  - 在协议与数据库中区分「EXIF 未携带时区偏移 (`None`)」与「显式位于 `UTC+00:00` (`Some(0)`)」，完善英国/爱尔兰/冰岛/葡萄牙等零时区旅行照片的边界处理。
-- [ ] **动态照片（Live Photo / Moving Photo）配对同步**
-  - 研究并支持跨 Android / HarmonyOS / iOS / Immich 的实况照片（静态图 + 短视频配对）关联同步。
-- [ ] **上传侧相册过滤与白名单/黑名单**
+- [ ] **上传侧按本地相册勾选过滤与目录忽略规则**
   - 支持在客户端预览与设置中按本地相册勾选上传或忽略特定目录（如缓存图、表情包目录）。
 - [ ] **HarmonyOS 本地已拉取时间校准工具**
   - 提供与 Android 对齐的一键校准已拉取资产时间工具。
+- [ ] **显式 `Option<i32>` 时区语义增强**
+  - 在协议与数据库中区分「EXIF 未携带时区偏移 (`None`)」与「显式位于 `UTC+00:00` (`Some(0)`)」，完善英国/爱尔兰/冰岛/葡萄牙等零时区旅行照片的边界处理。
+- [ ] **跨端动态照片（Live Photo / Moving Photo）配对同步**
+  - 打通 Android / HarmonyOS / iOS / Immich 之间的实况照片（静态图 + 短视频配对）关联同步。
 
 ---
 
-## 🚀 中期规划 / Mid-Term (`v0.9.x`)
+## 🚀 中期规划 / Mid-Term (`v0.9.x` — 日常无感化)
 
-- [ ] **M3b — iOS 原生客户端 (`clients/ios/`)**
-  - 基于 Swift + SwiftUI + `PhotoKit` 实现完整 `v1` 同步协议。
-  - 原生支持 Apple Live Photo、ProRAW 与 HDR HEIC 无损往返同步，以及 `PHAssetCollection` 相册双向映射。
-  - 提供 GitHub Actions 自动构建（AltStore / SideStore / 自签 IPA & TestFlight 适配）。
 - [ ] **增量媒体库变更监听（告别每次全量扫描）**
   - 接入 Android `MediaStore` Generation、HarmonyOS `PhotoAccessHelper` 变更监听与 iOS `PHChange` 增量游标，将 5 万～10 万张图库的日常同步扫描时间从数秒缩短至毫秒级。
 - [ ] **充电 + Wi-Fi 后台定时自动同步**
@@ -67,7 +73,7 @@
 
 ---
 
-## 🌐 长期愿景 / Long-Term (`v1.0+`)
+## 🌐 长期愿景 / Long-Term (`v1.0+` — 管理面板与网格扩展)
 
 - [ ] **Coordinator Web 管理面板**
   - 内置轻量 Web UI：查看已接入设备状态、历史同步记录、吞吐曲线，并支持一站式可视化复核「本地已删-待复核」留存资产（一键恢复或永久清理）。

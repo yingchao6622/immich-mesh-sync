@@ -44,7 +44,7 @@
 | 协调服务端（M1） | [`server/`](server/) | Rust 2024 + Axum + SQLite WAL | ✅ 已完成并通过 x86_64 与 ARM64 实测（GHCR 多架构镜像） |
 | Android 客户端（M2） | [`clients/android/`](clients/android/) | Kotlin + Jetpack Compose + `MediaStore` + OkHttp | ✅ 已完成并真机实测通过（Release 自动签名 APK） |
 | HarmonyOS 5/6/7 客户端（M3a） | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` + `rcp` + `TaskPool` | ✅ 已完成并真机实测通过（Release 自动签名 HAP） |
-| iOS 客户端（M3b） | [`clients/ios/`](clients/ios/) | Swift + SwiftUI + `PhotoKit` | 🚧 规划中（见 [`ROADMAP.md`](ROADMAP.md)） |
+| iOS 客户端（M3b） | [`clients/ios/`](clients/ios/) | Swift + SwiftUI + `PhotoKit` + `ImageIO` | 🧪 已实现完整同步链路与 GitHub Actions 自动打包 IPA（待真机实测） |
 
 ---
 
