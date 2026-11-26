@@ -32,9 +32,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/health", get(handle_health))
         .route("/api/v1/admin/bootstrap-immich", post(handle_bootstrap))
         .route("/api/v1/devices/register", post(handle_register_device))
-        .route("/api/v1/sync/manifest", post(handle_manifest))
-        .route("/api/v1/sync/confirm-deletes", post(handle_confirm_deletes))
-        .route("/api/v1/sync/check-hashes", post(handle_check_hashes))
+        .route(
+            "/api/v1/sync/manifest",
+            post(handle_manifest).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/sync/confirm-deletes",
+            post(handle_confirm_deletes).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/sync/check-hashes",
+            post(handle_check_hashes).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route(
             "/api/v1/sync/upload",
             post(handle_upload).layer(DefaultBodyLimit::disable()),
@@ -43,8 +52,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/sync/download/{asset_id}", get(handle_download))
         .route("/api/v1/sync/thumbnail/{asset_id}", get(handle_thumbnail))
         .route("/api/v1/sync/device-timestamps", get(handle_device_timestamps))
-        .route("/api/v1/sync/ack-pulled", post(handle_ack_pulled))
-        .route("/api/v1/sync/ack-cleaned", post(handle_ack_cleaned))
+        .route(
+            "/api/v1/sync/ack-pulled",
+            post(handle_ack_pulled).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/sync/ack-cleaned",
+            post(handle_ack_cleaned).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             bearer_auth_middleware,

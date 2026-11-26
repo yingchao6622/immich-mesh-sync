@@ -1621,5 +1621,56 @@ async fn test_immich_v3_album_mapping_via_timeline_buckets() {
     );
 }
 
+#[tokio::test]
+async fn test_large_harmonyos_manifest_over_2mb_succeeds() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(3, 4, 2)));
+    let immich_url = start_mock_immich(mock_state).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _) = build_test_app(immich_url, &tmp);
+
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/devices/register",
+        json!({
+            "device_id": "harmonyos-large-gallery",
+            "platform": "harmonyos",
+            "device_name": "HarmonyOS 55k Test"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 25,000 items with HarmonyOS PhotoAccessHelper URIs (~3.8 MB JSON, well above Axum's 2 MB default limit)
+    let items: Vec<Value> = (0..25_000)
+        .map(|i| {
+            json!({
+                "local_id": format!("file://media/Photo/{i}/IMG_20261126_{i:06}/IMG_20261126_{i:06}.jpg"),
+                "file_size": 3_200_000,
+                "modified_at": 1_732_000_000 + i,
+                "taken_at": 1_732_000_000 + i
+            })
+        })
+        .collect();
+
+    let payload = json!({
+        "device_id": "harmonyos-large-gallery",
+        "available_storage_bytes": 125_000_000_000_i64,
+        "items": items
+    });
+    let payload_len = serde_json::to_vec(&payload).unwrap().len();
+    assert!(
+        payload_len > 3 * 1024 * 1024,
+        "test payload should exceed Axum's 2 MB default limit (got {} bytes)",
+        payload_len
+    );
+
+    let (st, val) = send_json(&app, "POST", "/api/v1/sync/manifest", payload).await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: coordinator::models::ManifestResponse = serde_json::from_value(val).unwrap();
+    assert_eq!(resp.need_hash_local_ids.len(), 25_000);
+}
+
+
 
 

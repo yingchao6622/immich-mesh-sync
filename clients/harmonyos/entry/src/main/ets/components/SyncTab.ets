@@ -268,7 +268,7 @@ export struct SyncTab {
               .enabled(!this.isBusy)
               .onClick(() => this.onTestConnection())
 
-            Button('刷新云端索引')
+            Button('导入 Immich 历史索引')
               .layoutWeight(1)
               .height(38)
               .type(ButtonType.Capsule)
