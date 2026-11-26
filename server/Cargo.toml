@@ -1,6 +1,6 @@
 [package]
 name = "coordinator"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 description = "Immich Mesh Sync Coordinator Server (Rust + Axum + SQLite WAL)"
 

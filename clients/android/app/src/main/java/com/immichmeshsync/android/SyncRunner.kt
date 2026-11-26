@@ -584,6 +584,9 @@ class SyncRunner(
                     val ackBuffer = mutableListOf<AckPulledItemDto>()
                     var lastAckedTakenAt: Long? = null
                     var lastAckedAssetId: String? = null
+                    val heicRescuedLocal = AtomicInteger(0)
+                    val heicRescuedServer = AtomicInteger(0)
+                    val extOrExifRepairedCount = AtomicInteger(0)
 
                     suspend fun flushAckBuffer() {
                         if (ackBuffer.isEmpty()) return
@@ -622,7 +625,7 @@ class SyncRunner(
                             }
                             if (batch.items.isEmpty()) break
 
-                            // Pipeline: launch all downloads in this batch concurrently,
+                            // Pipeline: launch all downloads + HEIC/EXIF probes in this batch concurrently,
                             // while awaiting and writing them to MediaStore strictly in ASC index order!
                             coroutineScope {
                                 val deferreds = batch.items.map { asset ->
@@ -631,7 +634,7 @@ class SyncRunner(
                                             controller.checkPauseOrCancel()
                                             val tmpFile = File(dlDir, "${asset.immichAssetId}.tmp")
                                             val result = runCatching {
-                                                withRetry(settings.maxRetries, "下载 ${asset.originalFilename}", onLog) {
+                                                val dl = withRetry(settings.maxRetries, "下载 ${asset.originalFilename}", onLog) {
                                                     api.downloadToTempFile(
                                                         assetId = asset.immichAssetId,
                                                         patchExif = settings.patchExifForNonExifJpeg,
@@ -640,6 +643,17 @@ class SyncRunner(
                                                         onBytesTransferred = { speedTracker.add(it) },
                                                     )
                                                 }
+                                                val prepared = gallery.preparePulledImageIfNeeded(
+                                                    item = asset,
+                                                    downloadedFile = dl.file,
+                                                    downloadedSha1 = dl.sha1Hex,
+                                                    alreadyExifPatched = dl.exifPatched,
+                                                    patchExif = settings.patchExifForNonExifJpeg,
+                                                    fetchServerPreviewBytes = {
+                                                        api.fetchThumbnailBytes(asset.immichAssetId, "preview")
+                                                    },
+                                                )
+                                                dl to prepared
                                             }
                                             asset to result
                                         }
@@ -650,8 +664,8 @@ class SyncRunner(
                                     gate("流水线拉取中", pulledCounter.get(), pullTotal) { flushAckBuffer() }
 
                                     val (asset, dlResult) = def.await()
-                                    val dl = dlResult.getOrNull()
-                                    if (dl == null) {
+                                    val pair = dlResult.getOrNull()
+                                    if (pair == null) {
                                         val err = dlResult.exceptionOrNull()
                                         if (err is CancellationException) throw err
                                         failedList.add(
@@ -661,20 +675,33 @@ class SyncRunner(
                                         continue
                                     }
 
+                                    val (dl, prepared) = pair
                                     try {
                                         val inserted = gallery.insertPulledAsset(
                                             item = asset,
-                                            downloadedFile = dl.file,
+                                            downloadedFile = prepared.file,
                                             defaultAlbumName = settings.defaultUnassignedAlbum,
+                                            overrideFilename = prepared.filename,
+                                            overrideMimeType = prepared.mimeType,
                                         )
+                                        if (prepared.heicRescued) {
+                                            if (prepared.heicRescueSource == "local") {
+                                                heicRescuedLocal.incrementAndGet()
+                                            } else {
+                                                heicRescuedServer.incrementAndGet()
+                                            }
+                                        }
+                                        if (prepared.extOrExifRepaired) {
+                                            extOrExifRepairedCount.incrementAndGet()
+                                        }
                                         ackBuffer.add(
                                             AckPulledItemDto(
                                                 immichAssetId = asset.immichAssetId,
                                                 localId = inserted.localId,
-                                                localSha1 = dl.sha1Hex,
-                                                fileSize = dl.file.length(),
+                                                localSha1 = prepared.sha1Hex,
+                                                fileSize = prepared.file.length(),
                                                 modifiedAt = inserted.actualModifiedAtSeconds,
-                                                exifPatched = dl.exifPatched,
+                                                exifPatched = prepared.exifPatched,
                                             )
                                         )
                                         lastAckedTakenAt = asset.canonicalTakenAt
@@ -688,10 +715,11 @@ class SyncRunner(
                                         }
                                     } catch (t: Throwable) {
                                         failedList.add(
-                                            FailedSyncItem("写盘", asset.originalFilename, t.message ?: "写入相册失败")
+                                            FailedSyncItem("写盘", prepared.filename, t.message ?: "写入相册失败")
                                         )
-                                        onLog("❌ 写入相册失败：${asset.originalFilename} - ${t.message}")
+                                        onLog("❌ 写入相册失败：${prepared.filename} - ${t.message}")
                                     } finally {
+                                        prepared.extraTempFileToDelete?.delete()
                                         dl.file.delete()
                                     }
                                 }
@@ -703,6 +731,16 @@ class SyncRunner(
                             onLog("✓ 已按拍摄时间升序安全落盘并确认：${pulledCounter.get()} 项")
 
                             if (!batch.hasMore) break
+                        }
+
+                        val totalHeicRescued = heicRescuedLocal.get() + heicRescuedServer.get()
+                        if (totalHeicRescued > 0) {
+                            onLog(
+                                "🛡️ HEIC 防打不开转 JPG：$totalHeicRescued 项（本地 ${heicRescuedLocal.get()} / 云端兜底 ${heicRescuedServer.get()}），正常相机 HEIC 已保留原图"
+                            )
+                        }
+                        if (extOrExifRepairedCount.get() > 0) {
+                            onLog("🔧 魔数扩展名 / 缺失 EXIF 拍摄时间修补：${extOrExifRepairedCount.get()} 项")
                         }
                     } finally {
                         flushAckBuffer()

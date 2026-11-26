@@ -4,16 +4,23 @@ import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
+import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -35,6 +42,29 @@ data class InsertedAssetResult(
     val actualModifiedAtSeconds: Long,
     val exactMtimePreserved: Boolean,
 )
+
+data class PreparedPullFile(
+    val file: File,
+    val filename: String,
+    val mimeType: String,
+    val sha1Hex: String,
+    val exifPatched: Boolean,
+    val heicRescued: Boolean = false,
+    val heicRescueSource: String? = null, // "local" | "server"
+    val extOrExifRepaired: Boolean = false,
+    val extraTempFileToDelete: File? = null,
+)
+
+private enum class SniffedImageFormat(
+    val preferredExt: String,
+    val validExts: Set<String>,
+    val mimeType: String,
+) {
+    JPEG(".jpg", setOf(".jpg", ".jpeg", ".jpe"), "image/jpeg"),
+    PNG(".png", setOf(".png"), "image/png"),
+    WEBP(".webp", setOf(".webp"), "image/webp"),
+    HEIC(".heic", setOf(".heic", ".heif"), "image/heic"),
+}
 
 class GalleryRepository(private val context: Context) {
     private val resolver: ContentResolver = context.contentResolver
@@ -187,6 +217,404 @@ class GalleryRepository(private val context: Context) {
         return scannedUri
     }
 
+    private fun computeFileSha1Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-1")
+        FileInputStream(file).use { stream ->
+            val buf = ByteArray(256 * 1024)
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun sniffImageFormat(file: File): SniffedImageFormat? {
+        val header = ByteArray(16)
+        val n = runCatching {
+            FileInputStream(file).use { it.read(header) }
+        }.getOrDefault(0)
+        if (n < 2) return null
+        val b0 = header[0].toInt() and 0xFF
+        val b1 = header[1].toInt() and 0xFF
+        if (b0 == 0xFF && b1 == 0xD8) {
+            return SniffedImageFormat.JPEG
+        }
+        if (n >= 8 &&
+            b0 == 0x89 && b1 == 0x50 &&
+            (header[2].toInt() and 0xFF) == 0x4E &&
+            (header[3].toInt() and 0xFF) == 0x47 &&
+            (header[4].toInt() and 0xFF) == 0x0D &&
+            (header[5].toInt() and 0xFF) == 0x0A &&
+            (header[6].toInt() and 0xFF) == 0x1A &&
+            (header[7].toInt() and 0xFF) == 0x0A
+        ) {
+            return SniffedImageFormat.PNG
+        }
+        if (n >= 12) {
+            val tag0 = String(header, 0, 4, Charsets.US_ASCII)
+            val tag8 = String(header, 8, 4, Charsets.US_ASCII)
+            if (tag0 == "RIFF" && tag8 == "WEBP") {
+                return SniffedImageFormat.WEBP
+            }
+            val boxType = String(header, 4, 4, Charsets.US_ASCII)
+            if (boxType == "ftyp") {
+                val brand = tag8.lowercase(Locale.ROOT)
+                if (brand in setOf("heic", "heix", "hevc", "hevx", "mif1", "msf1")) {
+                    return SniffedImageFormat.HEIC
+                }
+            }
+        }
+        return null
+    }
+
+    private fun replaceFileExtension(filename: String, newExt: String): String {
+        val dot = filename.lastIndexOf('.')
+        val stem = if (dot > 0) filename.substring(0, dot) else filename
+        return "$stem$newExt"
+    }
+
+    private fun getLowerExtension(filename: String): String {
+        val dot = filename.lastIndexOf('.')
+        return if (dot > 0) filename.substring(dot).lowercase(Locale.ROOT) else ""
+    }
+
+    private fun isBitmapAllBlack(bmp: Bitmap): Boolean {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return true
+        val stepX = maxOf(1, w / 32)
+        val stepY = maxOf(1, h / 32)
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val px = bmp.getPixel(x, y)
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                if (r > 0 || g > 0 || b > 0) {
+                    return false
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+        return true
+    }
+
+    /**
+     * Fast 64x64 native decode probe using Android's ImageDecoder.
+     * - Normal 8-bit/HDR camera HEICs decode cleanly -> returns true (kept 100% lossless).
+     * - Apple iOS 18/26 10-bit 4:4:4 / Rext HEIC screenshots throw DecodeException or decode black -> returns false.
+     */
+    private fun isHeicDecodableOnDevice(file: File): Boolean {
+        var bmp: Bitmap? = null
+        return try {
+            val source = ImageDecoder.createSource(file)
+            bmp = ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.setTargetSize(64, 64)
+            }
+            !isBitmapAllBlack(bmp)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            bmp?.recycle()
+        }
+    }
+
+    private fun decodeHeicFallbackLocal(file: File): Bitmap? {
+        val bmp = runCatching {
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        }.getOrNull() ?: return null
+        if (isBitmapAllBlack(bmp)) {
+            bmp.recycle()
+            return null
+        }
+        return bmp
+    }
+
+    private fun formatWallClockExif(canonicalTakenAt: Long, tzOffsetSeconds: Int): Pair<String, String> {
+        val effectiveTz = if (tzOffsetSeconds != 0) {
+            tzOffsetSeconds
+        } else {
+            TimeZone.getDefault().getOffset(canonicalTakenAt * 1000L) / 1000
+        }
+        val shiftedMs = (canonicalTakenAt + effectiveTz.toLong()) * 1000L
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+            timeInMillis = shiftedMs
+        }
+        val dtStr = String.format(
+            Locale.US,
+            "%04d:%02d:%02d %02d:%02d:%02d",
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH),
+            cal.get(Calendar.HOUR_OF_DAY),
+            cal.get(Calendar.MINUTE),
+            cal.get(Calendar.SECOND),
+        )
+        val sign = if (effectiveTz >= 0) "+" else "-"
+        val absSec = abs(effectiveTz)
+        val tzH = absSec / 3600
+        val tzM = (absSec % 3600) / 60
+        val offsetStr = String.format(Locale.US, "%s%02d:%02d", sign, tzH, tzM)
+        return dtStr to offsetStr
+    }
+
+    private fun isValidExifDate(value: String?): Boolean {
+        val v = value?.trim() ?: return false
+        return v.length >= 19 && !v.startsWith("0000:")
+    }
+
+    private fun copyOrPatchExifToJpeg(
+        sourceOriginalFile: File?,
+        targetJpegFile: File,
+        canonicalTakenAt: Long,
+        tzOffsetSeconds: Int,
+    ): Boolean {
+        return runCatching {
+            val dst = ExifInterface(targetJpegFile.absolutePath)
+            var hasOriginalDate = false
+            if (sourceOriginalFile != null && sourceOriginalFile.exists()) {
+                runCatching {
+                    val src = ExifInterface(sourceOriginalFile.absolutePath)
+                    val tagsToCopy = arrayOf(
+                        ExifInterface.TAG_DATETIME_ORIGINAL,
+                        ExifInterface.TAG_OFFSET_TIME_ORIGINAL,
+                        ExifInterface.TAG_DATETIME_DIGITIZED,
+                        ExifInterface.TAG_OFFSET_TIME_DIGITIZED,
+                        ExifInterface.TAG_DATETIME,
+                        ExifInterface.TAG_OFFSET_TIME,
+                        ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+                        ExifInterface.TAG_MAKE,
+                        ExifInterface.TAG_MODEL,
+                        ExifInterface.TAG_GPS_LATITUDE,
+                        ExifInterface.TAG_GPS_LATITUDE_REF,
+                        ExifInterface.TAG_GPS_LONGITUDE,
+                        ExifInterface.TAG_GPS_LONGITUDE_REF,
+                        ExifInterface.TAG_GPS_ALTITUDE,
+                        ExifInterface.TAG_GPS_ALTITUDE_REF,
+                    )
+                    for (tag in tagsToCopy) {
+                        val value = src.getAttribute(tag)
+                        if (!value.isNullOrBlank()) {
+                            dst.setAttribute(tag, value)
+                        }
+                    }
+                    hasOriginalDate = isValidExifDate(src.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
+                }
+            }
+            if (!hasOriginalDate && canonicalTakenAt > 0L) {
+                val (dtStr, offsetStr) = formatWallClockExif(canonicalTakenAt, tzOffsetSeconds)
+                dst.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dtStr)
+                dst.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, dtStr)
+                dst.setAttribute(ExifInterface.TAG_DATETIME, dtStr)
+                dst.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, offsetStr)
+                dst.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, offsetStr)
+                dst.setAttribute(ExifInterface.TAG_OFFSET_TIME, offsetStr)
+            }
+            // Decoded bitmap is already oriented upright; ensure orientation tag won't rotate twice
+            dst.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+            dst.saveAttributes()
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Pre-insert compatibility & metadata guard for pulled images (feature parity with HarmonyOS):
+     * 1. Probes HEIC/HEIF files with a fast 64x64 native ImageDecoder check:
+     *    - Decodable camera SDR/HDR HEICs stay 100% untouched lossless originals.
+     *    - Undecodable/black-frame Apple HEICs (e.g. iOS 18/26 10-bit 4:4:4 screenshots) are
+     *      automatically rescued via local SDR fallback or Immich server-rendered preview -> 95% JPG
+     *      with original EXIF DateTimeOriginal & OffsetTimeOriginal preserved.
+     * 2. Sniffs real file magic bytes to repair disguised extensions (e.g. QQ/WeChat JPEG saved as `.png`)
+     *    and normalize missing/generic MIME types.
+     * 3. Patches missing `DateTimeOriginal` on stub-EXIF JPEGs via AndroidX ExifInterface when enabled.
+     */
+    fun preparePulledImageIfNeeded(
+        item: PullAssetItemDto,
+        downloadedFile: File,
+        downloadedSha1: String,
+        alreadyExifPatched: Boolean,
+        patchExif: Boolean,
+        fetchServerPreviewBytes: () -> ByteArray?,
+    ): PreparedPullFile {
+        if (item.mediaType.equals("VIDEO", ignoreCase = true)) {
+            return PreparedPullFile(
+                file = downloadedFile,
+                filename = item.originalFilename,
+                mimeType = item.mimeType,
+                sha1Hex = downloadedSha1,
+                exifPatched = alreadyExifPatched,
+            )
+        }
+
+        val sniffed = sniffImageFormat(downloadedFile)
+        val lowerExt = getLowerExtension(item.originalFilename)
+        val declaredHeic = item.mimeType.contains("heic", ignoreCase = true) ||
+            item.mimeType.contains("heif", ignoreCase = true) ||
+            lowerExt == ".heic" || lowerExt == ".heif"
+        val isActuallyNonHeic = sniffed != null && sniffed != SniffedImageFormat.HEIC
+        val shouldProbeHeic = (sniffed == SniffedImageFormat.HEIC) || (declaredHeic && !isActuallyNonHeic)
+
+        // 1. HEIC/HEIF decode probe & rescue
+        if (shouldProbeHeic) {
+            if (isHeicDecodableOnDevice(downloadedFile)) {
+                val normalizedMime = if (item.mimeType.isBlank() ||
+                    item.mimeType.equals("application/octet-stream", ignoreCase = true)
+                ) {
+                    "image/heic"
+                } else {
+                    item.mimeType
+                }
+                val normalizedName = if (lowerExt !in SniffedImageFormat.HEIC.validExts) {
+                    replaceFileExtension(item.originalFilename, ".heic")
+                } else {
+                    item.originalFilename
+                }
+                return PreparedPullFile(
+                    file = downloadedFile,
+                    filename = normalizedName,
+                    mimeType = normalizedMime,
+                    sha1Hex = downloadedSha1,
+                    exifPatched = alreadyExifPatched,
+                )
+            }
+
+            // Undecodable on this device -> rescue via local fallback or Immich server-rendered preview
+            var rescueSource: String? = null
+            var rescuedBmp: Bitmap? = decodeHeicFallbackLocal(downloadedFile)
+            if (rescuedBmp != null) {
+                rescueSource = "local"
+            } else {
+                val previewBytes = runCatching { fetchServerPreviewBytes() }.getOrNull()
+                if (previewBytes != null && previewBytes.isNotEmpty()) {
+                    val decoded = runCatching {
+                        BitmapFactory.decodeByteArray(previewBytes, 0, previewBytes.size)
+                    }.getOrNull()
+                    if (decoded != null && !isBitmapAllBlack(decoded)) {
+                        rescuedBmp = decoded
+                        rescueSource = "server"
+                    } else {
+                        decoded?.recycle()
+                    }
+                }
+            }
+
+            val finalBmp = rescuedBmp
+            if (finalBmp != null) {
+                val jpgFile = File(downloadedFile.parentFile, "${item.immichAssetId}_rescued.jpg")
+                try {
+                    FileOutputStream(jpgFile).use { out ->
+                        check(finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)) {
+                            "JPEG compress failed"
+                        }
+                        out.fd.sync()
+                    }
+                    finalBmp.recycle()
+
+                    copyOrPatchExifToJpeg(
+                        sourceOriginalFile = downloadedFile,
+                        targetJpegFile = jpgFile,
+                        canonicalTakenAt = item.canonicalTakenAt,
+                        tzOffsetSeconds = item.tzOffsetSeconds,
+                    )
+                    val newSha1 = computeFileSha1Hex(jpgFile)
+                    val jpgFilename = replaceFileExtension(item.originalFilename, ".jpg")
+                    return PreparedPullFile(
+                        file = jpgFile,
+                        filename = jpgFilename,
+                        mimeType = "image/jpeg",
+                        sha1Hex = newSha1,
+                        exifPatched = true,
+                        heicRescued = true,
+                        heicRescueSource = rescueSource,
+                        extraTempFileToDelete = jpgFile,
+                    )
+                } catch (_: Throwable) {
+                    if (!finalBmp.isRecycled) finalBmp.recycle()
+                    jpgFile.delete()
+                }
+            }
+            // Rescue unavailable -> keep original HEIC file safely
+            return PreparedPullFile(
+                file = downloadedFile,
+                filename = item.originalFilename,
+                mimeType = if (item.mimeType.isBlank() || item.mimeType.equals("application/octet-stream", ignoreCase = true)) {
+                    "image/heic"
+                } else {
+                    item.mimeType
+                },
+                sha1Hex = downloadedSha1,
+                exifPatched = alreadyExifPatched,
+            )
+        }
+
+        // 2. Non-HEIC: magic-byte disguised extension repair & missing/stub EXIF DateTimeOriginal patch
+        var finalFilename = item.originalFilename
+        var finalMime = item.mimeType
+        var finalSha1 = downloadedSha1
+        var finalPatched = alreadyExifPatched
+        var repaired = false
+
+        if (sniffed != null) {
+            if (lowerExt !in sniffed.validExts) {
+                finalFilename = replaceFileExtension(item.originalFilename, sniffed.preferredExt)
+                finalMime = sniffed.mimeType
+                repaired = true
+            } else if (finalMime.isBlank() ||
+                finalMime.equals("application/octet-stream", ignoreCase = true) ||
+                !finalMime.equals(sniffed.mimeType, ignoreCase = true)
+            ) {
+                finalMime = sniffed.mimeType
+            }
+        }
+
+        if (patchExif && sniffed == SniffedImageFormat.JPEG && item.canonicalTakenAt > 0L) {
+            val needsDatePatch = runCatching {
+                val exif = ExifInterface(downloadedFile.absolutePath)
+                !isValidExifDate(exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
+            }.getOrDefault(false)
+
+            if (needsDatePatch) {
+                val saved = runCatching {
+                    val exif = ExifInterface(downloadedFile.absolutePath)
+                    val (dtStr, offsetStr) = formatWallClockExif(item.canonicalTakenAt, item.tzOffsetSeconds)
+                    exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dtStr)
+                    exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, dtStr)
+                    exif.setAttribute(ExifInterface.TAG_DATETIME, dtStr)
+                    if (exif.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL).isNullOrBlank()) {
+                        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, offsetStr)
+                        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, offsetStr)
+                        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME, offsetStr)
+                    }
+                    exif.saveAttributes()
+                    true
+                }.getOrDefault(false)
+                if (saved) {
+                    finalSha1 = computeFileSha1Hex(downloadedFile)
+                    finalPatched = true
+                    repaired = true
+                }
+            }
+        }
+
+        return PreparedPullFile(
+            file = downloadedFile,
+            filename = finalFilename,
+            mimeType = finalMime,
+            sha1Hex = finalSha1,
+            exifPatched = finalPatched,
+            extOrExifRepaired = repaired,
+        )
+    }
+
     /**
      * Atomically writes a downloaded file into `Pictures/<CloudAlbumName>` (or `DCIM/<Album>` for
      * Camera albums) while preserving original capture timestamp (`canonicalTakenAt`):
@@ -202,6 +630,8 @@ class GalleryRepository(private val context: Context) {
         item: PullAssetItemDto,
         downloadedFile: File,
         defaultAlbumName: String = "Camera",
+        overrideFilename: String = item.originalFilename,
+        overrideMimeType: String = item.mimeType,
     ): InsertedAssetResult {
         val isVideo = item.mediaType.equals("VIDEO", ignoreCase = true)
         val collection = if (isVideo) {
@@ -219,7 +649,7 @@ class GalleryRepository(private val context: Context) {
             val publicRoot = Environment.getExternalStoragePublicDirectory(rootDir)
             val albumDir = File(publicRoot, targetAlbum)
             if (albumDir.exists() || albumDir.mkdirs()) {
-                val destFile = chooseUniqueDestFile(albumDir, item.originalFilename)
+                val destFile = chooseUniqueDestFile(albumDir, overrideFilename)
                 val tmpFile = File(albumDir, ".sync_tmp_${System.nanoTime()}_${destFile.name}")
                 try {
                     FileInputStream(downloadedFile).use { input ->
@@ -239,7 +669,7 @@ class GalleryRepository(private val context: Context) {
                     }
                     val mtimeOk = destFile.setLastModified(takenMs)
 
-                    val scannedUri = scanFileBlocking(destFile, item.mimeType)
+                    val scannedUri = scanFileBlocking(destFile, overrideMimeType)
                     val rowId = scannedUri?.let { runCatching { ContentUris.parseId(it) }.getOrNull() }
                         ?: queryRowIdByPath(collection, destFile.absolutePath)
 
@@ -279,8 +709,8 @@ class GalleryRepository(private val context: Context) {
         }
         val relPath = "$scopedRoot/$targetAlbum"
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, item.originalFilename)
-            put(MediaStore.MediaColumns.MIME_TYPE, item.mimeType)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, overrideFilename)
+            put(MediaStore.MediaColumns.MIME_TYPE, overrideMimeType)
             put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
             put(MediaStore.MediaColumns.DATE_TAKEN, takenMs)
             put(MediaStore.MediaColumns.DATE_MODIFIED, takenSec)

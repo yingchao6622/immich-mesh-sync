@@ -80,11 +80,13 @@ import java.util.Locale
 private sealed class OpenedAlbum {
     data class Cloud(val album: PullAlbumSummaryDto) : OpenedAlbum()
     data class Local(val album: LocalAlbumSummary) : OpenedAlbum()
+    data object Deleted : OpenedAlbum()
 }
 
 private sealed class LightboxTarget {
     data class Remote(val item: PullAssetItemDto, val targetDir: String) : LightboxTarget()
     data class Local(val item: LocalMediaItem) : LightboxTarget()
+    data class Deleted(val item: DeletedCandidateDto) : LightboxTarget()
 }
 
 @Composable
@@ -186,6 +188,21 @@ fun VisualPreviewTab(
             )
         }
 
+        OpenedAlbum.Deleted -> {
+            DeletedCandidatesDetailScreen(
+                candidates = plan.manifest.deletedCandidates,
+                requiresConfirm = plan.manifest.requiresDeleteConfirm,
+                confirmReason = plan.manifest.deleteConfirmReason,
+                thumbLoader = thumbLoader,
+                isChecked = options.enableArchiveDeletes,
+                onToggleChecked = { checked ->
+                    onOptionsChange(options.copy(enableArchiveDeletes = checked))
+                },
+                onBack = { openedAlbum = null },
+                onItemClick = { item -> lightbox = LightboxTarget.Deleted(item) },
+            )
+        }
+
         null -> {
             AlbumOverviewScreen(
                 plan = plan,
@@ -200,6 +217,7 @@ fun VisualPreviewTab(
                 onStartSync = onStartSync,
                 onOpenCloudAlbum = { openedAlbum = OpenedAlbum.Cloud(it) },
                 onOpenLocalAlbum = { openedAlbum = OpenedAlbum.Local(it) },
+                onOpenDeletedCandidates = { openedAlbum = OpenedAlbum.Deleted },
             )
         }
     }
@@ -227,8 +245,10 @@ private fun AlbumOverviewScreen(
     onStartSync: () -> Unit,
     onOpenCloudAlbum: (PullAlbumSummaryDto) -> Unit,
     onOpenLocalAlbum: (LocalAlbumSummary) -> Unit,
+    onOpenDeletedCandidates: () -> Unit,
 ) {
     val cloudAlbums = plan.manifest.pullSummary.albums
+    val deletedCandidates = plan.manifest.deletedCandidates
     val selectedAlbumCount = cloudAlbums.count { it.albumName in effectiveSelected }
     val selectedPullCount = if (cloudAlbums.isEmpty()) {
         plan.manifest.pullSummary.missingCount
@@ -333,7 +353,7 @@ private fun AlbumOverviewScreen(
                                     )
                                 },
                             )
-                            if (plan.manifest.deletedCandidates.isNotEmpty()) {
+                            if (deletedCandidates.isNotEmpty()) {
                                 FilterChip(
                                     selected = options.enableArchiveDeletes,
                                     onClick = {
@@ -341,7 +361,7 @@ private fun AlbumOverviewScreen(
                                             options.copy(enableArchiveDeletes = !options.enableArchiveDeletes)
                                         )
                                     },
-                                    label = { Text("留存 ${plan.manifest.deletedCandidates.size}") },
+                                    label = { Text("留存 ${deletedCandidates.size}") },
                                     leadingIcon = {
                                         Icon(Icons.Rounded.DeleteOutline, null, Modifier.size(16.dp))
                                     },
@@ -349,6 +369,23 @@ private fun AlbumOverviewScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // 1.5 Local Deleted Candidates Visual Card (parity with HarmonyOS PreviewTab)
+            if (deletedCandidates.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    DeletedCandidatesOverviewCard(
+                        candidates = deletedCandidates,
+                        requiresConfirm = plan.manifest.requiresDeleteConfirm,
+                        confirmReason = plan.manifest.deleteConfirmReason,
+                        thumbLoader = thumbLoader,
+                        enabled = options.enableArchiveDeletes,
+                        onToggleEnabled = { checked ->
+                            onOptionsChange(options.copy(enableArchiveDeletes = checked))
+                        },
+                        onClick = onOpenDeletedCandidates,
+                    )
                 }
             }
 
@@ -495,11 +532,20 @@ private fun AlbumOverviewScreen(
                 ) {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    val summaryLabel = buildString {
-                        append("按已勾选项开始同步")
-                        if (options.enablePull && selectedPullCount > 0) {
-                            append("（拉取 $selectedPullCount 项 · ${formatBytes(selectedPullBytes)}）")
-                        }
+                    val parts = mutableListOf<String>()
+                    if (options.enableUpload && plan.uploadCandidates.isNotEmpty()) {
+                        parts.add("上传 ${plan.uploadCandidates.size}")
+                    }
+                    if (options.enablePull && selectedPullCount > 0) {
+                        parts.add("拉取 $selectedPullCount · ${formatBytes(selectedPullBytes)}")
+                    }
+                    if (options.enableArchiveDeletes && deletedCandidates.isNotEmpty()) {
+                        parts.add("留存 ${deletedCandidates.size}")
+                    }
+                    val summaryLabel = if (parts.isEmpty()) {
+                        "按已勾选项开始同步"
+                    } else {
+                        "开始同步（${parts.joinToString(" / ")}）"
                     }
                     Text(
                         text = summaryLabel,
@@ -956,6 +1002,207 @@ private fun LocalAlbumDetailScreen(
 }
 
 @Composable
+private fun DeletedCandidatesOverviewCard(
+    candidates: List<DeletedCandidateDto>,
+    requiresConfirm: Boolean,
+    confirmReason: String?,
+    thumbLoader: ThumbnailLoader,
+    enabled: Boolean,
+    onToggleEnabled: (Boolean) -> Unit,
+    onClick: () -> Unit,
+) {
+    val previewStrip = remember(candidates) { candidates.take(4) }
+
+    OutlinedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "本机已删 · 待留存（${candidates.size} 项）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Text(
+                        text = if (enabled) {
+                            "同步时将安全归档至 Immich 留存相册（非物理删除），点击查看全部"
+                        } else {
+                            "已跳过本次归档留存，点击可查看待留存列表"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Checkbox(
+                    checked = enabled,
+                    onCheckedChange = onToggleEnabled,
+                )
+            }
+
+            if (requiresConfirm) {
+                Text(
+                    text = "⚠️ 触发删除熔断保护：${confirmReason ?: "数量超过安全阈值，执行同步时需二次确认"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                previewStrip.forEachIndexed { idx, item ->
+                    val isLastOverflow = idx == previewStrip.lastIndex && candidates.size > previewStrip.size
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .aspectRatio(1f)
+                            .clip(RoundedCornerShape(8.dp)),
+                    ) {
+                        RemoteThumbnailImage(
+                            loader = thumbLoader,
+                            assetId = item.immichAssetId,
+                            contentDescription = item.originalFilename,
+                            size = "thumbnail",
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        if (isLastOverflow) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.52f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "+${candidates.size - previewStrip.size}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                    }
+                }
+                repeat((4 - previewStrip.size).coerceAtLeast(0)) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeletedCandidatesDetailScreen(
+    candidates: List<DeletedCandidateDto>,
+    requiresConfirm: Boolean,
+    confirmReason: String?,
+    thumbLoader: ThumbnailLoader,
+    isChecked: Boolean,
+    onToggleChecked: (Boolean) -> Unit,
+    onBack: () -> Unit,
+    onItemClick: (DeletedCandidateDto) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回相册列表")
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "本机已删 · 待留存",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Text(
+                            text = "共 ${candidates.size} 项 · 仅归档至留存相册，不会物理删除原图",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(end = 4.dp),
+                    ) {
+                        Text("留存", style = MaterialTheme.typography.labelMedium)
+                        Checkbox(checked = isChecked, onCheckedChange = onToggleChecked)
+                    }
+                }
+                if (requiresConfirm) {
+                    Text(
+                        text = "⚠️ 触发删除熔断：${confirmReason ?: "数量超过安全阈值，执行同步时需二次确认"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                    )
+                }
+            }
+        }
+
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(3),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            items(candidates, key = { "${it.localId}:${it.immichAssetId}" }) { item ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1f)
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { onItemClick(item) },
+                ) {
+                    RemoteThumbnailImage(
+                        loader = thumbLoader,
+                        assetId = item.immichAssetId,
+                        contentDescription = item.originalFilename,
+                        size = "thumbnail",
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(4.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(MaterialTheme.colorScheme.error.copy(alpha = 0.85f))
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = "待留存",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun AssetLightboxDialog(
     target: LightboxTarget,
     thumbLoader: ThumbnailLoader,
@@ -994,6 +1241,15 @@ private fun AssetLightboxDialog(
                             uri = target.item.contentUri,
                             contentDescription = target.item.displayName,
                             targetPx = 1080,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+
+                        is LightboxTarget.Deleted -> RemoteThumbnailImage(
+                            loader = thumbLoader,
+                            assetId = target.item.immichAssetId,
+                            contentDescription = target.item.originalFilename,
+                            size = "preview",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -1046,6 +1302,24 @@ private fun AssetLightboxDialog(
                             )
                             Text(
                                 text = "拍摄时间：${formatPreviewDateTime(target.item.takenAtSeconds)}  ·  ${target.item.mediaType}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        is LightboxTarget.Deleted -> {
+                            Text(
+                                text = target.item.originalFilename,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "状态：本机已删除，同步后将移入 Immich 留存相册（不物理删除）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            Text(
+                                text = "拍摄时间：${formatPreviewDateTime(target.item.canonicalTakenAt)}  ·  Asset ID: ${target.item.immichAssetId.take(12)}...",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

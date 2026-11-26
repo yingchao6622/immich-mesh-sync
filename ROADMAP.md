@@ -19,14 +19,15 @@
 - [x] **可视化预览与鉴权缩略图代理**：提供云端全量相册统计、分页明细与鉴权缩略图代理接口。
 - [x] **多架构容器自动构建**：GitHub Actions 自动发布 `linux/amd64` + `linux/arm64` 镜像至 GHCR。
 
-### M2 — Android 原生客户端 (`clients/android/`, `v0.6.0` – `v0.7.0`)
+### M2 — Android 原生客户端 (`clients/android/`, `v0.6.0` – `v0.7.1`)
 - [x] **Material You 4 标签界面**：同步 / 预览 / 日志 / 设置，支持暂停、继续、安全中止与并发参数调节。
 - [x] **双通道并发同步**：本地并发 SHA-1 去重、流式大文件上传、严格拍摄时间升序流水线拉取与完整性防坏图校验。
 - [x] **智能相册路由与精准时间保留**：相机相册落盘 `DCIM/<Album>`、社交/截图相册落盘 `Pictures/<Album>`；接入所有文件访问权限精准保留 `mtime` 与 `DATE_TAKEN`，附带一键时间戳校准工具。
-- [x] **可视化相册预览与按相册勾选拉取**：2 列封面卡片、3 列无限滚动缩略图网格与高清大图灯箱。
+- [x] **全量可视化预览（含本机已删待留存卡片）**：2 列相册封面卡片、本机已删待留存缩略图卡片与熔断提示、3 列无限滚动缩略图网格与全屏灯箱。
+- [x] **iOS 特殊 HEIC 64×64 本机解码探针 + 魔数级伪装格式 & EXIF 修补**：与鸿蒙双端能力拉齐——本机可解码的相机 SDR/HDR HEIC **100% 保留无损原图**，解不开的苹果特殊 HEIC 自动兜底转 95% JPG 并保留原始 EXIF 与时区；自动修正 QQ/微信把 JPEG 存成 `.png` 等伪装后缀并补全缺失 `DateTimeOriginal`。
 - [x] **自动签名 Release APK CI**：通过 GitHub Actions Secrets 正式签名并自动挂载到 Release（支持无缝覆盖升级）。
 
-### M3a — 纯血鸿蒙 HarmonyOS 5/6/7 原生客户端 (`clients/harmonyos/`, `v0.7.0`)
+### M3a — 纯血鸿蒙 HarmonyOS 5/6/7 原生客户端 (`clients/harmonyos/`, `v0.7.0` – `v0.7.1`)
 - [x] **纯 ArkTS + ArkUI 原生实现**：零第三方运行时依赖，完整实现 `v1` 协调同步协议，Bundle 标识 `com.6622.immichmeshsync`。
 - [x] **高吞吐拉取流水线**：`@kit.RemoteCommunicationKit` (`rcp`) HTTP/1.1 Keep-Alive 连接池 + `@Concurrent` `TaskPool` 多核 SHA-1 校验（单文件校验 ~18ms）+ 批量 `MediaAlbumChangeRequest.addAssets` 归册 + 每批次耗时遥测。
 - [x] **iOS 特殊 HEIC 截图黑屏自动兜底（保留原画 HDR HEIC）**：对 `.heic`/`.heif` 执行 64×64 原生 `ImageKit` 解码探针——正常相机 SDR/双层 HDR HEIC **100% 保持无损原文件入库**，仅对鸿蒙解码器黑屏/不可解码的苹果特殊 HEIC 自动转码为 95% JPG 并保留原始拍摄时间与时区。
@@ -41,15 +42,13 @@
 - [ ] **HarmonyOS 正式 ACL Release 签名证书切换**
   - 完成华为 AGC `READ_IMAGEVIDEO` / `WRITE_IMAGEVIDEO` 正式 Release 权限审批后，由短期调试 Profile 平滑切换为长期 Release 签名。
 - [ ] **服务端可选全分辨率 HEIC 兼容转码（Opt-in）**
-  - 在 Coordinator 侧提供可选的 `libheif` / `ffmpeg` 高质量转码参数（如 `?heic_compat=standard_heic|jpg`），将 iOS 10-bit/4:4:4 特殊 HEIC 截图按 100% 原分辨率转为鸿蒙兼容的标准 8-bit 4:2:0 `.heic` 或 `.jpg`，无需依赖 Immich 预览图分辨率。
+  - 在 Coordinator 侧提供可选的 `libheif` / `ffmpeg` 高质量转码参数（如 `?heic_compat=standard_heic|jpg`），将 iOS 10-bit/4:4:4 特殊 HEIC 截图按 100% 原分辨率转为 Android / 鸿蒙通用兼容的标准 8-bit 4:2:0 `.heic` 或 `.jpg`，无需依赖 Immich 预览图分辨率。
 - [ ] **显式 `Option<i32>` 时区语义增强**
   - 在协议与数据库中区分「EXIF 未携带时区偏移 (`None`)」与「显式位于 `UTC+00:00` (`Some(0)`)」，完善英国/爱尔兰/冰岛/葡萄牙等零时区旅行照片的边界处理。
 - [ ] **动态照片（Live Photo / Moving Photo）配对同步**
   - 研究并支持跨 Android / HarmonyOS / iOS / Immich 的实况照片（静态图 + 短视频配对）关联同步。
 - [ ] **上传侧相册过滤与白名单/黑名单**
   - 支持在客户端预览与设置中按本地相册勾选上传或忽略特定目录（如缓存图、表情包目录）。
-- [ ] **Android 客户端功能对齐**
-  - 同步引入 HarmonyOS 已验证的「本机已删 · 待留存」可视化预览卡片、魔数级伪装扩展名修正与 `DateTimeOriginal` 兜底补写。
 - [ ] **HarmonyOS 本地已拉取时间校准工具**
   - 提供与 Android 对齐的一键校准已拉取资产时间工具。
 
