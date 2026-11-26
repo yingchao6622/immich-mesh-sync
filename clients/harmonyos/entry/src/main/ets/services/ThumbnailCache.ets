@@ -3,7 +3,8 @@ import { fileIo } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { CoordinatorApi } from './CoordinatorApi';
 
-const MAX_MEMORY_ENTRIES: number = 96;
+const MAX_MEMORY_ENTRIES: number = 120;
+const MAX_CONCURRENT_LOADS: number = 6;
 
 export class ThumbnailCache {
   private context: common.UIAbilityContext;
@@ -11,6 +12,8 @@ export class ThumbnailCache {
   private memCache: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
   private inFlight: Map<string, Promise<image.PixelMap | null>> = new Map<string, Promise<image.PixelMap | null>>();
   private thumbDir: string;
+  private activeLoads: number = 0;
+  private waitQueue: (() => void)[] = [];
 
   constructor(context: common.UIAbilityContext, api: CoordinatorApi) {
     this.context = context;
@@ -25,6 +28,25 @@ export class ThumbnailCache {
     }
   }
 
+  private async acquireSlot(): Promise<void> {
+    if (this.activeLoads < MAX_CONCURRENT_LOADS) {
+      this.activeLoads++;
+      return;
+    }
+    await new Promise<void>((resolve: () => void) => {
+      this.waitQueue.push(resolve);
+    });
+    this.activeLoads++;
+  }
+
+  private releaseSlot(): void {
+    this.activeLoads = Math.max(0, this.activeLoads - 1);
+    const next: (() => void) | undefined = this.waitQueue.shift();
+    if (next !== undefined) {
+      next();
+    }
+  }
+
   private diskPath(assetId: string, size: string): string {
     const safeId: string = assetId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const cleanSize: string = size === 'preview' ? 'preview' : 'thumbnail';
@@ -36,24 +58,27 @@ export class ThumbnailCache {
       this.memCache.delete(key);
     }
     this.memCache.set(key, pm);
+    // Evict oldest keys without calling .release() so on-screen Image() nodes never SIGSEGV;
+    // ArkTS GC will safely release unreferenced PixelMaps once detached from UI.
     while (this.memCache.size > MAX_MEMORY_ENTRIES) {
       const iterResult = this.memCache.keys().next();
       if (iterResult.done) {
         break;
       }
-      const oldestKey: string = iterResult.value;
-      const oldestPm: image.PixelMap | undefined = this.memCache.get(oldestKey);
-      this.memCache.delete(oldestKey);
-      if (oldestPm !== undefined) {
-        oldestPm.release().catch(() => {});
-      }
+      this.memCache.delete(iterResult.value);
     }
   }
 
-  private async decodeBytes(buf: ArrayBuffer): Promise<image.PixelMap | null> {
+  private async decodeBytes(buf: ArrayBuffer, isPreview: boolean): Promise<image.PixelMap | null> {
     let source: image.ImageSource | null = null;
     try {
       source = image.createImageSource(buf);
+      if (!isPreview) {
+        const opts: image.DecodingOptions = {
+          desiredSize: { width: 256, height: 256 }
+        };
+        return await source.createPixelMap(opts);
+      }
       return await source.createPixelMap();
     } catch (_) {
       return null;
@@ -65,6 +90,9 @@ export class ThumbnailCache {
   }
 
   async getRemoteThumbnail(assetId: string, size: string = 'thumbnail'): Promise<image.PixelMap | null> {
+    if (!assetId || assetId.length === 0) {
+      return null;
+    }
     const cleanSize: string = size === 'preview' ? 'preview' : 'thumbnail';
     const key: string = `${assetId}:${cleanSize}`;
 
@@ -78,17 +106,29 @@ export class ThumbnailCache {
       return await existingPromise;
     }
 
-    const loader: Promise<image.PixelMap | null> = this.loadRemoteInternal(assetId, cleanSize, key);
+    const loader: Promise<image.PixelMap | null> = this.loadWithSlot(assetId, cleanSize, key);
     this.inFlight.set(key, loader);
     try {
       return await loader;
+    } catch (_) {
+      return null;
     } finally {
       this.inFlight.delete(key);
     }
   }
 
+  private async loadWithSlot(assetId: string, cleanSize: string, key: string): Promise<image.PixelMap | null> {
+    await this.acquireSlot();
+    try {
+      return await this.loadRemoteInternal(assetId, cleanSize, key);
+    } finally {
+      this.releaseSlot();
+    }
+  }
+
   private async loadRemoteInternal(assetId: string, cleanSize: string, key: string): Promise<image.PixelMap | null> {
     const path: string = this.diskPath(assetId, cleanSize);
+    const isPreview: boolean = cleanSize === 'preview';
 
     // 1. Try disk cache first
     try {
@@ -99,7 +139,7 @@ export class ThumbnailCache {
           try {
             const buf: ArrayBuffer = new ArrayBuffer(stat.size);
             fileIo.readSync(f.fd, buf);
-            const pm: image.PixelMap | null = await this.decodeBytes(buf);
+            const pm: image.PixelMap | null = await this.decodeBytes(buf, isPreview);
             if (pm !== null) {
               this.putMemory(key, pm);
               return pm;
@@ -133,7 +173,7 @@ export class ThumbnailCache {
       // ignore disk cache write failure
     }
 
-    const pm: image.PixelMap | null = await this.decodeBytes(bytes);
+    const pm: image.PixelMap | null = await this.decodeBytes(bytes, isPreview);
     if (pm !== null) {
       this.putMemory(key, pm);
     }
@@ -141,9 +181,6 @@ export class ThumbnailCache {
   }
 
   clearMemory(): void {
-    this.memCache.forEach((pm: image.PixelMap) => {
-      pm.release().catch(() => {});
-    });
     this.memCache.clear();
   }
 }

@@ -10,8 +10,8 @@ import { formatBytes, formatSpeed } from '../utils/Formatters';
 @Component
 export struct SyncTab {
   @Prop hasPermissions: boolean = false;
-  @Prop progress: SyncProgress = new SyncProgress();
-  @Prop plan: SyncPlan | null = null;
+  @Link progress: SyncProgress;
+  @Link plan: SyncPlan | null;
   @Prop isBusy: boolean = false;
   @Prop isPaused: boolean = false;
   @Prop healthSummary: string = '尚未检测服务连接';

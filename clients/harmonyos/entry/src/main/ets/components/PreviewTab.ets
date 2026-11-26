@@ -16,6 +16,24 @@ import { ThumbnailCache } from '../services/ThumbnailCache';
 import { formatBytes, formatTimestamp, resolveDisplayAlbumName } from '../utils/Formatters';
 
 @Component
+struct DirectionChip {
+  @Prop label: string = '';
+  @Prop active: boolean = false;
+  onToggle: () => void = () => {};
+
+  build() {
+    Text(this.active ? `✓ ${this.label}` : this.label)
+      .fontSize(12)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(this.active ? Color.White : '#475569')
+      .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+      .backgroundColor(this.active ? '#2563EB' : '#E2E8F0')
+      .borderRadius(99)
+      .onClick(() => this.onToggle())
+  }
+}
+
+@Component
 struct RemoteThumbTile {
   @Prop @Watch('onAssetChange') assetId: string = '';
   @Prop sizeMode: string = 'thumbnail';
@@ -25,9 +43,16 @@ struct RemoteThumbTile {
 
   @State pixelMap: image.PixelMap | null = null;
   @State loadedKey: string = '';
+  private destroyed: boolean = false;
 
   aboutToAppear(): void {
+    this.destroyed = false;
     this.loadImage();
+  }
+
+  aboutToDisappear(): void {
+    this.destroyed = true;
+    this.pixelMap = null;
   }
 
   onAssetChange(): void {
@@ -42,10 +67,14 @@ struct RemoteThumbTile {
     if (this.loadedKey === targetKey) {
       return;
     }
-    const pm: image.PixelMap | null = await this.thumbCache.getRemoteThumbnail(this.assetId, this.sizeMode);
-    if (pm !== null) {
-      this.pixelMap = pm;
-      this.loadedKey = targetKey;
+    try {
+      const pm: image.PixelMap | null = await this.thumbCache.getRemoteThumbnail(this.assetId, this.sizeMode);
+      if (!this.destroyed && pm !== null) {
+        this.pixelMap = pm;
+        this.loadedKey = targetKey;
+      }
+    } catch (_) {
+      // ignore thumbnail load failure
     }
   }
 
@@ -93,25 +122,30 @@ struct LocalThumbTile {
   @Prop cornerRadius: number = 0;
 
   @State pixelMap: image.PixelMap | null = null;
+  private destroyed: boolean = false;
 
   aboutToAppear(): void {
+    this.destroyed = false;
     this.loadLocal();
   }
 
   aboutToDisappear(): void {
-    if (this.pixelMap !== null) {
-      this.pixelMap.release().catch(() => {});
-      this.pixelMap = null;
-    }
+    this.destroyed = true;
+    // Detach reference safely; let ArkTS GC collect PixelMap after UI render frame completes
+    this.pixelMap = null;
   }
 
   private async loadLocal(): Promise<void> {
     if (this.item === null || this.gallery === null) {
       return;
     }
-    const pm: image.PixelMap | null = await this.gallery.loadLocalThumbnail(this.item.photoAsset, 320);
-    if (pm !== null) {
-      this.pixelMap = pm;
+    try {
+      const pm: image.PixelMap | null = await this.gallery.loadLocalThumbnail(this.item.photoAsset, 256);
+      if (!this.destroyed && pm !== null) {
+        this.pixelMap = pm;
+      }
+    } catch (_) {
+      // ignore local thumbnail load failure
     }
   }
 
@@ -153,10 +187,76 @@ struct LocalThumbTile {
 }
 
 @Component
+struct CloudAlbumCard {
+  @Prop coverAssetId: string = '';
+  @Prop title: string = '';
+  @Prop subtitle: string = '';
+  @Prop selected: boolean = true;
+  thumbCache: ThumbnailCache | null = null;
+
+  onToggleSelect: () => void = () => {};
+  onOpenAlbum: () => void = () => {};
+
+  build() {
+    Column() {
+      Stack({ alignContent: Alignment.TopEnd }) {
+        RemoteThumbTile({
+          assetId: this.coverAssetId,
+          sizeMode: 'thumbnail',
+          cornerRadius: 12,
+          showVideoBadge: false,
+          thumbCache: this.thumbCache
+        })
+          .width('100%')
+          .height(132)
+
+        // Custom crisp circular checkmark badge (reliable reactive state, zero Checkbox loop!)
+        Row() {
+          Text(this.selected ? '✓' : '')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(Color.White)
+        }
+        .width(26)
+        .height(26)
+        .margin(8)
+        .borderRadius(13)
+        .backgroundColor(this.selected ? '#2563EB' : '#66000000')
+        .border({ width: 1.5, color: Color.White })
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => this.onToggleSelect())
+      }
+      .width('100%')
+
+      Column({ space: 2 }) {
+        Text(this.title)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#0F172A')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.subtitle)
+          .fontSize(12)
+          .fontColor('#64748B')
+      }
+      .width('100%')
+      .padding({ left: 8, right: 8, top: 8, bottom: 10 })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .backgroundColor(Color.White)
+    .borderRadius(14)
+    .clip(true)
+    .onClick(() => this.onOpenAlbum())
+  }
+}
+
+@Component
 export struct PreviewTab {
-  @Prop plan: SyncPlan | null = null;
-  @Prop settings: SyncSettings = new SyncSettings();
-  @Prop options: SyncOptions = new SyncOptions();
+  @Link plan: SyncPlan | null;
+  @Link settings: SyncSettings;
+  @Link options: SyncOptions;
   @Prop isBusy: boolean = false;
   thumbCache: ThumbnailCache | null = null;
   gallery: GalleryRepository | null = null;
@@ -168,6 +268,7 @@ export struct PreviewTab {
   // Drill-down navigation state
   @State openedCloudAlbum: PullAlbumSummaryDto | null = null;
   @State openedLocalAlbum: LocalAlbumSummary | null = null;
+  @State localVisibleCount: number = 30;
 
   // Paginated cloud album items (order=DESC)
   @State cloudItems: PullAssetItemDto[] = [];
@@ -239,7 +340,7 @@ export struct PreviewTab {
     this.onOptionsChange(nextOpt);
   }
 
-  private async openCloudAlbum(album: PullAlbumSummaryDto): Promise<void> {
+  private openCloudAlbum(album: PullAlbumSummaryDto): void {
     this.openedLocalAlbum = null;
     this.openedCloudAlbum = album;
     this.cloudItems = [];
@@ -247,25 +348,35 @@ export struct PreviewTab {
     this.cloudCursorTakenAt = null;
     this.cloudCursorAssetId = null;
     this.cloudError = '';
-    await this.loadNextCloudPage();
+    this.loadNextCloudPage();
+  }
+
+  private openLocalAlbum(album: LocalAlbumSummary): void {
+    this.openedCloudAlbum = null;
+    this.localVisibleCount = 30;
+    this.openedLocalAlbum = album;
   }
 
   private async loadNextCloudPage(): Promise<void> {
     if (this.openedCloudAlbum === null || this.cloudLoading || !this.cloudHasMore) {
       return;
     }
+    const targetAlbumName: string | null = this.openedCloudAlbum.album_name;
     this.cloudLoading = true;
     this.cloudError = '';
     try {
       const api: CoordinatorApi = new CoordinatorApi(this.settings.serverUrl, this.settings.syncToken);
       const resp: PullBatchResponse = await api.pullBatch(
         this.settings.deviceId.trim(),
-        60,
+        30,
         this.cloudCursorTakenAt,
         this.cloudCursorAssetId,
-        [this.openedCloudAlbum.album_name],
+        [targetAlbumName],
         'DESC'
       );
+      if (this.openedCloudAlbum === null || this.openedCloudAlbum.album_name !== targetAlbumName) {
+        return;
+      }
       const merged: PullAssetItemDto[] = this.cloudItems.slice();
       for (let i: number = 0; i < resp.items.length; i++) {
         merged.push(resp.items[i]);
@@ -282,34 +393,38 @@ export struct PreviewTab {
   }
 
   private async openRemoteLightbox(item: PullAssetItemDto): Promise<void> {
-    this.lightboxLocal = null;
-    this.lightboxRemote = item;
-    this.lightboxPixelMap = null;
-    if (this.thumbCache !== null) {
-      const pm: image.PixelMap | null = await this.thumbCache.getRemoteThumbnail(item.immich_asset_id, 'preview');
-      if (this.lightboxRemote !== null && this.lightboxRemote.immich_asset_id === item.immich_asset_id) {
-        this.lightboxPixelMap = pm;
+    try {
+      this.lightboxLocal = null;
+      this.lightboxRemote = item;
+      this.lightboxPixelMap = null;
+      if (this.thumbCache !== null) {
+        const pm: image.PixelMap | null = await this.thumbCache.getRemoteThumbnail(item.immich_asset_id, 'preview');
+        if (this.lightboxRemote !== null && this.lightboxRemote.immich_asset_id === item.immich_asset_id) {
+          this.lightboxPixelMap = pm;
+        }
       }
+    } catch (_) {
+      // ignore
     }
   }
 
   private async openLocalLightbox(item: LocalMediaItem): Promise<void> {
-    this.lightboxRemote = null;
-    this.lightboxLocal = item;
-    this.lightboxPixelMap = null;
-    if (this.gallery !== null) {
-      const pm: image.PixelMap | null = await this.gallery.loadLocalThumbnail(item.photoAsset, 1080);
-      if (this.lightboxLocal !== null && this.lightboxLocal.localId === item.localId) {
-        this.lightboxPixelMap = pm;
+    try {
+      this.lightboxRemote = null;
+      this.lightboxLocal = item;
+      this.lightboxPixelMap = null;
+      if (this.gallery !== null) {
+        const pm: image.PixelMap | null = await this.gallery.loadLocalThumbnail(item.photoAsset, 1080);
+        if (this.lightboxLocal !== null && this.lightboxLocal.localId === item.localId) {
+          this.lightboxPixelMap = pm;
+        }
       }
+    } catch (_) {
+      // ignore
     }
   }
 
   private closeLightbox(): void {
-    // Only release local PixelMaps; remote ones are managed by ThumbnailCache LRU
-    if (this.lightboxLocal !== null && this.lightboxPixelMap !== null) {
-      this.lightboxPixelMap.release().catch(() => {});
-    }
     this.lightboxRemote = null;
     this.lightboxLocal = null;
     this.lightboxPixelMap = null;
@@ -335,16 +450,15 @@ export struct PreviewTab {
     return `拉取 ${count} 项 (${formatBytes(bytes)})`;
   }
 
-  @Builder
-  DirectionChip(label: string, active: boolean, onClickAction: () => void) {
-    Text(active ? `✓ ${label}` : label)
-      .fontSize(12)
-      .fontWeight(FontWeight.Medium)
-      .fontColor(active ? Color.White : '#475569')
-      .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-      .backgroundColor(active ? '#2563EB' : '#E2E8F0')
-      .borderRadius(99)
-      .onClick(() => onClickAction())
+  private visibleLocalItems(): LocalMediaItem[] {
+    if (this.openedLocalAlbum === null) {
+      return [];
+    }
+    const all: LocalMediaItem[] = this.openedLocalAlbum.items;
+    if (all.length <= this.localVisibleCount) {
+      return all;
+    }
+    return all.slice(0, this.localVisibleCount);
   }
 
   @Builder
@@ -438,6 +552,7 @@ export struct PreviewTab {
           .fontColor('#0F172A')
           .onClick(() => {
             this.openedCloudAlbum = null;
+            this.cloudItems = [];
           })
 
         Column({ space: 2 }) {
@@ -457,14 +572,15 @@ export struct PreviewTab {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
 
-        Checkbox()
-          .select(this.isAlbumSelected(this.openedCloudAlbum?.album_name || null))
-          .selectedColor('#2563EB')
-          .onChange((checked: boolean) => {
-            if (this.openedCloudAlbum !== null && checked !== this.isAlbumSelected(this.openedCloudAlbum.album_name)) {
+        DirectionChip({
+          label: this.isAlbumSelected(this.openedCloudAlbum?.album_name || null) ? '已勾选' : '未勾选',
+          active: this.isAlbumSelected(this.openedCloudAlbum?.album_name || null),
+          onToggle: () => {
+            if (this.openedCloudAlbum !== null) {
               this.toggleCloudAlbumSelection(this.openedCloudAlbum.album_name);
             }
-          })
+          }
+        })
       }
       .width('100%')
       .padding({ left: 12, right: 16, top: 10, bottom: 10 })
@@ -487,6 +603,7 @@ export struct PreviewTab {
               showVideoBadge: item.media_type.toUpperCase() === 'VIDEO',
               thumbCache: this.thumbCache
             })
+              .width('100%')
               .aspectRatio(1)
               .onClick(() => this.openRemoteLightbox(item))
           }
@@ -550,13 +667,14 @@ export struct PreviewTab {
       .backgroundColor(Color.White)
 
       Grid() {
-        ForEach(this.openedLocalAlbum?.items || [], (item: LocalMediaItem) => {
+        ForEach(this.visibleLocalItems(), (item: LocalMediaItem) => {
           GridItem() {
             LocalThumbTile({
               item: item,
               gallery: this.gallery,
               cornerRadius: 4
             })
+              .width('100%')
               .aspectRatio(1)
               .onClick(() => this.openLocalLightbox(item))
           }
@@ -568,6 +686,11 @@ export struct PreviewTab {
       .width('100%')
       .layoutWeight(1)
       .padding(4)
+      .onReachEnd(() => {
+        if (this.openedLocalAlbum !== null && this.localVisibleCount < this.openedLocalAlbum.items.length) {
+          this.localVisibleCount += 30;
+        }
+      })
     }
     .width('100%')
     .height('100%')
@@ -612,7 +735,7 @@ export struct PreviewTab {
         Column() {
           Scroll() {
             Column({ space: 14 }) {
-              // Top bar + direction chips
+              // Top bar + reactive DirectionChip components
               Column({ space: 10 }) {
                 Row() {
                   Text('同步方向与相册筛选')
@@ -632,20 +755,32 @@ export struct PreviewTab {
                 .width('100%')
 
                 Row({ space: 8 }) {
-                  this.DirectionChip('上传新增', this.options.enableUpload, () => {
-                    const next: SyncOptions = this.options.clone();
-                    next.enableUpload = !next.enableUpload;
-                    this.onOptionsChange(next);
+                  DirectionChip({
+                    label: '上传新增',
+                    active: this.options.enableUpload,
+                    onToggle: () => {
+                      const next: SyncOptions = this.options.clone();
+                      next.enableUpload = !next.enableUpload;
+                      this.onOptionsChange(next);
+                    }
                   })
-                  this.DirectionChip('拉取云端', this.options.enablePull, () => {
-                    const next: SyncOptions = this.options.clone();
-                    next.enablePull = !next.enablePull;
-                    this.onOptionsChange(next);
+                  DirectionChip({
+                    label: '拉取云端',
+                    active: this.options.enablePull,
+                    onToggle: () => {
+                      const next: SyncOptions = this.options.clone();
+                      next.enablePull = !next.enablePull;
+                      this.onOptionsChange(next);
+                    }
                   })
-                  this.DirectionChip('归档已删', this.options.enableArchiveDeletes, () => {
-                    const next: SyncOptions = this.options.clone();
-                    next.enableArchiveDeletes = !next.enableArchiveDeletes;
-                    this.onOptionsChange(next);
+                  DirectionChip({
+                    label: '归档已删',
+                    active: this.options.enableArchiveDeletes,
+                    onToggle: () => {
+                      const next: SyncOptions = this.options.clone();
+                      next.enableArchiveDeletes = !next.enableArchiveDeletes;
+                      this.onOptionsChange(next);
+                    }
                   })
                 }
                 .width('100%')
@@ -679,50 +814,15 @@ export struct PreviewTab {
                   Grid() {
                     ForEach(this.plan.manifest.pull_summary.albums, (album: PullAlbumSummaryDto) => {
                       GridItem() {
-                        Column() {
-                          Stack({ alignContent: Alignment.TopEnd }) {
-                            RemoteThumbTile({
-                              assetId: album.cover_asset_id || '',
-                              sizeMode: 'thumbnail',
-                              cornerRadius: 12,
-                              showVideoBadge: false,
-                              thumbCache: this.thumbCache
-                            })
-                              .width('100%')
-                              .height(132)
-
-                            Checkbox()
-                              .select(this.isAlbumSelected(album.album_name))
-                              .selectedColor('#2563EB')
-                              .margin(6)
-                              .onChange((checked: boolean) => {
-                                if (checked !== this.isAlbumSelected(album.album_name)) {
-                                  this.toggleCloudAlbumSelection(album.album_name);
-                                }
-                              })
-                          }
-                          .width('100%')
-
-                          Column({ space: 2 }) {
-                            Text(resolveDisplayAlbumName(album.album_name, this.settings.defaultUnassignedAlbum))
-                              .fontSize(14)
-                              .fontWeight(FontWeight.Medium)
-                              .fontColor('#0F172A')
-                              .maxLines(1)
-                              .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            Text(`${album.missing_count} 项 · ${formatBytes(album.missing_bytes)}`)
-                              .fontSize(12)
-                              .fontColor('#64748B')
-                          }
-                          .width('100%')
-                          .padding({ left: 8, right: 8, top: 8, bottom: 10 })
-                          .alignItems(HorizontalAlign.Start)
-                        }
-                        .width('100%')
-                        .backgroundColor(Color.White)
-                        .borderRadius(14)
-                        .clip(true)
-                        .onClick(() => this.openCloudAlbum(album))
+                        CloudAlbumCard({
+                          coverAssetId: album.cover_asset_id || '',
+                          title: resolveDisplayAlbumName(album.album_name, this.settings.defaultUnassignedAlbum),
+                          subtitle: `${album.missing_count} 项 · ${formatBytes(album.missing_bytes)}`,
+                          selected: this.isAlbumSelected(album.album_name),
+                          thumbCache: this.thumbCache,
+                          onToggleSelect: () => this.toggleCloudAlbumSelection(album.album_name),
+                          onOpenAlbum: () => this.openCloudAlbum(album)
+                        })
                       }
                     }, (album: PullAlbumSummaryDto) => albumKeyOf(album.album_name))
                   }
@@ -730,6 +830,7 @@ export struct PreviewTab {
                   .columnsGap(10)
                   .rowsGap(10)
                   .width('100%')
+                  .opacity(this.options.enablePull ? 1.0 : 0.45)
                 }
                 .width('100%')
               }
@@ -774,10 +875,7 @@ export struct PreviewTab {
                         .backgroundColor(Color.White)
                         .borderRadius(14)
                         .clip(true)
-                        .onClick(() => {
-                          this.openedCloudAlbum = null;
-                          this.openedLocalAlbum = album;
-                        })
+                        .onClick(() => this.openLocalAlbum(album))
                       }
                     }, (album: LocalAlbumSummary) => `local_${albumKeyOf(album.albumName)}`)
                   }
@@ -785,6 +883,7 @@ export struct PreviewTab {
                   .columnsGap(10)
                   .rowsGap(10)
                   .width('100%')
+                  .opacity(this.options.enableUpload ? 1.0 : 0.45)
                 }
                 .width('100%')
               }
