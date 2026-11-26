@@ -52,11 +52,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21 (official recommendation for Command Line Tools 26.0.0+)
+      - name: Set up JDK 17 (official recommendation for Command Line Tools 6.0.x)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
 
       - name: Install Linux native dependency (libgl1 for texture compression)
         run: |
