@@ -25,27 +25,33 @@ Declared in [`entry/src/main/module.json5`](entry/src/main/module.json5):
 - `ohos.permission.WRITE_IMAGEVIDEO` *(ACL restricted — enable in AGC Debug/Release Profile)*
 - `ohos.permission.MEDIA_LOCATION` *(optional — preserves original EXIF GPS metadata on upload)*
 
-## Pure GitHub Actions CI Setup (One-Time)
+## 100% Pure GitHub Actions CI Setup (Zero Third-Party Dependencies)
 
-Because Huawei gates `commandline-tools-linux` downloads behind a developer login and requires AGC-issued signing profiles, complete these two one-time steps to enable fully automatic GitHub Actions `.hap` builds & Releases:
+Following Huawei's official [Obtaining Command Line Tools](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/ide-commandline-get) and pipeline setup guide, the workflow pulls your own copy of the official Huawei Linux Command Line Tools from a **private GitHub repository Release** (no third-party cloud storage, no third-party SDK Actions, and avoids GHCR's 500 MB private package limit via GitHub Release's 2 GB per-asset quota + 10 GB `actions/cache`):
 
-### Step 1 — Push Private Toolchain Image to GHCR
+### Step 1 — Upload Official Command Line Tools to Your Private Repo Release
 
-1. Download **Command Line Tools for HarmonyOS (Linux x64)** (`commandline-tools-linux-x64-*.zip`) from [Huawei Developer Portal](https://developer.huawei.com/consumer/cn/download/).
-2. Place the `.zip` into `clients/harmonyos/ci/` and build/push a **private** GHCR image:
-   ```bash
-   cd clients/harmonyos/ci
-   docker build -f Dockerfile.toolchain -t ghcr.io/<your-github-user>/harmonyos-toolchain:latest .
-   docker push ghcr.io/<your-github-user>/harmonyos-toolchain:latest
-   ```
-   *(GHCR supports multi-GB images via chunked Docker layer uploads and keeps private packages private for free under personal accounts.)*
-3. In GitHub repo **Settings → Secrets and variables → Actions**:
-   - **Variables** → add `HARMONY_TOOLCHAIN_IMAGE` = `ghcr.io/<your-github-user>/harmonyos-toolchain:latest`
-   - **Secrets** → if the GHCR package lives outside this repo, add `HARMONY_GHCR_TOKEN` (PAT with `read:packages`).
+1. Download **Command Line Tools for HarmonyOS (Linux x86-64)** (`commandline-tools-linux-x64-*.zip`) from [Huawei Download Center](https://developer.huawei.com/consumer/cn/download/command-line-tools-for-hmos) and verify its official SHA-256.
+2. Upload it to a Release in your private repository (e.g. `yingchao6622/harmonyos-clt-private`).
+   - If the zip is **under 2 GB**, you can upload the `.zip` (and optional `clt.sha256`) directly.
+   - If the zip is **over 2 GB**, split it into `< 2 GB` parts first:
+     ```bash
+     sha256sum commandline-tools-linux-x64-*.zip > clt.sha256
+     split -b 1500m commandline-tools-linux-x64-*.zip clt-linux.zip.
+     gh release create v26.0.0 clt-linux.zip.* clt.sha256 \
+       -R yingchao6622/harmonyos-clt-private \
+       --title "Huawei Official Command Line Tools"
+     ```
+3. Create a Fine-grained GitHub PAT with **only `Contents: Read-only`** access to `harmonyos-clt-private`, then configure in this repo's **Settings → Secrets and variables → Actions**:
+   - **Variables**:
+     - `HARMONY_SDK_REPO` = `yingchao6622/harmonyos-clt-private`
+     - `HARMONY_SDK_TAG` = `v26.0.0` *(matching the Release tag you created)*
+   - **Secrets**:
+     - `HARMONY_SDK_TOKEN` = the read-only PAT
 
-### Step 2 — Upload AGC Signing Secrets
+### Step 2 — Upload AGC Signing Secrets (for Real-Device Install)
 
-In Huawei AppGallery Connect (AGC), create a keystore (`.p12`), certificate (`.cer`), and Debug/Release Profile (`.p7b`, including your phone's UDID + `READ_IMAGEVIDEO` / `WRITE_IMAGEVIDEO` ACL permissions), then add these **GitHub Actions Secrets** (isolated from PR builds):
+Generate `.p12` + `.csr` with `keytool`, request `.cer` + `.p7b` Profile in Huawei AppGallery Connect (including your device UDID + `READ_IMAGEVIDEO` / `WRITE_IMAGEVIDEO` ACL permissions), and add these **GitHub Actions Secrets** (strictly isolated from PR builds):
 
 | Secret | Value |
 | :--- | :--- |
