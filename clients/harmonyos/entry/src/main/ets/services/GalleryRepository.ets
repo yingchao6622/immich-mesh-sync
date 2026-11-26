@@ -759,13 +759,6 @@ export class GalleryRepository {
           // ignore
         }
       }
-      if (autoPm !== null) {
-        try {
-          await autoPm.release();
-        } catch (_) {
-          // ignore
-        }
-      }
       if (fullPm !== null) {
         try {
           await fullPm.release();
