@@ -123,6 +123,7 @@ cargo run --release
 Open **`http://<HOST_IP>:8090/`** in your browser and sign in with your `SYNC_TOKEN` to access the embedded **Web Admin Dashboard** (zero extra containers):
 - Inspect Immich connectivity/version, active/retention/pruned asset counters, metadata-stripped image payload dedup index coverage, and connected devices;
 - One-click **Bootstrap Immich** (automatically prunes merged/deleted ghost records) and **Build Image Payload Dedup Index** (`payload_sha1`) with live progress bar;
+  - The indexer lets you pick **1 worker (low-load, default, NAS-friendly) / 2 (balanced) / 4 (fast)** and can be **stopped** anytime: in-flight files finish, written index entries are kept, and the next run resumes incrementally;
 - Review the retention album (`本地已删-待复核`) with thumbnails and high-res lightbox, and restore selected assets back to `ACTIVE` in one click.
 
 Or via CLI:

@@ -465,7 +465,24 @@ pub struct PayloadIndexStatus {
     pub last_started_at: Option<i64>,
     pub last_finished_at: Option<i64>,
     pub message: String,
+    /// Number of parallel download/hash workers used by the current/last run.
+    #[serde(default)]
+    pub concurrency: usize,
+    /// True while a stop has been requested or when the last run ended due to a manual stop.
+    #[serde(default)]
+    pub cancelled: bool,
 }
+
+/// Optional JSON body for `POST /api/v1/admin/index-payload-hashes`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StartPayloadIndexRequest {
+    pub concurrency: Option<usize>,
+}
+
+/// Default low-load worker count for the background payload indexer (friendly to NAS CPUs/disks).
+pub const DEFAULT_PAYLOAD_INDEX_CONCURRENCY: usize = 1;
+/// Upper bound for the background payload indexer worker count.
+pub const MAX_PAYLOAD_INDEX_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminDeviceSummary {

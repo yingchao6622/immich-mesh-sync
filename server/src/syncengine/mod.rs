@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
@@ -17,7 +18,8 @@ use crate::models::{
     DeviceAssetRecord, DeviceAssetState, ExifStatus, GlobalStatus, HashAliasKind, LinkedItem,
     ManifestRequest, ManifestResponse, MediaType, PayloadIndexStatus, PendingLocalCleanup,
     PullBatchQuery, PullBatchResponse, PullSummary, RestoreRetentionResponse,
-    RetentionListResponse, UploadResponse,
+    RetentionListResponse, UploadResponse, DEFAULT_PAYLOAD_INDEX_CONCURRENCY,
+    MAX_PAYLOAD_INDEX_CONCURRENCY,
 };
 use crate::store::Store;
 
@@ -26,6 +28,8 @@ pub struct SyncEngine {
     pub store: Arc<Store>,
     pub immich: Arc<ImmichClient>,
     pub payload_index_status: Arc<RwLock<PayloadIndexStatus>>,
+    /// Cooperative stop flag for the background payload indexer.
+    pub payload_index_cancel: Arc<AtomicBool>,
 }
 
 impl SyncEngine {
@@ -36,8 +40,10 @@ impl SyncEngine {
             immich,
             payload_index_status: Arc::new(RwLock::new(PayloadIndexStatus {
                 message: "尚未运行".to_string(),
+                concurrency: DEFAULT_PAYLOAD_INDEX_CONCURRENCY,
                 ..Default::default()
             })),
+            payload_index_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -819,7 +825,16 @@ impl SyncEngine {
 
     /// Starts an incremental background task that streams unindexed active JPEG/PNG assets from
     /// Immich and computes their metadata-stripped `IMAGE_PAYLOAD` SHA-1 aliases.
-    pub async fn start_payload_hash_indexing(&self) -> AppResult<PayloadIndexStatus> {
+    ///
+    /// `concurrency` controls how many originals are downloaded/hashed in parallel (clamped to
+    /// `1..=MAX_PAYLOAD_INDEX_CONCURRENCY`). The run can be stopped cooperatively via
+    /// [`SyncEngine::stop_payload_hash_indexing`]; already-written aliases are kept so the next run
+    /// resumes incrementally.
+    pub async fn start_payload_hash_indexing(
+        &self,
+        concurrency: usize,
+    ) -> AppResult<PayloadIndexStatus> {
+        let concurrency = concurrency.clamp(1, MAX_PAYLOAD_INDEX_CONCURRENCY);
         {
             let guard = self
                 .payload_index_status
@@ -848,6 +863,8 @@ impl SyncEngine {
                 last_started_at: Some(now),
                 last_finished_at: Some(now),
                 message: "所有活跃 JPEG/PNG 图片均已完成图像流去重索引".to_string(),
+                concurrency,
+                cancelled: false,
             };
             if let Ok(mut guard) = self.payload_index_status.write() {
                 *guard = done_status.clone();
@@ -864,31 +881,56 @@ impl SyncEngine {
             failed: 0,
             last_started_at: Some(now),
             last_finished_at: None,
-            message: format!("正在后台为 {total} 张 JPEG/PNG 图片建立去 EXIF 纯图像流去重索引..."),
+            message: format!(
+                "正在后台以 {concurrency} 路并发为 {total} 张 JPEG/PNG 图片建立去 EXIF 纯图像流去重索引..."
+            ),
+            concurrency,
+            cancelled: false,
         };
-        if let Ok(mut guard) = self.payload_index_status.write() {
+        {
+            let mut guard = self
+                .payload_index_status
+                .write()
+                .map_err(|_| AppError::Internal("payload_index_status lock poisoned".to_string()))?;
+            // Re-check under the write lock to avoid two concurrent starts racing each other.
+            if guard.running {
+                return Ok(guard.clone());
+            }
+            self.payload_index_cancel.store(false, Ordering::SeqCst);
             *guard = initial.clone();
         }
 
         let status_arc = self.payload_index_status.clone();
+        let cancel_flag = self.payload_index_cancel.clone();
         let immich = self.immich.clone();
         let store_bg = self.store.clone();
 
         tokio::spawn(async move {
-            let sem = Arc::new(tokio::sync::Semaphore::new(4));
-            let mut handles = Vec::with_capacity(candidates.len());
+            let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+            let mut handles = Vec::new();
 
             for (asset_id, _filename) in candidates {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    break;
+                }
                 let permit = match sem.clone().acquire_owned().await {
                     Ok(p) => p,
                     Err(_) => break,
                 };
+                // A stop may have been requested while waiting for a free worker slot.
+                if cancel_flag.load(Ordering::SeqCst) {
+                    break;
+                }
                 let immich = immich.clone();
                 let store = store_bg.clone();
                 let status_arc = status_arc.clone();
+                let cancel_flag = cancel_flag.clone();
 
                 handles.push(tokio::spawn(async move {
                     let _permit = permit;
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
                     enum Outcome {
                         Indexed,
                         Skipped,
@@ -937,10 +979,22 @@ impl SyncEngine {
                             Outcome::Skipped => st.skipped += 1,
                             Outcome::Failed => st.failed += 1,
                         }
-                        st.message = format!(
-                            "索引进行中：已处理 {}/{}（成功 {} / 跳过 {} / 失败 {}）",
-                            st.processed, st.total_candidates, st.indexed, st.skipped, st.failed
-                        );
+                        st.message = if cancel_flag.load(Ordering::SeqCst) {
+                            format!(
+                                "正在停止索引（等待当前文件完成）：已处理 {}/{}",
+                                st.processed, st.total_candidates
+                            )
+                        } else {
+                            format!(
+                                "索引进行中（{} 路）：已处理 {}/{}（成功 {} / 跳过 {} / 失败 {}）",
+                                st.concurrency,
+                                st.processed,
+                                st.total_candidates,
+                                st.indexed,
+                                st.skipped,
+                                st.failed
+                            )
+                        };
                     }
                 }));
             }
@@ -949,17 +1003,44 @@ impl SyncEngine {
                 let _ = h.await;
             }
 
+            let stopped = cancel_flag.load(Ordering::SeqCst);
             let finished_at = Utc::now().timestamp();
             if let Ok(mut st) = status_arc.write() {
                 st.running = false;
+                st.cancelled = stopped;
                 st.last_finished_at = Some(finished_at);
-                st.message = format!(
-                    "索引完成：新增 {} 项，跳过 {} 项，失败 {} 项",
-                    st.indexed, st.skipped, st.failed
-                );
+                st.message = if stopped {
+                    format!(
+                        "已手动停止：已完成 {}/{}（成功 {}），已写入的索引永久保留，下次可继续增量构建",
+                        st.processed, st.total_candidates, st.indexed
+                    )
+                } else {
+                    format!(
+                        "索引完成：新增 {} 项，跳过 {} 项，失败 {} 项",
+                        st.indexed, st.skipped, st.failed
+                    )
+                };
             }
         });
 
         Ok(initial)
+    }
+
+    /// Requests a cooperative stop of the running payload indexer. In-flight files finish (so no
+    /// partial alias is written); queued files are skipped. No-op when nothing is running.
+    pub fn stop_payload_hash_indexing(&self) -> AppResult<PayloadIndexStatus> {
+        let mut guard = self
+            .payload_index_status
+            .write()
+            .map_err(|_| AppError::Internal("payload_index_status lock poisoned".to_string()))?;
+        if guard.running {
+            self.payload_index_cancel.store(true, Ordering::SeqCst);
+            guard.cancelled = true;
+            guard.message = format!(
+                "正在停止索引（等待当前文件完成）：已处理 {}/{}",
+                guard.processed, guard.total_candidates
+            );
+        }
+        Ok(guard.clone())
     }
 }

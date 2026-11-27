@@ -20,6 +20,7 @@ use crate::models::{
     ConfirmDeletesRequest, ExifStatus, HealthResponse, ManifestRequest, MediaType,
     PayloadIndexStatus, PullBatchQuery, RegisterDeviceRequest, RegisterDeviceResponse,
     RestoreRetentionRequest, RestoreRetentionResponse, RetentionListQuery, RetentionListResponse,
+    StartPayloadIndexRequest, DEFAULT_PAYLOAD_INDEX_CONCURRENCY,
 };
 use crate::syncengine::SyncEngine;
 
@@ -38,6 +39,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/index-payload-hashes",
             post(handle_start_payload_index),
+        )
+        .route(
+            "/api/v1/admin/stop-payload-index",
+            post(handle_stop_payload_index),
         )
         .route(
             "/api/v1/admin/payload-index-status",
@@ -157,9 +162,26 @@ async fn handle_admin_overview(
 
 async fn handle_start_payload_index(
     State(state): State<AppState>,
+    body: axum::body::Bytes,
 ) -> AppResult<Json<PayloadIndexStatus>> {
-    let res = state.engine.start_payload_hash_indexing().await?;
+    // Lenient parsing: an empty body (legacy `curl -X POST`) or invalid JSON falls back to the
+    // low-load default instead of rejecting the request.
+    let req: StartPayloadIndexRequest = if body.is_empty() {
+        StartPayloadIndexRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let concurrency = req
+        .concurrency
+        .unwrap_or(DEFAULT_PAYLOAD_INDEX_CONCURRENCY);
+    let res = state.engine.start_payload_hash_indexing(concurrency).await?;
     Ok(Json(res))
+}
+
+async fn handle_stop_payload_index(
+    State(state): State<AppState>,
+) -> AppResult<Json<PayloadIndexStatus>> {
+    Ok(Json(state.engine.stop_payload_hash_indexing()?))
 }
 
 async fn handle_payload_index_status(

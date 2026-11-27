@@ -24,8 +24,8 @@ use coordinator::immich::ImmichClient;
 use coordinator::models::{
     AckCleanedResponse, AckPulledResponse, AssetOrigin, AssetRecord, BootstrapResponse,
     CheckHashesResponse, ConfirmDeletesResponse, DeviceAssetRecord, DeviceAssetState, ExifStatus,
-    GlobalStatus, ManifestItem, ManifestRequest, MediaType, Platform, PullBatchResponse,
-    UploadResponse,
+    GlobalStatus, ManifestItem, ManifestRequest, MediaType, PayloadIndexStatus, Platform,
+    PullBatchResponse, UploadResponse,
 };
 use coordinator::store::Store;
 use coordinator::syncengine::SyncEngine;
@@ -51,6 +51,8 @@ struct MockImmichState {
     albums: HashMap<String, (String, HashSet<String>)>, // album_id -> (name, asset_ids)
     last_update_payload: Option<Value>,
     next_id: usize,
+    /// Artificial latency for `/api/assets/{id}/original` (lets tests stop a running indexer).
+    download_delay_ms: u64,
 }
 
 impl MockImmichState {
@@ -63,6 +65,7 @@ impl MockImmichState {
             albums: HashMap::new(),
             last_update_payload: None,
             next_id: 1,
+            download_delay_ms: 0,
         }
     }
 }
@@ -273,9 +276,15 @@ async fn mock_download_original(
     State(s): State<Arc<Mutex<MockImmichState>>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<([(header::HeaderName, String); 1], Vec<u8>), StatusCode> {
-    let st = s.lock().unwrap();
-    let a = st.assets.get(&id).ok_or(StatusCode::NOT_FOUND)?;
-    Ok(([(header::CONTENT_TYPE, a.mime_type.clone())], a.bytes.clone()))
+    let (delay_ms, mime, bytes) = {
+        let st = s.lock().unwrap();
+        let a = st.assets.get(&id).ok_or(StatusCode::NOT_FOUND)?;
+        (st.download_delay_ms, a.mime_type.clone(), a.bytes.clone())
+    };
+    if delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+    Ok(([(header::CONTENT_TYPE, mime)], bytes))
 }
 
 #[derive(Deserialize)]
@@ -1835,4 +1844,131 @@ async fn test_payload_sha1_dedup_ghost_pruning_and_web_admin() {
         engine.store.get_asset(&uploaded.immich_asset_id).unwrap().unwrap().global_status,
         GlobalStatus::Active
     );
+}
+
+fn seed_mock_jpegs(state: &Arc<Mutex<MockImmichState>>, count: usize) {
+    let mut st = state.lock().unwrap();
+    for i in 0..count {
+        let id = format!("idx-{i:04}");
+        // Unique minimal JPEG per asset (scan data differs) so every payload hash is distinct.
+        let bytes = vec![
+            0xFF, 0xD8,
+            0xFF, 0xDB, 0x00, 0x04, 0x00, 0x01,
+            0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02, (i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, 0x33,
+            0xFF, 0xD9,
+        ];
+        st.assets.insert(
+            id.clone(),
+            MockImmichAsset {
+                id,
+                sha1_hex: hex::encode(Sha1::digest(&bytes)),
+                bytes,
+                filename: format!("IDX_{i:04}.jpg"),
+                mime_type: "image/jpeg".to_string(),
+                created_at_rfc3339: "2025-06-01T10:00:00Z".to_string(),
+                visibility: "timeline".to_string(),
+                is_archived: false,
+                is_trashed: false,
+            },
+        );
+    }
+}
+
+async fn wait_payload_index_idle(app: &Router) -> PayloadIndexStatus {
+    for _ in 0..400 {
+        let (st, val) = send_json(app, "GET", "/api/v1/admin/payload-index-status", json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        let status: PayloadIndexStatus = serde_json::from_value(val).unwrap();
+        if !status.running {
+            return status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("payload indexer did not become idle in time");
+}
+
+#[tokio::test]
+async fn test_payload_indexer_concurrency_and_graceful_stop() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(2, 2, 0)));
+    seed_mock_jpegs(&mock_state, 12);
+    mock_state.lock().unwrap().download_delay_ms = 60;
+    let immich_url = start_mock_immich(mock_state.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _engine) = build_test_app(immich_url, &tmp);
+
+    let (st, _) = send_json(&app, "POST", "/api/v1/admin/bootstrap-immich", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Stop while idle is a harmless no-op.
+    let (st, val) = send_json(&app, "POST", "/api/v1/admin/stop-payload-index", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let idle: PayloadIndexStatus = serde_json::from_value(val).unwrap();
+    assert!(!idle.running);
+
+    // 1. Start with low-load concurrency 1, then stop shortly after: queued files must be skipped.
+    let (st, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/index-payload-hashes",
+        json!({ "concurrency": 1 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let started: PayloadIndexStatus = serde_json::from_value(val).unwrap();
+    assert!(started.running);
+    assert_eq!(started.concurrency, 1);
+    assert_eq!(started.total_candidates, 12);
+
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let (st, val) = send_json(&app, "POST", "/api/v1/admin/stop-payload-index", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let stopping: PayloadIndexStatus = serde_json::from_value(val).unwrap();
+    assert!(stopping.cancelled);
+
+    let stopped = wait_payload_index_idle(&app).await;
+    assert!(stopped.cancelled, "run should be reported as manually stopped");
+    assert!(stopped.processed >= 1, "in-flight work should finish");
+    assert!(
+        stopped.processed < stopped.total_candidates,
+        "stop must skip queued files (processed {} of {})",
+        stopped.processed,
+        stopped.total_candidates
+    );
+    assert_eq!(stopped.indexed, stopped.processed);
+    assert!(stopped.message.contains("已手动停止"));
+
+    // 2. Resume incrementally with an out-of-range concurrency (clamped to max 8) via raw JSON.
+    let first_done = stopped.indexed;
+    let (st, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/index-payload-hashes",
+        json!({ "concurrency": 64 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resumed: PayloadIndexStatus = serde_json::from_value(val).unwrap();
+    assert_eq!(resumed.concurrency, 8);
+    assert!(!resumed.cancelled);
+    assert_eq!(resumed.total_candidates, 12 - first_done);
+
+    let finished = wait_payload_index_idle(&app).await;
+    assert!(!finished.cancelled);
+    assert_eq!(finished.indexed, 12 - first_done);
+    assert_eq!(finished.failed, 0);
+
+    // 3. Legacy empty-body POST still works and reports everything indexed.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/admin/index-payload-hashes")
+        .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let done: PayloadIndexStatus =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(!done.running);
+    assert_eq!(done.total_candidates, 0);
+    assert_eq!(done.concurrency, 1);
 }
