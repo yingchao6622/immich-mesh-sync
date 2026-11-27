@@ -175,6 +175,7 @@ curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
 | `DELETE_CIRCUIT_BREAKER_ABS` | No | `50` | Max unconfirmed local deletions before tripping circuit breaker |
 | `DELETE_CIRCUIT_BREAKER_RATIO` | No | `0.05` | Max unconfirmed deletion ratio (`0.05` = 5%) |
 | `DEFAULT_TZ_OFFSET_SECONDS` | No | `28800` | Default timezone offset in seconds (`28800` = `UTC+08:00`) |
+| `AUTO_BOOTSTRAP_INTERVAL_MINS` | No | `0` | Periodic background Immich auto-bootstrap interval in minutes (`0` = disabled; live-editable in Web Dashboard) |
 | `CARGO_BUILD_JOBS` | No | auto | Optional Cargo build job limit for Docker builds (set `2` on low-RAM ARM boards) |
 | `RUST_LOG` | No | `coordinator=info,tower_http=info` | Tracing log filter |
 

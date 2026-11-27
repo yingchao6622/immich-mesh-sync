@@ -4,6 +4,7 @@ import {
   DeletedCandidateDto,
   LocalAlbumSummary,
   LocalMediaItem,
+  PendingLocalCleanupDto,
   PullAlbumSummaryDto,
   PullAssetItemDto,
   PullBatchResponse,
@@ -320,7 +321,7 @@ struct LocalAlbumCard {
 
 @Component
 export struct PreviewTab {
-  @Link plan: SyncPlan | null;
+  @Link @Watch('onPlanChange') plan: SyncPlan | null;
   @Link settings: SyncSettings;
   @Link options: SyncOptions;
   @Prop isBusy: boolean = false;
@@ -330,13 +331,17 @@ export struct PreviewTab {
   onOptionsChange: (next: SyncOptions) => void = () => {};
   onRescan: () => void = () => {};
   onStartSync: () => void = () => {};
+  onCleanPendingLocal: (localIds: string[]) => void = () => {};
 
   // Drill-down navigation state
   @State openedCloudAlbum: PullAlbumSummaryDto | null = null;
   @State openedLocalAlbum: LocalAlbumSummary | null = null;
   @State openedDeletedList: boolean = false;
+  @State openedCleanupList: boolean = false;
   @State localVisibleCount: number = 30;
   @State deletedVisibleCount: number = 30;
+  @State cleanupVisibleCount: number = 30;
+  @State cleanupSelectedIds: string[] = [];
 
   // Paginated cloud album items (order=DESC)
   @State cloudItems: PullAssetItemDto[] = [];
@@ -350,7 +355,38 @@ export struct PreviewTab {
   @State lightboxRemote: PullAssetItemDto | null = null;
   @State lightboxLocal: LocalMediaItem | null = null;
   @State lightboxDeleted: DeletedCandidateDto | null = null;
+  @State lightboxCleanup: PendingLocalCleanupDto | null = null;
   @State lightboxPixelMap: image.PixelMap | null = null;
+
+  onPlanChange(): void {
+    if (this.plan === null) {
+      this.openedCloudAlbum = null;
+      this.openedLocalAlbum = null;
+      this.openedDeletedList = false;
+      this.openedCleanupList = false;
+      this.cleanupSelectedIds = [];
+      return;
+    }
+    if (this.openedCleanupList) {
+      const remaining: PendingLocalCleanupDto[] = this.plan.manifest.pending_local_cleanup;
+      if (remaining.length === 0) {
+        this.openedCleanupList = false;
+        this.cleanupSelectedIds = [];
+      } else {
+        const validSet: Set<string> = new Set<string>();
+        for (let i: number = 0; i < remaining.length; i++) {
+          validSet.add(remaining[i].local_id);
+        }
+        const pruned: string[] = [];
+        for (let i: number = 0; i < this.cleanupSelectedIds.length; i++) {
+          if (validSet.has(this.cleanupSelectedIds[i])) {
+            pruned.push(this.cleanupSelectedIds[i]);
+          }
+        }
+        this.cleanupSelectedIds = pruned;
+      }
+    }
+  }
 
   private getEffectiveSelectedKeys(): Set<string> {
     const res: Set<string> = new Set<string>();
@@ -497,6 +533,7 @@ export struct PreviewTab {
   private openCloudAlbum(album: PullAlbumSummaryDto): void {
     this.openedLocalAlbum = null;
     this.openedDeletedList = false;
+    this.openedCleanupList = false;
     this.openedCloudAlbum = album;
     this.cloudItems = [];
     this.cloudHasMore = true;
@@ -509,6 +546,7 @@ export struct PreviewTab {
   private openLocalAlbum(album: LocalAlbumSummary): void {
     this.openedCloudAlbum = null;
     this.openedDeletedList = false;
+    this.openedCleanupList = false;
     this.localVisibleCount = 30;
     this.openedLocalAlbum = album;
   }
@@ -516,8 +554,95 @@ export struct PreviewTab {
   private openDeletedListView(): void {
     this.openedCloudAlbum = null;
     this.openedLocalAlbum = null;
+    this.openedCleanupList = false;
     this.deletedVisibleCount = 30;
     this.openedDeletedList = true;
+  }
+
+  private openCleanupListView(): void {
+    this.openedCloudAlbum = null;
+    this.openedLocalAlbum = null;
+    this.openedDeletedList = false;
+    this.cleanupVisibleCount = 30;
+    this.cleanupSelectedIds = this.allCleanupLocalIds();
+    this.openedCleanupList = true;
+  }
+
+  private allCleanupLocalIds(): string[] {
+    if (this.plan === null) {
+      return [];
+    }
+    const items: PendingLocalCleanupDto[] = this.plan.manifest.pending_local_cleanup;
+    const ids: string[] = [];
+    for (let i: number = 0; i < items.length; i++) {
+      ids.push(items[i].local_id);
+    }
+    return ids;
+  }
+
+  private isCleanupItemSelected(localId: string): boolean {
+    return this.cleanupSelectedIds.indexOf(localId) >= 0;
+  }
+
+  private toggleCleanupItemSelection(localId: string): void {
+    const next: string[] = [];
+    let found: boolean = false;
+    for (let i: number = 0; i < this.cleanupSelectedIds.length; i++) {
+      if (this.cleanupSelectedIds[i] === localId) {
+        found = true;
+      } else {
+        next.push(this.cleanupSelectedIds[i]);
+      }
+    }
+    if (!found) {
+      next.push(localId);
+    }
+    this.cleanupSelectedIds = next;
+  }
+
+  private selectAllCleanupItems(): void {
+    this.cleanupSelectedIds = this.allCleanupLocalIds();
+  }
+
+  private clearAllCleanupItems(): void {
+    this.cleanupSelectedIds = [];
+  }
+
+  private effectiveSelectedCleanupIds(): string[] {
+    if (this.plan === null) {
+      return [];
+    }
+    const validSet: Set<string> = new Set<string>();
+    const items: PendingLocalCleanupDto[] = this.plan.manifest.pending_local_cleanup;
+    for (let i: number = 0; i < items.length; i++) {
+      validSet.add(items[i].local_id);
+    }
+    const res: string[] = [];
+    for (let i: number = 0; i < this.cleanupSelectedIds.length; i++) {
+      if (validSet.has(this.cleanupSelectedIds[i])) {
+        res.push(this.cleanupSelectedIds[i]);
+      }
+    }
+    return res;
+  }
+
+  private findLocalForCleanup(localId: string): LocalMediaItem | null {
+    if (this.plan === null) {
+      return null;
+    }
+    const found: LocalMediaItem | undefined = this.plan.localById.get(localId);
+    return found !== undefined ? found : null;
+  }
+
+  private visibleCleanupItems(maxCount: number): PendingLocalCleanupDto[] {
+    if (this.plan === null) {
+      return [];
+    }
+    const all: PendingLocalCleanupDto[] = this.plan.manifest.pending_local_cleanup;
+    if (all.length <= maxCount) {
+      return all;
+    }
+    return all.slice(0, maxCount);
   }
 
   private async loadNextCloudPage(): Promise<void> {
@@ -559,6 +684,7 @@ export struct PreviewTab {
     try {
       this.lightboxLocal = null;
       this.lightboxDeleted = null;
+      this.lightboxCleanup = null;
       this.lightboxRemote = item;
       this.lightboxPixelMap = null;
       if (this.thumbCache !== null) {
@@ -576,6 +702,7 @@ export struct PreviewTab {
     try {
       this.lightboxRemote = null;
       this.lightboxDeleted = null;
+      this.lightboxCleanup = null;
       this.lightboxLocal = item;
       this.lightboxPixelMap = null;
       if (this.gallery !== null) {
@@ -593,6 +720,7 @@ export struct PreviewTab {
     try {
       this.lightboxRemote = null;
       this.lightboxLocal = null;
+      this.lightboxCleanup = null;
       this.lightboxDeleted = item;
       this.lightboxPixelMap = null;
       if (this.thumbCache !== null) {
@@ -606,10 +734,34 @@ export struct PreviewTab {
     }
   }
 
+  private async openCleanupLightbox(item: PendingLocalCleanupDto): Promise<void> {
+    try {
+      this.lightboxRemote = null;
+      this.lightboxLocal = null;
+      this.lightboxDeleted = null;
+      this.lightboxCleanup = item;
+      this.lightboxPixelMap = null;
+      let pm: image.PixelMap | null = null;
+      const localItem: LocalMediaItem | null = this.findLocalForCleanup(item.local_id);
+      if (localItem !== null && this.gallery !== null) {
+        pm = await this.gallery.loadLocalThumbnail(localItem.photoAsset, 1080);
+      }
+      if (pm === null && this.thumbCache !== null) {
+        pm = await this.thumbCache.getRemoteThumbnail(item.immich_asset_id, 'preview');
+      }
+      if (this.lightboxCleanup !== null && this.lightboxCleanup.local_id === item.local_id) {
+        this.lightboxPixelMap = pm;
+      }
+    } catch (_) {
+      // ignore
+    }
+  }
+
   private closeLightbox(): void {
     this.lightboxRemote = null;
     this.lightboxLocal = null;
     this.lightboxDeleted = null;
+    this.lightboxCleanup = null;
     this.lightboxPixelMap = null;
   }
 
@@ -664,7 +816,9 @@ export struct PreviewTab {
             ? this.lightboxRemote.original_filename
             : (this.lightboxLocal !== null
               ? this.lightboxLocal.displayName
-              : (this.lightboxDeleted !== null ? this.lightboxDeleted.original_filename : ''))
+              : (this.lightboxDeleted !== null
+                ? this.lightboxDeleted.original_filename
+                : (this.lightboxCleanup !== null ? this.lightboxCleanup.original_filename : '')))
         )
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
@@ -732,6 +886,18 @@ export struct PreviewTab {
           Text('状态：本机已删除 · 确认同步后将移入 Immich 留存相册（不会永久删除原图）')
             .fontSize(12)
             .fontColor('#FCD34D')
+        } else if (this.lightboxCleanup !== null) {
+          if (this.findLocalForCleanup(this.lightboxCleanup.local_id) !== null) {
+            Text(
+              `本机文件：${formatTimestamp(this.findLocalForCleanup(this.lightboxCleanup.local_id)?.takenAtSeconds || 0)} · ` +
+              `${formatBytes(this.findLocalForCleanup(this.lightboxCleanup.local_id)?.fileSize || 0)}`
+            )
+              .fontSize(12)
+              .fontColor('#E2E8F0')
+          }
+          Text('状态：已在其他设备删除并移入云端留存区 · 常规同步不会自动删本机，可手动按需清理本机副本')
+            .fontSize(12)
+            .fontColor('#FDA4AF')
         }
       }
       .width('100%')
@@ -974,6 +1140,142 @@ export struct PreviewTab {
     .backgroundColor('#F1F5F9')
   }
 
+  @Builder
+  PendingCleanupDetailView() {
+    Column() {
+      Row({ space: 8 }) {
+        Button('‹ 返回')
+          .height(34)
+          .fontSize(13)
+          .type(ButtonType.Capsule)
+          .backgroundColor('#E2E8F0')
+          .fontColor('#0F172A')
+          .onClick(() => {
+            this.openedCleanupList = false;
+          })
+
+        Column({ space: 2 }) {
+          Text('其他设备已删 · 本机待清理')
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#9F1239')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(
+            `已选 ${this.effectiveSelectedCleanupIds().length} / ` +
+            `${this.plan ? this.plan.manifest.pending_local_cleanup.length : 0} 项 · 仅删本机副本`
+          )
+            .fontSize(12)
+            .fontColor('#BE123C')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Text('全选')
+          .fontSize(13)
+          .fontColor('#2563EB')
+          .onClick(() => this.selectAllCleanupItems())
+        Text('清空')
+          .fontSize(13)
+          .fontColor('#64748B')
+          .onClick(() => this.clearAllCleanupItems())
+      }
+      .width('100%')
+      .padding({ left: 12, right: 14, top: 10, bottom: 10 })
+      .backgroundColor(Color.White)
+
+      Grid() {
+        ForEach(this.visibleCleanupItems(this.cleanupVisibleCount), (item: PendingLocalCleanupDto) => {
+          GridItem() {
+            Stack({ alignContent: Alignment.TopEnd }) {
+              if (this.findLocalForCleanup(item.local_id) !== null) {
+                LocalThumbTile({
+                  item: this.findLocalForCleanup(item.local_id),
+                  gallery: this.gallery,
+                  cornerRadius: 4
+                })
+                  .width('100%')
+                  .height('100%')
+                  .onClick(() => this.openCleanupLightbox(item))
+              } else {
+                RemoteThumbTile({
+                  assetId: item.immich_asset_id,
+                  sizeMode: 'thumbnail',
+                  cornerRadius: 4,
+                  showVideoBadge: false,
+                  thumbCache: this.thumbCache
+                })
+                  .width('100%')
+                  .height('100%')
+                  .onClick(() => this.openCleanupLightbox(item))
+              }
+
+              Row() {
+                Text(this.isCleanupItemSelected(item.local_id) ? '✓' : '')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(Color.White)
+              }
+              .width(24)
+              .height(24)
+              .margin(6)
+              .borderRadius(12)
+              .backgroundColor(this.isCleanupItemSelected(item.local_id) ? '#E11D48' : '#66000000')
+              .border({ width: 1.5, color: Color.White })
+              .justifyContent(FlexAlign.Center)
+              .alignItems(VerticalAlign.Center)
+              .onClick(() => this.toggleCleanupItemSelection(item.local_id))
+            }
+            .width('100%')
+            .aspectRatio(1)
+            .opacity(this.isCleanupItemSelected(item.local_id) ? 1.0 : 0.45)
+          }
+        }, (item: PendingLocalCleanupDto) => `clean_${item.local_id}_${item.immich_asset_id}`)
+      }
+      .columnsTemplate('1fr 1fr 1fr')
+      .columnsGap(3)
+      .rowsGap(3)
+      .width('100%')
+      .layoutWeight(1)
+      .padding(4)
+      .onReachEnd(() => {
+        if (this.plan !== null && this.cleanupVisibleCount < this.plan.manifest.pending_local_cleanup.length) {
+          this.cleanupVisibleCount += 30;
+        }
+      })
+
+      Row({ space: 12 }) {
+        Text('常规同步不会自动删本机 · 云端留存区不受影响')
+          .fontSize(12)
+          .fontColor('#64748B')
+          .layoutWeight(1)
+          .maxLines(2)
+
+        Button(`清理已选 (${this.effectiveSelectedCleanupIds().length})`)
+          .height(40)
+          .padding({ left: 18, right: 18 })
+          .type(ButtonType.Capsule)
+          .backgroundColor('#E11D48')
+          .fontColor(Color.White)
+          .fontWeight(FontWeight.Medium)
+          .enabled(!this.isBusy && this.effectiveSelectedCleanupIds().length > 0)
+          .onClick(() => {
+            const ids: string[] = this.effectiveSelectedCleanupIds();
+            if (ids.length > 0) {
+              this.onCleanPendingLocal(ids);
+            }
+          })
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 10, bottom: 12 })
+      .backgroundColor(Color.White)
+      .shadow({ radius: 10, color: '#14000000', offsetY: -2 })
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#F1F5F9')
+  }
+
   private bottomSubSummaryText(): string {
     if (this.plan === null) {
       return '';
@@ -1027,6 +1329,8 @@ export struct PreviewTab {
         this.LocalAlbumDetailView()
       } else if (this.openedDeletedList) {
         this.DeletedDetailView()
+      } else if (this.openedCleanupList) {
+        this.PendingCleanupDetailView()
       } else {
         Column() {
           Scroll() {
@@ -1141,6 +1445,92 @@ export struct PreviewTab {
                 .borderRadius(16)
                 .border({ width: 1, color: '#FDE68A' })
                 .opacity(this.options.enableArchiveDeletes ? 1.0 : 0.45)
+              }
+
+              // Cross-device deleted -> Opt-in local cleanup preview card
+              if (this.plan.manifest.pending_local_cleanup.length > 0) {
+                Column({ space: 10 }) {
+                  Row({ space: 10 }) {
+                    Text(`其他设备已删 · 本机待清理（${this.plan.manifest.pending_local_cleanup.length} 项）`)
+                      .fontSize(15)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor('#9F1239')
+                      .layoutWeight(1)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text('查看全部 ›')
+                      .fontSize(13)
+                      .fontColor('#BE123C')
+                      .onClick(() => this.openCleanupListView())
+                  }
+                  .width('100%')
+
+                  Text('已在其他设备移入云端留存区，常规同步不会自动删除本机照片；可逐张复核或按需一键清理本机副本')
+                    .fontSize(12)
+                    .fontColor('#881337')
+                    .width('100%')
+                    .lineHeight(17)
+
+                  Grid() {
+                    ForEach(this.visibleCleanupItems(8), (item: PendingLocalCleanupDto) => {
+                      GridItem() {
+                        if (this.findLocalForCleanup(item.local_id) !== null) {
+                          LocalThumbTile({
+                            item: this.findLocalForCleanup(item.local_id),
+                            gallery: this.gallery,
+                            cornerRadius: 8
+                          })
+                            .width('100%')
+                            .aspectRatio(1)
+                            .onClick(() => this.openCleanupLightbox(item))
+                        } else {
+                          RemoteThumbTile({
+                            assetId: item.immich_asset_id,
+                            sizeMode: 'thumbnail',
+                            cornerRadius: 8,
+                            showVideoBadge: false,
+                            thumbCache: this.thumbCache
+                          })
+                            .width('100%')
+                            .aspectRatio(1)
+                            .onClick(() => this.openCleanupLightbox(item))
+                        }
+                      }
+                    }, (item: PendingLocalCleanupDto) => `clean_prev_${item.local_id}_${item.immich_asset_id}`)
+                  }
+                  .columnsTemplate('1fr 1fr 1fr 1fr')
+                  .columnsGap(6)
+                  .rowsGap(6)
+                  .width('100%')
+
+                  Row({ space: 10 }) {
+                    Button('逐张挑选清理')
+                      .height(34)
+                      .fontSize(12)
+                      .type(ButtonType.Capsule)
+                      .backgroundColor(Color.White)
+                      .fontColor('#BE123C')
+                      .border({ width: 1, color: '#FDA4AF' })
+                      .layoutWeight(1)
+                      .onClick(() => this.openCleanupListView())
+
+                    Button(`一键清理本机 (${this.plan.manifest.pending_local_cleanup.length})`)
+                      .height(34)
+                      .fontSize(12)
+                      .type(ButtonType.Capsule)
+                      .backgroundColor('#E11D48')
+                      .fontColor(Color.White)
+                      .layoutWeight(1)
+                      .enabled(!this.isBusy)
+                      .onClick(() => this.onCleanPendingLocal(this.allCleanupLocalIds()))
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+                .padding(14)
+                .backgroundColor('#FFF1F2')
+                .borderRadius(16)
+                .border({ width: 1, color: '#FECDD3' })
               }
 
               // Cloud Pull Albums 2-Column Visual Grid
@@ -1272,7 +1662,12 @@ export struct PreviewTab {
         .backgroundColor('#F1F5F9')
       }
 
-      if (this.lightboxRemote !== null || this.lightboxLocal !== null || this.lightboxDeleted !== null) {
+      if (
+        this.lightboxRemote !== null ||
+        this.lightboxLocal !== null ||
+        this.lightboxDeleted !== null ||
+        this.lightboxCleanup !== null
+      ) {
         this.LightboxOverlay()
       }
     }

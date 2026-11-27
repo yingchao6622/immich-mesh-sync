@@ -1,27 +1,49 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
 use crate::config::Config;
 use crate::error::{AppError, AppResult};
 use crate::exifnorm::{
-    compute_image_payload_sha1, compute_image_payload_sha1_file, normalize_capture_time,
+    compute_image_payload_sha1, compute_image_payload_sha1_file, inject_jpeg_exif_lossless,
+    normalize_capture_time,
 };
 use crate::immich::ImmichClient;
+use crate::logbuf::{LogBuffer, ServerLogEntry};
 use crate::models::{
     AckCleanedRequest, AckCleanedResponse, AckPulledRequest, AckPulledResponse,
-    AdminOverviewResponse, AssetOrigin, AssetRecord, BootstrapResponse, CheckHashesRequest,
-    CheckHashesResponse, ConfirmDeletesRequest, ConfirmDeletesResponse, DeletedCandidate,
-    DeviceAssetRecord, DeviceAssetState, ExifStatus, GlobalStatus, HashAliasKind, LinkedItem,
-    ManifestRequest, ManifestResponse, MediaType, PayloadIndexStatus, PendingLocalCleanup,
-    PullBatchQuery, PullBatchResponse, PullSummary, RestoreRetentionResponse,
-    RetentionListResponse, UploadResponse, DEFAULT_PAYLOAD_INDEX_CONCURRENCY,
-    MAX_PAYLOAD_INDEX_CONCURRENCY,
+    AdminOverviewResponse, AssetOrigin, AssetRecord, AutoBootstrapStatus, BootstrapResponse,
+    CheckHashesRequest, CheckHashesResponse, ConfirmDeletesRequest, ConfirmDeletesResponse,
+    DeleteDeviceResponse, DeletedCandidate, DeviceAssetRecord, DeviceAssetState, ExifStatus,
+    GlobalStatus, HashAliasKind, LinkedItem, ManifestRequest, ManifestResponse, MediaType,
+    PayloadIndexStatus, PendingLocalCleanup, PullBatchQuery, PullBatchResponse, PullSummary,
+    RestoreRetentionResponse, RetentionListResponse, TrashRetentionResponse, UploadResponse,
+    DEFAULT_PAYLOAD_INDEX_CONCURRENCY, MAX_PAYLOAD_INDEX_CONCURRENCY,
 };
 use crate::store::Store;
+
+const META_AUTO_BOOTSTRAP_MINS: &str = "auto_bootstrap_interval_mins";
+
+fn detect_heif_converter() -> Option<&'static str> {
+    static BIN: OnceLock<Option<&'static str>> = OnceLock::new();
+    *BIN.get_or_init(|| {
+        for candidate in ["heif-convert", "heif-dec"] {
+            if let Ok(out) = std::process::Command::new(candidate)
+                .arg("--version")
+                .output()
+            {
+                if out.status.success() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    })
+}
 
 pub struct SyncEngine {
     pub config: Config,
@@ -30,10 +52,38 @@ pub struct SyncEngine {
     pub payload_index_status: Arc<RwLock<PayloadIndexStatus>>,
     /// Cooperative stop flag for the background payload indexer.
     pub payload_index_cancel: Arc<AtomicBool>,
+    pub auto_bootstrap_status: Arc<RwLock<AutoBootstrapStatus>>,
+    auto_bootstrap_notify: Arc<tokio::sync::Notify>,
+    pub log_buffer: LogBuffer,
+    log_mirrored_via_tracing: bool,
+    heic_transcode_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl SyncEngine {
     pub fn new(config: Config, store: Arc<Store>, immich: Arc<ImmichClient>) -> Self {
+        Self::with_log_buffer(config, store, immich, LogBuffer::new(300), false)
+    }
+
+    pub fn with_log_buffer(
+        config: Config,
+        store: Arc<Store>,
+        immich: Arc<ImmichClient>,
+        log_buffer: LogBuffer,
+        log_mirrored_via_tracing: bool,
+    ) -> Self {
+        let initial_interval = store
+            .get_meta(META_AUTO_BOOTSTRAP_MINS)
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(config.auto_bootstrap_interval_mins);
+
+        let init_summary = if initial_interval > 0 {
+            format!("已启用：每 {initial_interval} 分钟自动对账")
+        } else {
+            "未启用定时自动对账".to_string()
+        };
+
         Self {
             config,
             store,
@@ -44,7 +94,41 @@ impl SyncEngine {
                 ..Default::default()
             })),
             payload_index_cancel: Arc::new(AtomicBool::new(false)),
+            auto_bootstrap_status: Arc::new(RwLock::new(AutoBootstrapStatus {
+                interval_mins: initial_interval,
+                running: false,
+                last_run_at: None,
+                last_summary: init_summary,
+            })),
+            auto_bootstrap_notify: Arc::new(tokio::sync::Notify::new()),
+            log_buffer,
+            log_mirrored_via_tracing,
+            heic_transcode_sem: Arc::new(tokio::sync::Semaphore::new(2)),
         }
+    }
+
+    pub fn record_info(&self, msg: impl Into<String>) {
+        let m = msg.into();
+        tracing::info!("{}", m);
+        if !self.log_mirrored_via_tracing {
+            self.log_buffer.push("INFO", "coordinator", m);
+        }
+    }
+
+    pub fn record_warn(&self, msg: impl Into<String>) {
+        let m = msg.into();
+        tracing::warn!("{}", m);
+        if !self.log_mirrored_via_tracing {
+            self.log_buffer.push("WARN", "coordinator", m);
+        }
+    }
+
+    pub fn recent_logs(&self, limit: usize) -> Vec<ServerLogEntry> {
+        self.log_buffer.recent(limit)
+    }
+
+    pub fn heic_transcode_available(&self) -> bool {
+        detect_heif_converter().is_some()
     }
 
     pub async fn bootstrap_from_immich(&self) -> AppResult<BootstrapResponse> {
@@ -85,6 +169,10 @@ impl SyncEngine {
         })
         .await
         .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+        self.record_info(format!(
+            "引导导入完成：更新 {imported} 项（活跃 {active_count} / 留存 {archived_count} / 清理幽灵 {pruned}）"
+        ));
 
         Ok(BootstrapResponse {
             imported_or_updated: imported,
@@ -814,7 +902,100 @@ impl SyncEngine {
             stats,
             devices,
             payload_index: self.get_payload_index_status(),
+            auto_bootstrap: self.get_auto_bootstrap_status(),
+            heic_transcode_available: self.heic_transcode_available(),
         })
+    }
+
+    pub fn get_auto_bootstrap_status(&self) -> AutoBootstrapStatus {
+        self.auto_bootstrap_status
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn set_auto_bootstrap_interval(
+        &self,
+        interval_mins: u64,
+    ) -> AppResult<AutoBootstrapStatus> {
+        let clean = if interval_mins == 0 {
+            0
+        } else {
+            interval_mins.clamp(5, 10080)
+        };
+        let store = self.store.clone();
+        let val_str = clean.to_string();
+        tokio::task::spawn_blocking(move || store.set_meta(META_AUTO_BOOTSTRAP_MINS, &val_str))
+            .await
+            .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+        let updated = {
+            let mut guard = self
+                .auto_bootstrap_status
+                .write()
+                .map_err(|_| AppError::Internal("auto_bootstrap_status lock poisoned".to_string()))?;
+            guard.interval_mins = clean;
+            if !guard.running {
+                guard.last_summary = if clean > 0 {
+                    format!("已启用：每 {clean} 分钟自动对账")
+                } else {
+                    "未启用定时自动对账".to_string()
+                };
+            }
+            guard.clone()
+        };
+        self.auto_bootstrap_notify.notify_waiters();
+        self.record_info(if clean > 0 {
+            format!("定时自动对账已设为每 {clean} 分钟一次")
+        } else {
+            "定时自动对账已关闭".to_string()
+        });
+        Ok(updated)
+    }
+
+    /// Spawns a background scheduler that periodically calls [`SyncEngine::bootstrap_from_immich`]
+    /// according to the user-configured interval (`0` = paused).
+    pub fn spawn_auto_bootstrap_loop(self: &Arc<Self>) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let interval_mins = engine.get_auto_bootstrap_status().interval_mins;
+                if interval_mins == 0 {
+                    engine.auto_bootstrap_notify.notified().await;
+                    continue;
+                }
+                let sleep_fut = tokio::time::sleep(Duration::from_secs(interval_mins * 60));
+                tokio::select! {
+                    _ = sleep_fut => {},
+                    _ = engine.auto_bootstrap_notify.notified() => {
+                        continue;
+                    }
+                }
+                let current_mins = engine.get_auto_bootstrap_status().interval_mins;
+                if current_mins == 0 {
+                    continue;
+                }
+                if let Ok(mut guard) = engine.auto_bootstrap_status.write() {
+                    guard.running = true;
+                }
+                let run_ts = Utc::now().timestamp();
+                let summary = match engine.bootstrap_from_immich().await {
+                    Ok(res) => format!(
+                        "自动对账成功：活跃 {} / 留存 {} / 清理幽灵 {}",
+                        res.active_count, res.archived_count, res.pruned_count
+                    ),
+                    Err(e) => {
+                        engine.record_warn(format!("定时自动对账失败：{e}"));
+                        format!("上次自动对账失败：{e}")
+                    }
+                };
+                if let Ok(mut guard) = engine.auto_bootstrap_status.write() {
+                    guard.running = false;
+                    guard.last_run_at = Some(run_ts);
+                    guard.last_summary = summary;
+                }
+            }
+        });
     }
 
     pub async fn list_retention_assets(
@@ -849,9 +1030,151 @@ impl SyncEngine {
         .await
         .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
 
+        self.record_info(format!("留存相册已恢复 {count} 项资产回活跃库"));
         Ok(RestoreRetentionResponse {
             restored_count: count,
         })
+    }
+
+    /// Soft-deletes retention assets into Immich Trash (`force: false`) and marks them
+    /// `DELETED_PERMANENT` in the coordinator state machine.
+    pub async fn trash_retention_assets(
+        &self,
+        asset_ids: Vec<String>,
+    ) -> AppResult<TrashRetentionResponse> {
+        if asset_ids.is_empty() {
+            return Ok(TrashRetentionResponse { trashed_count: 0 });
+        }
+        self.immich.trash_assets(&asset_ids).await?;
+        let count = asset_ids.len();
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            store.set_global_status_batch(&asset_ids, GlobalStatus::DeletedPermanent)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+        self.record_info(format!("留存相册已移入 Immich 回收站 {count} 项资产（软删）"));
+        Ok(TrashRetentionResponse {
+            trashed_count: count,
+        })
+    }
+
+    pub async fn delete_device(&self, device_id: &str) -> AppResult<DeleteDeviceResponse> {
+        let did = device_id.trim().to_string();
+        if did.is_empty() {
+            return Err(AppError::BadRequest("device_id cannot be empty".to_string()));
+        }
+        let store = self.store.clone();
+        let did_for_db = did.clone();
+        let (removed_dev, removed_links) =
+            tokio::task::spawn_blocking(move || store.delete_device(&did_for_db))
+                .await
+                .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+        if removed_dev == 0 {
+            return Err(AppError::NotFound(format!("device '{did}' not found")));
+        }
+        self.record_info(format!(
+            "已移除设备 '{did}'（清理 {removed_links} 条本机映射，未触碰 Immich 原图）"
+        ));
+        Ok(DeleteDeviceResponse {
+            device_id: did,
+            removed_device_assets: removed_links,
+        })
+    }
+
+    /// Opt-in full-resolution HEIC -> high-quality JPG conversion powered by `heif-convert` /
+    /// `heif-dec` (bounded to 2 concurrent transcodes). Preserves existing EXIF or losslessly
+    /// injects `canonical_taken_at` when missing.
+    pub async fn transcode_heic_to_jpg_fullres(
+        &self,
+        input_bytes: &[u8],
+        patch_exif: bool,
+        canonical_taken_at: i64,
+        tz_offset_seconds: i32,
+    ) -> AppResult<Vec<u8>> {
+        let bin = detect_heif_converter().ok_or_else(|| {
+            AppError::Internal("heif-convert is not installed on this coordinator".to_string())
+        })?;
+
+        let _permit = self
+            .heic_transcode_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AppError::Internal("transcode semaphore closed".to_string()))?;
+
+        let temp_root = self.config.temp_dir();
+        tokio::fs::create_dir_all(&temp_root).await?;
+        let work_dir = tempfile::tempdir_in(&temp_root)?;
+        let in_path = work_dir.path().join("input.heic");
+        let out_path = work_dir.path().join("output.jpg");
+        tokio::fs::write(&in_path, input_bytes).await?;
+
+        let status = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::process::Command::new(bin)
+                .arg("-q")
+                .arg("95")
+                .arg(&in_path)
+                .arg(&out_path)
+                .output(),
+        )
+        .await
+        .map_err(|_| AppError::Internal("HEIC transcode timed out".to_string()))?
+        .map_err(|e| AppError::Internal(format!("failed to invoke {bin}: {e}")))?;
+
+        if !status.status.success() {
+            let stderr = String::from_utf8_lossy(&status.stderr);
+            return Err(AppError::Internal(format!(
+                "{bin} exited with {}: {}",
+                status.status,
+                stderr.trim()
+            )));
+        }
+
+        // Single-image HEIC writes `output.jpg`; multi-image / Portrait HEIC writes `output-1.jpg`.
+        let resolved_out = if out_path.exists() {
+            out_path
+        } else {
+            let primary_numbered = work_dir.path().join("output-1.jpg");
+            if primary_numbered.exists() {
+                primary_numbered
+            } else {
+                let mut best: Option<(u64, std::path::PathBuf)> = None;
+                let mut entries = tokio::fs::read_dir(work_dir.path()).await?;
+                while let Some(ent) = entries.next_entry().await? {
+                    let p = ent.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("jpg") {
+                        let len = ent.metadata().await.map(|m| m.len()).unwrap_or(0);
+                        if best.as_ref().map(|(b, _)| len > *b).unwrap_or(true) {
+                            best = Some((len, p));
+                        }
+                    }
+                }
+                best.map(|(_, p)| p).ok_or_else(|| {
+                    AppError::Internal(format!("{bin} produced no JPEG output file"))
+                })?
+            }
+        };
+
+        let mut jpg_bytes = tokio::fs::read(&resolved_out).await?;
+        if jpg_bytes.len() < 4 || jpg_bytes[0] != 0xFF || jpg_bytes[1] != 0xD8 {
+            return Err(AppError::Internal(
+                "HEIC transcode output is not a valid JPEG".to_string(),
+            ));
+        }
+
+        if patch_exif && canonical_taken_at > 0 {
+            if let Some(patched) =
+                inject_jpeg_exif_lossless(&jpg_bytes, canonical_taken_at, tz_offset_seconds)
+            {
+                jpg_bytes = patched;
+            }
+        }
+
+        Ok(jpg_bytes)
     }
 
     /// Starts an incremental background task that streams unindexed active JPEG/PNG assets from

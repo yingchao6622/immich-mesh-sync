@@ -503,6 +503,19 @@ pub struct AdminAssetStats {
     pub payload_indexed_count: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutoBootstrapStatus {
+    pub interval_mins: u64,
+    pub running: bool,
+    pub last_run_at: Option<i64>,
+    pub last_summary: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetAutoBootstrapRequest {
+    pub interval_mins: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AdminOverviewResponse {
     pub version: String,
@@ -514,6 +527,10 @@ pub struct AdminOverviewResponse {
     pub stats: AdminAssetStats,
     pub devices: Vec<AdminDeviceSummary>,
     pub payload_index: PayloadIndexStatus,
+    #[serde(default)]
+    pub auto_bootstrap: AutoBootstrapStatus,
+    #[serde(default)]
+    pub heic_transcode_available: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -549,3 +566,30 @@ pub struct RestoreRetentionRequest {
 pub struct RestoreRetentionResponse {
     pub restored_count: usize,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct TrashRetentionRequest {
+    pub asset_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TrashRetentionResponse {
+    pub trashed_count: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeleteDeviceResponse {
+    pub device_id: String,
+    pub removed_device_assets: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ServerLogsQuery {
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ServerLogsResponse {
+    pub entries: Vec<crate::logbuf::ServerLogEntry>,
+}
+

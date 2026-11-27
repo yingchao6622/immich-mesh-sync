@@ -5,7 +5,7 @@ use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
@@ -16,11 +16,13 @@ use tower_http::trace::TraceLayer;
 use crate::error::{AppError, AppResult};
 use crate::exifnorm::{inject_jpeg_exif_lossless, inject_png_exif_lossless};
 use crate::models::{
-    AckCleanedRequest, AckPulledRequest, AdminOverviewResponse, CheckHashesRequest,
-    ConfirmDeletesRequest, ExifStatus, HealthResponse, ManifestRequest, MediaType,
-    PayloadIndexStatus, PullBatchQuery, RegisterDeviceRequest, RegisterDeviceResponse,
-    RestoreRetentionRequest, RestoreRetentionResponse, RetentionListQuery, RetentionListResponse,
-    StartPayloadIndexRequest, DEFAULT_PAYLOAD_INDEX_CONCURRENCY,
+    AckCleanedRequest, AckPulledRequest, AdminOverviewResponse, AutoBootstrapStatus,
+    CheckHashesRequest, ConfirmDeletesRequest, DeleteDeviceResponse, ExifStatus, HealthResponse,
+    ManifestRequest, MediaType, PayloadIndexStatus, PullBatchQuery, RegisterDeviceRequest,
+    RegisterDeviceResponse, RestoreRetentionRequest, RestoreRetentionResponse, RetentionListQuery,
+    RetentionListResponse, ServerLogsQuery, ServerLogsResponse, SetAutoBootstrapRequest,
+    StartPayloadIndexRequest, TrashRetentionRequest, TrashRetentionResponse,
+    DEFAULT_PAYLOAD_INDEX_CONCURRENCY,
 };
 use crate::syncengine::SyncEngine;
 
@@ -37,6 +39,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/admin/bootstrap-immich", post(handle_bootstrap))
         .route("/api/v1/admin/overview", get(handle_admin_overview))
         .route(
+            "/api/v1/admin/auto-bootstrap",
+            post(handle_admin_set_auto_bootstrap),
+        )
+        .route("/api/v1/admin/logs", get(handle_admin_logs))
+        .route(
+            "/api/v1/admin/devices/{device_id}",
+            delete(handle_admin_delete_device),
+        )
+        .route(
             "/api/v1/admin/index-payload-hashes",
             post(handle_start_payload_index),
         )
@@ -52,6 +63,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/retention/restore",
             post(handle_admin_retention_restore),
+        )
+        .route(
+            "/api/v1/admin/retention/trash",
+            post(handle_admin_retention_trash),
         )
         .route("/api/v1/devices/register", post(handle_register_device))
         .route(
@@ -207,6 +222,41 @@ async fn handle_admin_retention_restore(
 ) -> AppResult<Json<RestoreRetentionResponse>> {
     let res = state.engine.restore_retention_assets(req.asset_ids).await?;
     Ok(Json(res))
+}
+
+async fn handle_admin_retention_trash(
+    State(state): State<AppState>,
+    Json(req): Json<TrashRetentionRequest>,
+) -> AppResult<Json<TrashRetentionResponse>> {
+    let res = state.engine.trash_retention_assets(req.asset_ids).await?;
+    Ok(Json(res))
+}
+
+async fn handle_admin_delete_device(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+) -> AppResult<Json<DeleteDeviceResponse>> {
+    let res = state.engine.delete_device(&device_id).await?;
+    Ok(Json(res))
+}
+
+async fn handle_admin_set_auto_bootstrap(
+    State(state): State<AppState>,
+    Json(req): Json<SetAutoBootstrapRequest>,
+) -> AppResult<Json<AutoBootstrapStatus>> {
+    let res = state
+        .engine
+        .set_auto_bootstrap_interval(req.interval_mins)
+        .await?;
+    Ok(Json(res))
+}
+
+async fn handle_admin_logs(
+    State(state): State<AppState>,
+    Query(query): Query<ServerLogsQuery>,
+) -> AppResult<Json<ServerLogsResponse>> {
+    let entries = state.engine.recent_logs(query.limit.unwrap_or(200));
+    Ok(Json(ServerLogsResponse { entries }))
 }
 
 async fn handle_register_device(
@@ -420,6 +470,8 @@ async fn handle_pull_batch(
 struct DownloadQuery {
     #[serde(default)]
     patch_exif: bool,
+    #[serde(default)]
+    heic_compat: Option<String>,
 }
 
 async fn handle_download(
@@ -441,6 +493,48 @@ async fn handle_download(
         .get(header::CONTENT_TYPE)
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+
+    // Opt-in full-resolution HEIC -> high-quality JPG compatibility transcode (for iOS 10-bit/4:4:4
+    // HEIC screenshots that mobile hardware decoders cannot display).
+    if query
+        .heic_compat
+        .as_deref()
+        .map(|v| v.eq_ignore_ascii_case("jpg") || v.eq_ignore_ascii_case("jpeg"))
+        .unwrap_or(false)
+    {
+        if !state.engine.heic_transcode_available() {
+            return Ok((
+                StatusCode::NOT_IMPLEMENTED,
+                "heif-convert is not available on this coordinator",
+            )
+                .into_response());
+        }
+        let bytes = upstream
+            .bytes()
+            .await
+            .map_err(|e| AppError::Immich(format!("read upstream bytes failed: {e}")))?;
+        if bytes.len() > 80 * 1024 * 1024 {
+            return Err(AppError::BadRequest(
+                "file exceeds 80 MB HEIC transcode limit".to_string(),
+            ));
+        }
+        let (taken_at, tz_offset) = asset_meta
+            .as_ref()
+            .map(|m| (m.canonical_taken_at, m.tz_offset_seconds))
+            .unwrap_or((0, state.engine.config.default_tz_offset_seconds));
+        let jpg_bytes = state
+            .engine
+            .transcode_heic_to_jpg_fullres(&bytes, query.patch_exif, taken_at, tz_offset)
+            .await?;
+        let mut resp = (StatusCode::OK, jpg_bytes).into_response();
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+        resp.headers_mut()
+            .insert("x-heic-transcoded", HeaderValue::from_static("true"));
+        resp.headers_mut()
+            .insert("x-exif-patched", HeaderValue::from_static("true"));
+        return Ok(resp);
+    }
 
     // On-demand lossless EXIF injection for non-EXIF JPEG (APP1) and PNG (eXIf chunk) images
     if query.patch_exif {

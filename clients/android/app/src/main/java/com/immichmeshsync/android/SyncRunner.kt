@@ -664,6 +664,12 @@ class SyncRunner(
                                                     downloadedSha1 = dl.sha1Hex,
                                                     alreadyExifPatched = dl.exifPatched,
                                                     patchExif = settings.patchExifForNonExifJpeg,
+                                                    fetchServerHeicCompatJpgBytes = {
+                                                        api.downloadHeicCompatJpgBytes(
+                                                            assetId = asset.immichAssetId,
+                                                            patchExif = settings.patchExifForNonExifJpeg,
+                                                        )
+                                                    },
                                                     fetchServerPreviewBytes = {
                                                         api.fetchThumbnailBytes(asset.immichAssetId, "preview")
                                                     },

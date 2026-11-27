@@ -307,6 +307,44 @@ impl ImmichClient {
         Ok(())
     }
 
+    /// Soft-deletes assets into Immich Trash (`force: false`, reversible in Immich Web for 30 days)
+    /// and removes them from the retention album.
+    pub async fn trash_assets(&self, asset_ids: &[String]) -> AppResult<()> {
+        if asset_ids.is_empty() {
+            return Ok(());
+        }
+        let url = format!("{}/api/assets", self.base_url);
+        let resp = self
+            .http
+            .delete(&url)
+            .json(&json!({
+                "ids": asset_ids,
+                "force": false
+            }))
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("DELETE /api/assets trash failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AppError::Immich(format!(
+                "DELETE /api/assets trash failed ({status}): {body}"
+            )));
+        }
+
+        if let Ok(album_id) = self.ensure_retention_album().await {
+            let album_url = format!("{}/api/albums/{}/assets", self.base_url, album_id);
+            let _ = self
+                .http
+                .delete(&album_url)
+                .json(&json!({ "ids": asset_ids }))
+                .send()
+                .await;
+        }
+        Ok(())
+    }
+
     /// Find or create an Immich album by name (cached) and add an asset to it.
     pub async fn ensure_album_and_add_asset(
         &self,

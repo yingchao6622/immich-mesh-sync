@@ -502,6 +502,26 @@ class CoordinatorApi(
         }
     }
 
+    /**
+     * Opt-in full-resolution server HEIC -> Q95 JPG transcode for undecodable Apple HEICs.
+     * Returns null when the coordinator does not support transcoding (501) or fails.
+     */
+    fun downloadHeicCompatJpgBytes(assetId: String, patchExif: Boolean = true): ByteArray? {
+        val url = "$base/api/v1/sync/download/$assetId?heic_compat=jpg&patch_exif=$patchExif"
+        val httpReq = authBuilder(url).get().build()
+        return runCatching {
+            client.newCall(httpReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val bytes = resp.body?.bytes() ?: return@use null
+                if (bytes.size >= 4 && (bytes[0].toInt() and 0xFF) == 0xFF && (bytes[1].toInt() and 0xFF) == 0xD8) {
+                    bytes
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
     fun ackPulled(req: AckPulledRequest): AckPulledResponse {
         val body = json.encodeToString(req).toRequestBody(jsonMediaType)
         val httpReq = authBuilder("$base/api/v1/sync/ack-pulled").post(body).build()

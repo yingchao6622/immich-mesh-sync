@@ -74,8 +74,16 @@ async fn start_mock_immich(state: Arc<Mutex<MockImmichState>>) -> String {
     let app = Router::new()
         .route("/api/server/version", get(mock_version))
         .route("/api/albums", get(mock_list_albums).post(mock_create_album))
-        .route("/api/albums/{id}/assets", put(mock_add_album_assets))
-        .route("/api/assets", post(mock_upload_asset).put(mock_update_assets))
+        .route(
+            "/api/albums/{id}/assets",
+            put(mock_add_album_assets).delete(mock_remove_album_assets),
+        )
+        .route(
+            "/api/assets",
+            post(mock_upload_asset)
+                .put(mock_update_assets)
+                .delete(mock_delete_assets),
+        )
         .route("/api/assets/bulk-upload-check", post(mock_bulk_check))
         .route("/api/assets/{id}", get(mock_get_asset))
         .route("/api/assets/{id}/original", get(mock_download_original))
@@ -329,6 +337,45 @@ async fn mock_timeline_bucket(
     }))
 }
 
+async fn mock_remove_album_assets(
+    State(s): State<Arc<Mutex<MockImmichState>>>,
+    AxumPath(album_id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    let mut st = s.lock().unwrap();
+    if let Some((_, set)) = st.albums.get_mut(&album_id) {
+        if let Some(ids) = body["ids"].as_array() {
+            for id in ids {
+                if let Some(id_str) = id.as_str() {
+                    set.remove(id_str);
+                }
+            }
+        }
+    }
+    StatusCode::OK
+}
+
+async fn mock_delete_assets(
+    State(s): State<Arc<Mutex<MockImmichState>>>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    let mut st = s.lock().unwrap();
+    st.last_update_payload = Some(body.clone());
+    let force = body["force"].as_bool().unwrap_or(false);
+    if let Some(ids) = body["ids"].as_array() {
+        for id in ids {
+            if let Some(id_str) = id.as_str() {
+                if force {
+                    st.assets.remove(id_str);
+                } else if let Some(a) = st.assets.get_mut(id_str) {
+                    a.is_trashed = true;
+                }
+            }
+        }
+    }
+    StatusCode::NO_CONTENT
+}
+
 fn build_test_app(
     immich_url: String,
     temp_dir: &tempfile::TempDir,
@@ -344,6 +391,7 @@ fn build_test_app(
         delete_circuit_breaker_abs: 50,
         delete_circuit_breaker_ratio: 0.05,
         default_tz_offset_seconds: 28800,
+        auto_bootstrap_interval_mins: 0,
     };
     let store = Arc::new(Store::open(&cfg.db_path()).unwrap());
     let immich = Arc::new(
@@ -2074,4 +2122,122 @@ async fn test_payload_indexer_duplicate_collision_and_skip_marker() {
     assert_eq!(hit_after.0, survivor);
     assert_eq!(hit_after.1, GlobalStatus::Active);
 }
+
+#[tokio::test]
+async fn test_admin_v09_retention_trash_device_delete_autobootstrap_and_logs() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(3, 4, 2)));
+    let immich_url = start_mock_immich(mock_state.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(immich_url, &tmp);
+
+    // 1. Register a device and upload an asset, then move it to retention
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/devices/register",
+        json!({"device_id": "old-phone", "platform": "android", "device_name": "Old Pixel"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x00, 0x01, 0xFF, 0xD9];
+    let (ct, mp) = build_multipart_upload("old-phone", "img:1", "RET_TEST.jpg", 1732360000, &jpeg);
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/upload")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .header(header::CONTENT_TYPE, ct)
+                .body(Body::from(mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let uploaded: UploadResponse =
+        serde_json::from_slice(&up_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/confirm-deletes",
+        json!({"device_id": "old-phone", "local_ids": ["img:1"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Soft-trash retention asset via admin API (must send force=false to Immich!)
+    let (st, trash_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/retention/trash",
+        json!({"asset_ids": [uploaded.immich_asset_id]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(trash_val["trashed_count"], 1);
+    {
+        let ms = mock_state.lock().unwrap();
+        let last = ms.last_update_payload.as_ref().unwrap();
+        assert_eq!(last["force"], false);
+        assert!(ms.assets.get(&uploaded.immich_asset_id).unwrap().is_trashed);
+    }
+    let rec = engine.store.get_asset(&uploaded.immich_asset_id).unwrap().unwrap();
+    assert_eq!(rec.global_status, GlobalStatus::DeletedPermanent);
+
+    // 3. Configure & persist auto-bootstrap schedule
+    let (st, ab_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/auto-bootstrap",
+        json!({"interval_mins": 360}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ab_val["interval_mins"], 360);
+    assert_eq!(
+        engine.store.get_meta("auto_bootstrap_interval_mins").unwrap().as_deref(),
+        Some("360")
+    );
+
+    // 4. Delete obsolete device record (must NOT touch assets table!)
+    let (st, del_val) = send_json(&app, "DELETE", "/api/v1/admin/devices/old-phone", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_val["device_id"], "old-phone");
+    assert_eq!(del_val["removed_device_assets"], 1);
+    assert!(engine.store.get_device("old-phone").unwrap().is_none());
+    assert!(engine.store.get_asset(&uploaded.immich_asset_id).unwrap().is_some());
+
+    // 5. Recent logs endpoint must include the recorded admin operations
+    let (st, logs_val) = send_json(&app, "GET", "/api/v1/admin/logs?limit=50", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let entries = logs_val["entries"].as_array().unwrap();
+    assert!(entries.len() >= 3, "expected at least 3 log entries, got {}", entries.len());
+
+    // 6. Overview includes auto_bootstrap & heic_transcode_available
+    let (st, ov_val) = send_json(&app, "GET", "/api/v1/admin/overview", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ov_val["auto_bootstrap"]["interval_mins"], 360);
+    assert!(ov_val["heic_transcode_available"].is_boolean());
+
+    // 7. Download with ?heic_compat=jpg when heif-convert is absent returns 501 gracefully
+    if !engine.heic_transcode_available() {
+        let dl_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/sync/download/{}?heic_compat=jpg", uploaded.immich_asset_id))
+                    .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+}
+
 

@@ -601,6 +601,41 @@ export class CoordinatorApi {
     }
   }
 
+  /**
+   * Opt-in full-resolution server HEIC -> Q95 JPG transcode for undecodable iOS HEICs.
+   * Returns null when the coordinator does not support transcoding (501) or fails.
+   */
+  async downloadHeicCompatJpgBytes(assetId: string, patchExif: boolean): Promise<ArrayBuffer | null> {
+    const req: http.HttpRequest = http.createHttp();
+    try {
+      const url: string =
+        `${this.base}/api/v1/sync/download/${encodeURIComponent(assetId)}?heic_compat=jpg&patch_exif=${patchExif ? 'true' : 'false'}`;
+      const resp: http.HttpResponse = await req.request(url, {
+        method: http.RequestMethod.GET,
+        header: this.authHeaders(),
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        usingCache: false,
+        connectTimeout: 15000,
+        readTimeout: 120000,
+        maxLimit: 80 * 1024 * 1024
+      });
+      if (resp.responseCode < 200 || resp.responseCode >= 300) {
+        return null;
+      }
+      if (resp.result instanceof ArrayBuffer) {
+        const view: Uint8Array = new Uint8Array(resp.result);
+        if (view.length >= 4 && view[0] === 0xff && view[1] === 0xd8) {
+          return resp.result;
+        }
+      }
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      req.destroy();
+    }
+  }
+
   async ackPulled(req: AckPulledRequest): Promise<AckPulledResponse> {
     return await this.requestJson<AckPulledResponse>(
       `${this.base}/api/v1/sync/ack-pulled`,

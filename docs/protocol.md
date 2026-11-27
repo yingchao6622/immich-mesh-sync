@@ -18,10 +18,15 @@ Request bodies support optional `Content-Encoding: gzip` (recommended for `/api/
 Verifies coordinator health, SQLite availability, Immich reachability, detected Immich version, `visibility` API support, retention album readiness, and tracked asset count.
 
 ### `GET /api/v1/admin/overview`
-Returns coordinator version, Immich connectivity, asset counts (`active_count`, `archived_retention_count`, `deleted_permanent_count`, `indexable_image_count`, `payload_indexed_count`), registered device summaries, and current background payload-index status.
+Returns coordinator version, Immich connectivity, `heic_transcode_available`, asset counts (`active_count`, `archived_retention_count`, `deleted_permanent_count`, `indexable_image_count`, `payload_indexed_count`), registered device summaries, current background payload-index status, and `auto_bootstrap` scheduler status.
 
 ### `POST /api/v1/admin/bootstrap-immich`
 Authoritative full-library sync from Immich (uses paginated `POST /api/search/metadata` with `/api/timeline/buckets` fallback, plus album mapping). Updates active/archived assets and automatically marks vanished assets (e.g., merged duplicates or emptied trash) as `DELETED_PERMANENT`, returning `{ imported_or_updated, active_count, archived_count, pruned_count }`.
+
+### `POST /api/v1/admin/auto-bootstrap`
+Configures the periodic background Auto-Bootstrap scheduler (persisted in SQLite `coordinator_meta`, initialized from `AUTO_BOOTSTRAP_INTERVAL_MINS`).
+- Request: `{ "interval_minutes": 0 | 60 | 360 | 1440 }` (`0` disables; non-zero clamped to `5..=10080`).
+- Response: `{ interval_minutes, running, last_run_at, next_run_at, last_result, last_error }`.
 
 ### `POST /api/v1/admin/index-payload-hashes`
 Starts an incremental background worker that downloads unindexed active JPEG/PNG assets from Immich and records their metadata-stripped `IMAGE_PAYLOAD` SHA-1 aliases.
@@ -39,6 +44,15 @@ Returns paginated assets currently in `ARCHIVED_RETENTION` (`{ total, items }`).
 
 ### `POST /api/v1/admin/retention/restore`
 Request: `{ "asset_ids": ["uuid-..."] }`. Unarchives the specified assets in Immich (restoring back to timeline), removes them from the retention album, and transitions their coordinator status back to `ACTIVE`.
+
+### `POST /api/v1/admin/retention/trash`
+Request: `{ "asset_ids": ["uuid-..."] }`. Soft-deletes the specified `ARCHIVED_RETENTION` assets to **Immich Trash** (`DELETE /api/assets` with `force: false`, reversible for 30 days in Immich Web), removes them from the retention album, and transitions their coordinator status to `DELETED_PERMANENT`. Returns `{ trashed_count, failed_count }`.
+
+### `DELETE /api/v1/admin/devices/{device_id}`
+Removes an obsolete device record and its `device_assets` mappings from coordinator SQLite without touching global `assets` or Immich media. Returns `{ device_id, removed_mappings }`.
+
+### `GET /api/v1/admin/logs?limit=150`
+Returns the latest in-memory ring-buffer coordinator server logs (`{ entries: [{ id, timestamp, level, target, message }] }`, max 300 buffered entries).
 
 ---
 
@@ -168,7 +182,8 @@ Returns missing `ACTIVE` assets strictly ordered by `(canonical_taken_at, immich
 
 ### Step F — `GET /api/v1/sync/download/{asset_id}` & `GET /api/v1/sync/thumbnail/{asset_id}`
 - `download/{asset_id}` streams the original file from Immich `GET /api/assets/{id}/original`.
-  Optional `?patch_exif=true`: when the asset is a JPEG or PNG with `exif_status == MISSING_EXIF`, losslessly injects EXIF `DateTimeOriginal` + `OffsetTimeOriginal` without re-encoding pixels (indicated by response header `X-Exif-Patched: true`).
+  - Optional `?patch_exif=true`: when the asset is a JPEG or PNG with `exif_status == MISSING_EXIF`, losslessly injects EXIF `DateTimeOriginal` + `OffsetTimeOriginal` without re-encoding pixels (indicated by response header `X-Exif-Patched: true`).
+  - Optional `?heic_compat=jpg` (opt-in full-resolution compatibility transcode): converts an undecodable HEIC/HEIF asset to a full-resolution Q95 JPEG using container-bundled `heif-convert` (bounded to 2 concurrent transcodes, preserves EXIF or injects `canonical_taken_at` when `patch_exif=true`, returns `X-Heic-Transcoded: true` and `501 Not Implemented` if `heif-convert` is not installed). Clients only invoke this fallback when their local 64×64 HEIC decode probe fails.
 - `thumbnail/{asset_id}?size=thumbnail|preview` proxies Immich thumbnails with private 24h caching for preview grids & lightboxes.
 
 ### Step G — `GET /api/v1/sync/device-timestamps?device_id=...`

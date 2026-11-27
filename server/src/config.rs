@@ -13,6 +13,7 @@ pub struct Config {
     pub delete_circuit_breaker_abs: usize,
     pub delete_circuit_breaker_ratio: f64,
     pub default_tz_offset_seconds: i32,
+    pub auto_bootstrap_interval_mins: u64,
 }
 
 impl Config {
@@ -53,6 +54,10 @@ impl Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(28800);
+        let auto_bootstrap_interval_mins = env::var("AUTO_BOOTSTRAP_INTERVAL_MINS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
 
         Ok(Self {
             bind_addr,
@@ -65,6 +70,7 @@ impl Config {
             delete_circuit_breaker_abs,
             delete_circuit_breaker_ratio,
             default_tz_offset_seconds,
+            auto_bootstrap_interval_mins,
         })
     }
 

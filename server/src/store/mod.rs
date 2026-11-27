@@ -134,6 +134,47 @@ impl Store {
         Ok(())
     }
 
+    /// Removes a device record and all its per-device local mappings without touching `assets`
+    /// or Immich. Returns `(removed_device_rows, removed_device_asset_rows)`.
+    pub fn delete_device(&self, device_id: &str) -> AppResult<(usize, usize)> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let removed_links = tx.execute(
+            "DELETE FROM device_assets WHERE device_id = ?1",
+            params![device_id],
+        )?;
+        let removed_dev = tx.execute(
+            "DELETE FROM devices WHERE device_id = ?1",
+            params![device_id],
+        )?;
+        tx.commit()?;
+        Ok((removed_dev, removed_links))
+    }
+
+    pub fn get_meta(&self, key: &str) -> AppResult<Option<String>> {
+        let conn = self.lock()?;
+        let val = conn
+            .query_row(
+                "SELECT value FROM coordinator_meta WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> AppResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            r#"
+            INSERT INTO coordinator_meta (key, value) VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            "#,
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_asset(&self, asset: &AssetRecord) -> AppResult<()> {
         self.upsert_assets_batch(std::slice::from_ref(asset))?;
         Ok(())

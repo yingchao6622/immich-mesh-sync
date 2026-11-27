@@ -571,6 +571,7 @@ class GalleryRepository(private val context: Context) {
         downloadedSha1: String,
         alreadyExifPatched: Boolean,
         patchExif: Boolean,
+        fetchServerHeicCompatJpgBytes: () -> ByteArray? = { null },
         fetchServerPreviewBytes: () -> ByteArray?,
     ): PreparedPullFile {
         if (item.mediaType.equals("VIDEO", ignoreCase = true)) {
@@ -615,12 +616,50 @@ class GalleryRepository(private val context: Context) {
                 )
             }
 
-            // Undecodable on this device -> rescue via local fallback or Immich server-rendered preview
+            // Undecodable on this device -> try (a) local fallback, (b) server full-res HEIC->JPG,
+            // (c) Immich server preview as last resort.
             var rescueSource: String? = null
             var rescuedBmp: Bitmap? = decodeHeicFallbackLocal(downloadedFile)
             if (rescuedBmp != null) {
                 rescueSource = "local"
             } else {
+                val fullResJpg = runCatching { fetchServerHeicCompatJpgBytes() }.getOrNull()
+                if (fullResJpg != null && fullResJpg.size >= 4 &&
+                    (fullResJpg[0].toInt() and 0xFF) == 0xFF &&
+                    (fullResJpg[1].toInt() and 0xFF) == 0xD8
+                ) {
+                    val jpgFile = File(downloadedFile.parentFile, "${item.immichAssetId}_rescued.jpg")
+                    val ok = runCatching {
+                        FileOutputStream(jpgFile).use { out ->
+                            out.write(fullResJpg)
+                            out.fd.sync()
+                        }
+                        copyOrPatchExifToJpeg(
+                            sourceOriginalFile = downloadedFile,
+                            targetJpegFile = jpgFile,
+                            canonicalTakenAt = item.canonicalTakenAt,
+                            tzOffsetSeconds = item.tzOffsetSeconds,
+                        )
+                        true
+                    }.getOrDefault(false)
+                    if (ok) {
+                        val newSha1 = computeFileSha1Hex(jpgFile)
+                        val jpgFilename = replaceFileExtension(item.originalFilename, ".jpg")
+                        return PreparedPullFile(
+                            file = jpgFile,
+                            filename = jpgFilename,
+                            mimeType = "image/jpeg",
+                            sha1Hex = newSha1,
+                            exifPatched = true,
+                            heicRescued = true,
+                            heicRescueSource = "server",
+                            extraTempFileToDelete = jpgFile,
+                        )
+                    } else {
+                        jpgFile.delete()
+                    }
+                }
+
                 val previewBytes = runCatching { fetchServerPreviewBytes() }.getOrNull()
                 if (previewBytes != null && previewBytes.isNotEmpty()) {
                     val decoded = runCatching {
@@ -947,6 +986,69 @@ class GalleryRepository(private val context: Context) {
 
         val finalModSec = (file.lastModified() / 1000L).takeIf { it > 0L } ?: canonicalTakenAtSec
         return finalModSec
+    }
+
+    /**
+     * Resolves a coordinator `local_id` (`img:<id>` or `vid:<id>`) into its MediaStore content URI.
+     */
+    fun resolveLocalMediaUri(localId: String): Uri? {
+        val (collection, rowId) = parseLocalId(localId) ?: return null
+        return ContentUris.withAppendedId(collection, rowId)
+    }
+
+    /**
+     * Builds a single system batch-delete confirmation IntentSender on Android 11+ (API 30+)
+     * for all currently existing MediaStore URIs in [localIds].
+     */
+    fun createSystemDeleteIntentSender(localIds: List<String>): android.content.IntentSender? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val uris = localIds.mapNotNull { lid ->
+            val uri = resolveLocalMediaUri(lid) ?: return@mapNotNull null
+            if (queryPathAndModSec(uri) != null) uri else null
+        }
+        if (uris.isEmpty()) return null
+        return MediaStore.createDeleteRequest(resolver, uris).intentSender
+    }
+
+    /**
+     * Deletes local MediaStore items directly (used on Android 10 or for already-missing entries).
+     * Returns the list of `localId`s that were deleted or no longer exist locally.
+     */
+    fun deleteLocalMediaDirect(localIds: List<String>): List<String> {
+        val cleaned = mutableListOf<String>()
+        for (lid in localIds) {
+            val uri = resolveLocalMediaUri(lid)
+            if (uri == null) {
+                cleaned.add(lid)
+                continue
+            }
+            val info = queryPathAndModSec(uri)
+            if (info == null) {
+                cleaned.add(lid)
+                continue
+            }
+            val rows = runCatching { resolver.delete(uri, null, null) }.getOrDefault(0)
+            if (rows > 0) {
+                cleaned.add(lid)
+            } else if (hasAllFilesAccess()) {
+                val f = File(info.first)
+                if (!f.exists() || f.delete()) {
+                    cleaned.add(lid)
+                }
+            }
+        }
+        return cleaned
+    }
+
+    /**
+     * Returns the subset of [localIds] that no longer exist in MediaStore (used after the
+     * Android 11+ system delete dialog completes to verify which items were removed).
+     */
+    fun filterRemovedLocalIds(localIds: List<String>): List<String> {
+        return localIds.filter { lid ->
+            val uri = resolveLocalMediaUri(lid) ?: return@filter true
+            queryPathAndModSec(uri) == null
+        }
     }
 
     private fun parseLocalId(localId: String): Pair<Uri, Long>? {

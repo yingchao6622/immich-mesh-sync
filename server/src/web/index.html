@@ -155,6 +155,20 @@
     .modal-img-wrap { background: #000; display: grid; place-items: center; max-height: 62vh; overflow: hidden; }
     .modal-img-wrap img { max-width: 100%; max-height: 62vh; object-fit: contain; }
     .modal-body { padding: 16px 18px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; align-items: center; }
+    .btn.sm { padding: 4px 10px; font-size: 12px; border-radius: 8px; }
+    .log-box {
+      background: #070b16; color: #dbeafe; border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px 14px; max-height: 280px; overflow: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px; line-height: 1.55;
+    }
+    .log-row { display: flex; gap: 8px; padding: 2px 0; border-bottom: 1px solid rgba(148,163,184,0.08); }
+    .log-ts { color: #64748b; flex-shrink: 0; }
+    .log-lvl { font-weight: 700; flex-shrink: 0; min-width: 44px; }
+    .log-lvl.INFO { color: #60a5fa; }
+    .log-lvl.WARN { color: #fbbf24; }
+    .log-lvl.ERROR { color: #f87171; }
+    .log-msg { word-break: break-word; white-space: pre-wrap; }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -188,6 +202,7 @@
       </div>
       <div class="actions-row">
         <span id="immichBadge" class="pill">检测中...</span>
+        <span id="heicBadge" class="pill hidden"></span>
         <button id="refreshBtn" class="btn">刷新</button>
         <button id="logoutBtn" class="btn">退出</button>
       </div>
@@ -220,11 +235,17 @@
       <div class="section-head">
         <div>
           <h2>服务端核心维护任务</h2>
-          <div class="muted">在 Immich Web 合并重复项后，先点「引导导入 Immich」清理幽灵记录，再点「构建图像流去重索引」即可彻底防止旧安卓无 EXIF 照片重复上传。</div>
+          <div class="muted">在 Immich Web 合并重复项后，先点「引导导入 Immich」清理幽灵记录（或开启定时自动对账），再点「构建图像流去重索引」即可彻底防止旧安卓无 EXIF 照片重复上传。</div>
         </div>
       </div>
       <div class="actions-row">
         <button id="bootstrapBtn" class="btn primary">引导导入 Immich（含清理幽灵）</button>
+        <select id="autoBootstrapSelect" class="select" title="后台定时自动同步 Immich 变更与幽灵清理">
+          <option value="0">定时自动对账：关闭</option>
+          <option value="60">定时自动对账：每 1 小时</option>
+          <option value="360">定时自动对账：每 6 小时</option>
+          <option value="1440">定时自动对账：每 24 小时</option>
+        </select>
         <button id="indexPayloadBtn" class="btn success">构建 / 增量更新图像流去重索引</button>
         <select id="payloadConcurrency" class="select" title="索引并发数：越低对 NAS 的 CPU / 磁盘 / 网络负载越小">
           <option value="1" selected>1 路（低负载静音，推荐 NAS）</option>
@@ -233,6 +254,7 @@
         </select>
         <button id="stopPayloadBtn" class="btn danger hidden">停止索引</button>
       </div>
+      <div id="autoBootstrapHint" class="muted" style="font-size:12px; margin-top:8px;"></div>
       <div id="payloadProgressWrap" class="progress-wrap">
         <div style="display:flex; justify-content:space-between; font-size:12px; color:var(--muted); margin-bottom:6px;">
           <span id="payloadMsg">尚未运行</span>
@@ -244,7 +266,10 @@
 
     <section class="card">
       <div class="section-head">
-        <h2>已接入设备（<span id="deviceCount">0</span>）</h2>
+        <div>
+          <h2>已接入设备（<span id="deviceCount">0</span>）</h2>
+          <div class="muted">移除设备仅清理协调器中的该设备记录，绝不会删除 Immich 云端或手机本地照片。</div>
+        </div>
       </div>
       <div class="table-wrap">
         <table>
@@ -255,10 +280,11 @@
               <th>Device ID</th>
               <th>已关联本机资产</th>
               <th>最近同步时间</th>
+              <th>操作</th>
             </tr>
           </thead>
           <tbody id="devicesTbody">
-            <tr><td colspan="5" class="muted">加载中...</td></tr>
+            <tr><td colspan="6" class="muted">加载中...</td></tr>
           </tbody>
         </table>
       </div>
@@ -268,18 +294,34 @@
       <div class="section-head">
         <div>
           <h2>留存待复核相册（<span id="retTotal">0</span> 项）</h2>
-          <div class="muted">手机端删除的照片不会物理删除，均在此安全留存；可勾选一键恢复回活跃库（自动在 Immich 取消归档）。</div>
+          <div class="muted">手机端删除的照片不会直接物理删除，均在此安全留存；可勾选恢复回活跃库，或移入 Immich 回收站（软删，Immich 回收站仍保留 30 天）。</div>
         </div>
         <div class="actions-row">
           <button id="retSelectAllBtn" class="btn">全选当前页</button>
           <button id="retClearSelBtn" class="btn">取消选择</button>
           <button id="retRestoreBtn" class="btn primary" disabled>恢复选中项（0）</button>
+          <button id="retTrashBtn" class="btn danger" disabled>移入回收站（0）</button>
         </div>
       </div>
       <div id="retEmpty" class="muted hidden" style="padding: 18px 0;">当前没有处于留存待复核状态的资产。</div>
       <div id="retGrid" class="ret-grid"></div>
       <div style="text-align:center; margin-top:14px;">
         <button id="retLoadMoreBtn" class="btn hidden">加载更多</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>服务端运行日志</h2>
+          <div class="muted">展示协调服务内存环形缓冲中最近的运行记录（最新在前）。</div>
+        </div>
+        <div class="actions-row">
+          <button id="refreshLogsBtn" class="btn">刷新日志</button>
+        </div>
+      </div>
+      <div id="logsBox" class="log-box">
+        <div class="muted">加载中...</div>
       </div>
     </section>
   </div>
@@ -297,6 +339,7 @@
         </div>
         <div class="actions-row">
           <button id="lightboxRestoreBtn" class="btn primary">恢复此资产</button>
+          <button id="lightboxTrashBtn" class="btn danger">移入回收站</button>
           <button id="lightboxCloseBtn" class="btn">关闭</button>
         </div>
       </div>
@@ -443,6 +486,24 @@
         badge.textContent = "● Immich 不可达";
       }
 
+      const heicBadge = $("heicBadge");
+      heicBadge.classList.remove("hidden");
+      if (data.heic_transcode_available) {
+        heicBadge.className = "pill ok";
+        heicBadge.textContent = "HEIC 全分辨率转码就绪";
+      } else {
+        heicBadge.className = "pill warn";
+        heicBadge.textContent = "HEIC 转码未安装";
+      }
+
+      const ab = data.auto_bootstrap || { interval_mins: 0, last_summary: "未启用定时自动对账" };
+      const abSel = $("autoBootstrapSelect");
+      if (["0", "60", "360", "1440"].includes(String(ab.interval_mins))) {
+        abSel.value = String(ab.interval_mins);
+      }
+      const abTime = ab.last_run_at ? ` · 上次运行：${fmtTime(ab.last_run_at)}` : "";
+      $("autoBootstrapHint").textContent = `定时自动对账状态：${ab.last_summary || "未启用"}${abTime}`;
+
       const s = data.stats;
       $("kpiActive").textContent = s.active_count.toLocaleString();
       $("kpiRetention").textContent = s.archived_retention_count.toLocaleString();
@@ -460,7 +521,7 @@
       $("deviceCount").textContent = devs.length;
       const tbody = $("devicesTbody");
       if (devs.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无已注册设备</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无已注册设备</td></tr>';
       } else {
         const platLabel = { android: "Android", harmonyos: "HarmonyOS", ios: "iOS" };
         tbody.innerHTML = devs.map((d) => `
@@ -470,8 +531,46 @@
             <td class="mono">${escapeHtml(d.device_id)}</td>
             <td class="mono">${Number(d.present_count).toLocaleString()}</td>
             <td class="mono">${fmtTime(d.last_sync_at)}</td>
+            <td><button class="btn danger sm dev-del-btn" data-id="${escapeHtml(d.device_id)}" data-name="${escapeHtml(d.device_name || d.device_id)}">移除</button></td>
           </tr>
         `).join("");
+        tbody.querySelectorAll(".dev-del-btn").forEach((btn) => {
+          btn.addEventListener("click", () => deleteDevice(btn.dataset.id, btn.dataset.name));
+        });
+      }
+    }
+
+    async function deleteDevice(deviceId, deviceName) {
+      if (!confirm(`确认从协调服务中移除设备「${deviceName}」（${deviceId}）？\n\n仅删除该设备在协调器中的映射记录，不会删除 Immich 或手机上的任何照片。`)) return;
+      try {
+        const resp = await apiFetch(`/api/v1/admin/devices/${encodeURIComponent(deviceId)}`, { method: "DELETE" });
+        const res = await resp.json();
+        showToast(`✅ 已移除设备「${deviceName}」（清理 ${res.removed_device_assets} 条映射）`);
+        await Promise.all([loadOverview(), loadLogs()]);
+      } catch (err) {
+        showToast(`移除设备失败：${err.message}`, true);
+      }
+    }
+
+    async function loadLogs() {
+      try {
+        const resp = await apiFetch("/api/v1/admin/logs?limit=200");
+        const data = await resp.json();
+        const box = $("logsBox");
+        const entries = data.entries || [];
+        if (!entries.length) {
+          box.innerHTML = '<div class="muted">暂无运行日志</div>';
+          return;
+        }
+        box.innerHTML = entries.map((e) => `
+          <div class="log-row">
+            <span class="log-ts">${fmtTime(e.ts)}</span>
+            <span class="log-lvl ${escapeHtml(e.level)}">${escapeHtml(e.level)}</span>
+            <span class="log-msg">${escapeHtml(e.message)}</span>
+          </div>
+        `).join("");
+      } catch (err) {
+        $("logsBox").innerHTML = `<div class="muted">加载日志失败：${escapeHtml(err.message)}</div>`;
       }
     }
 
@@ -483,6 +582,8 @@
       const n = selectedIds.size;
       $("retRestoreBtn").textContent = `恢复选中项（${n}）`;
       $("retRestoreBtn").disabled = n === 0;
+      $("retTrashBtn").textContent = `移入回收站（${n}）`;
+      $("retTrashBtn").disabled = n === 0;
     }
 
     async function loadRetention(reset = true) {
@@ -575,9 +676,27 @@
         const res = await resp.json();
         showToast(`✅ 已恢复 ${res.restored_count} 项资产至活跃库`);
         $("lightboxBackdrop").style.display = "none";
-        await Promise.all([loadOverview(), loadRetention(true)]);
+        await Promise.all([loadOverview(), loadRetention(true), loadLogs()]);
       } catch (err) {
         showToast(`恢复失败：${err.message}`, true);
+      }
+    }
+
+    async function trashIds(ids) {
+      if (!ids.length) return;
+      if (!confirm(`确认将这 ${ids.length} 项留存照片移入 Immich 回收站？\n\n这是软删除（force=false），仍会在 Immich 回收站中保留 30 天可随时反悔恢复，不会立即物理粉碎。`)) return;
+      try {
+        const resp = await apiFetch("/api/v1/admin/retention/trash", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ asset_ids: ids }),
+        });
+        const res = await resp.json();
+        showToast(`🗑️ 已移入 Immich 回收站 ${res.trashed_count} 项资产`);
+        $("lightboxBackdrop").style.display = "none";
+        await Promise.all([loadOverview(), loadRetention(true), loadLogs()]);
+      } catch (err) {
+        showToast(`移入回收站失败：${err.message}`, true);
       }
     }
 
@@ -586,7 +705,7 @@
         await loadOverview();
         $("loginView").classList.add("hidden");
         $("appView").classList.remove("hidden");
-        await loadRetention(true);
+        await Promise.all([loadRetention(true), loadLogs()]);
       } catch (err) {
         logout(`连接失败：${err.message}`);
       }
@@ -604,9 +723,27 @@
     $("logoutBtn").addEventListener("click", () => logout());
     $("refreshBtn").addEventListener("click", async () => {
       try {
-        await Promise.all([loadOverview(), loadRetention(true)]);
+        await Promise.all([loadOverview(), loadRetention(true), loadLogs()]);
         showToast("已刷新最新状态");
       } catch (e) { showToast(e.message, true); }
+    });
+    $("refreshLogsBtn").addEventListener("click", () => loadLogs());
+
+    $("autoBootstrapSelect").addEventListener("change", async () => {
+      const interval_mins = Number($("autoBootstrapSelect").value) || 0;
+      try {
+        const resp = await apiFetch("/api/v1/admin/auto-bootstrap", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ interval_mins }),
+        });
+        const ab = await resp.json();
+        $("autoBootstrapHint").textContent = `定时自动对账状态：${ab.last_summary || "已更新"}`;
+        showToast(`✅ ${ab.last_summary}`);
+        loadLogs();
+      } catch (err) {
+        showToast(`更新定时对账失败：${err.message}`, true);
+      }
     });
 
     $("bootstrapBtn").addEventListener("click", async () => {
@@ -617,7 +754,7 @@
         const resp = await apiFetch("/api/v1/admin/bootstrap-immich", { method: "POST" });
         const res = await resp.json();
         showToast(`✅ 导入完成：更新 ${res.imported_or_updated} 项（活跃 ${res.active_count} / 留存 ${res.archived_count} / 清理幽灵 ${res.pruned_count || 0}）`);
-        await Promise.all([loadOverview(), loadRetention(true)]);
+        await Promise.all([loadOverview(), loadRetention(true), loadLogs()]);
       } catch (err) {
         showToast(`引导导入失败：${err.message}`, true);
       } finally {
@@ -673,6 +810,7 @@
     });
 
     $("retRestoreBtn").addEventListener("click", () => restoreIds(Array.from(selectedIds)));
+    $("retTrashBtn").addEventListener("click", () => trashIds(Array.from(selectedIds)));
     $("retLoadMoreBtn").addEventListener("click", () => loadRetention(false));
     $("lightboxCloseBtn").addEventListener("click", () => { $("lightboxBackdrop").style.display = "none"; });
     $("lightboxBackdrop").addEventListener("click", (e) => {
@@ -680,6 +818,9 @@
     });
     $("lightboxRestoreBtn").addEventListener("click", () => {
       if (currentLightboxItem) restoreIds([currentLightboxItem.immich_asset_id]);
+    });
+    $("lightboxTrashBtn").addEventListener("click", () => {
+      if (currentLightboxItem) trashIds([currentLightboxItem.immich_asset_id]);
     });
 
     if (authToken) {

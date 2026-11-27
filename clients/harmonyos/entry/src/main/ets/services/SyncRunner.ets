@@ -1001,6 +1001,12 @@ export class SyncRunner {
                         asset.tz_offset_seconds,
                         async (): Promise<ArrayBuffer | null> => {
                           return await api.fetchThumbnailBytes(asset.immich_asset_id, 'preview');
+                        },
+                        async (): Promise<ArrayBuffer | null> => {
+                          return await api.downloadHeicCompatJpgBytes(
+                            asset.immich_asset_id,
+                            settings.patchExifForNonExifImages
+                          );
                         }
                       );
                       if (converted !== null) {

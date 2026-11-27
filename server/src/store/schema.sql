@@ -59,3 +59,9 @@ CREATE TABLE IF NOT EXISTS devices (
     last_pull_asset_id TEXT NOT NULL DEFAULT '',
     last_sync_at       INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS coordinator_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+

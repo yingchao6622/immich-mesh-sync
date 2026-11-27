@@ -175,6 +175,7 @@ curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
 | `DELETE_CIRCUIT_BREAKER_ABS` | 否 | `50` | 删除熔断绝对数量阈值 |
 | `DELETE_CIRCUIT_BREAKER_RATIO` | 否 | `0.05` | 删除熔断比例阈值（`0.05` = 5%） |
 | `DEFAULT_TZ_OFFSET_SECONDS` | 否 | `28800` | 缺省时区偏移（秒，`28800` = `UTC+08:00`） |
+| `AUTO_BOOTSTRAP_INTERVAL_MINS` | 否 | `0` | 定时自动引导导入 Immich 间隔（分钟，`0` 表示关闭；也可在 Web 控制台热修改并持久化） |
 | `CARGO_BUILD_JOBS` | 否 | 自动 | 可选：限制 Docker 构建并发数（低内存 ARM 板卡建议设为 `2`） |
 | `RUST_LOG` | 否 | `coordinator=info,tower_http=info` | 日志级别过滤器 |
 

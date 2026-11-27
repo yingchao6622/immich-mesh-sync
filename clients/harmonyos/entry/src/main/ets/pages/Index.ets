@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { promptAction, window } from '@kit.ArkUI';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { LogsTab } from '../components/LogsTab';
 import { PreviewTab } from '../components/PreviewTab';
 import { SettingsTab } from '../components/SettingsTab';
@@ -8,7 +9,10 @@ import {
   BootstrapResponse,
   DeletedCandidateDto,
   HealthResponse,
+  LocalMediaItem,
   LogEntry,
+  ManifestResponse,
+  PendingLocalCleanupDto,
   SyncOptions,
   SyncPlan,
   SyncProgress,
@@ -292,6 +296,131 @@ struct Index {
     }
   }
 
+  private confirmCleanPendingLocalDialog(count: number): Promise<boolean> {
+    return new Promise<boolean>((resolve: (allow: boolean) => void) => {
+      AlertDialog.show({
+        title: '🧹 确认清理本机副本',
+        message:
+          `确认将这 ${count} 项移入鸿蒙图库回收站（最近删除），并同步清理服务端设备记录吗？\n\n` +
+          `这些照片已在其他设备删除并归档至云端 Immich 留存相册，本次操作仅清理本机副本，不会影响云端原图。`,
+        autoCancel: false,
+        alignment: DialogAlignment.Center,
+        primaryButton: {
+          value: '取消',
+          fontColor: '#475569',
+          action: () => resolve(false)
+        },
+        secondaryButton: {
+          value: '确认清理本机',
+          fontColor: '#E11D48',
+          action: () => resolve(true)
+        },
+        cancel: () => resolve(false)
+      });
+    });
+  }
+
+  private async handleCleanPendingLocal(localIds: string[]): Promise<void> {
+    if (!this.validateConfig() || this.gallery === null || this.plan === null || localIds.length === 0 || this.isBusy) {
+      return;
+    }
+    if (!this.hasPermissions) {
+      await this.handleRequestPermissions();
+      if (!this.hasPermissions) {
+        return;
+      }
+    }
+
+    const confirmed: boolean = await this.confirmCleanPendingLocalDialog(localIds.length);
+    if (!confirmed) {
+      return;
+    }
+
+    const currentPlan: SyncPlan | null = this.plan;
+    if (currentPlan === null) {
+      return;
+    }
+
+    this.isBusy = true;
+    try {
+      const assetsToDelete: photoAccessHelper.PhotoAsset[] = [];
+      const seenUris: Set<string> = new Set<string>();
+      for (let i: number = 0; i < localIds.length; i++) {
+        const lid: string = localIds[i];
+        const localItem: LocalMediaItem | undefined = currentPlan.localById.get(lid);
+        if (localItem !== undefined && localItem.photoAsset !== null && !seenUris.has(localItem.uri)) {
+          seenUris.add(localItem.uri);
+          assetsToDelete.push(localItem.photoAsset);
+        }
+      }
+
+      if (assetsToDelete.length > 0) {
+        try {
+          await this.gallery.deleteLocalPhotoAssets(assetsToDelete);
+        } catch (delErr) {
+          const delMsg: string = toErrorMessage(delErr as Object);
+          this.appendLog(`⚠️ 本机待清理操作已取消或未完成：${delMsg}`);
+          this.showToast('已取消或未完成清理');
+          return;
+        }
+      }
+
+      const api: CoordinatorApi = new CoordinatorApi(this.settings.serverUrl, this.settings.syncToken);
+      const acked: number = await api.ackCleaned(this.settings.deviceId.trim(), localIds);
+
+      const cleanedSet: Set<string> = new Set<string>();
+      for (let i: number = 0; i < localIds.length; i++) {
+        cleanedSet.add(localIds[i]);
+      }
+      const remainingCleanup: PendingLocalCleanupDto[] = [];
+      const prevCleanup: PendingLocalCleanupDto[] = currentPlan.manifest.pending_local_cleanup;
+      for (let i: number = 0; i < prevCleanup.length; i++) {
+        if (!cleanedSet.has(prevCleanup[i].local_id)) {
+          remainingCleanup.push(prevCleanup[i]);
+        }
+      }
+      const nextManifest: ManifestResponse = {
+        need_hash_local_ids: currentPlan.manifest.need_hash_local_ids,
+        deleted_candidates: currentPlan.manifest.deleted_candidates,
+        requires_delete_confirm: currentPlan.manifest.requires_delete_confirm,
+        delete_confirm_reason: currentPlan.manifest.delete_confirm_reason,
+        pending_local_cleanup: remainingCleanup,
+        pull_summary: currentPlan.manifest.pull_summary,
+        restored_from_retention_count: currentPlan.manifest.restored_from_retention_count
+      };
+      const nextLocalItems: LocalMediaItem[] = [];
+      const nextLocalById: Map<string, LocalMediaItem> = new Map<string, LocalMediaItem>();
+      for (let i: number = 0; i < currentPlan.localItems.length; i++) {
+        const it: LocalMediaItem = currentPlan.localItems[i];
+        if (!cleanedSet.has(it.localId)) {
+          nextLocalItems.push(it);
+          nextLocalById.set(it.localId, it);
+        }
+      }
+      this.plan = new SyncPlan(
+        nextLocalItems,
+        nextLocalById,
+        currentPlan.availableStorageBytes,
+        nextManifest,
+        currentPlan.uploadCandidates,
+        currentPlan.uploadCandidateBytes,
+        currentPlan.uploadAlbums,
+        currentPlan.pullPreviewItems
+      );
+
+      this.appendLog(
+        `🧹 已安全清理本机副本 ${localIds.length} 项（系统移入回收站 ${assetsToDelete.length} 项 / 服务端确认 ${acked} 项）`
+      );
+      this.showToast(`已清理 ${localIds.length} 项本机副本`);
+    } catch (err) {
+      const msg: string = toErrorMessage(err as Object);
+      this.appendLog(`❌ 清理本机副本失败：${msg}`);
+      this.showToast('清理失败');
+    } finally {
+      this.isBusy = false;
+    }
+  }
+
   private handlePauseOrResume(): void {
     if (this.runner === null) {
       return;
@@ -340,7 +469,7 @@ struct Index {
             .fontSize(19)
             .fontWeight(FontWeight.Bold)
             .fontColor('#0F172A')
-          Text('HarmonyOS 原生图库双向同步 · v0.8.1')
+          Text('HarmonyOS 原生图库双向同步 · v0.9.0')
             .fontSize(11)
             .fontColor('#64748B')
         }
@@ -413,6 +542,9 @@ struct Index {
             },
             onStartSync: () => {
               this.handleStartSync();
+            },
+            onCleanPendingLocal: (localIds: string[]) => {
+              this.handleCleanPendingLocal(localIds);
             }
           })
         }

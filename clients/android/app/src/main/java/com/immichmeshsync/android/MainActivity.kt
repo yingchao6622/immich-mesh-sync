@@ -16,6 +16,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
 import androidx.lifecycle.Lifecycle
@@ -152,6 +153,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     },
+                    gallery = gallery,
                     runner = runner,
                 )
             }
@@ -186,6 +188,7 @@ private fun ImmichMeshSyncApp(
     settings: SyncSettings,
     onSettingsChange: (SyncSettings) -> Unit,
     onKeepScreenOn: (Boolean) -> Unit,
+    gallery: GalleryRepository,
     runner: SyncRunner,
 ) {
     var currentTab by remember { mutableStateOf(AppTab.SYNC) }
@@ -197,6 +200,8 @@ private fun ImmichMeshSyncApp(
     var isSyncRunning by remember { mutableStateOf(false) }
     var toolBusy by remember { mutableStateOf(false) }
     var pendingDialog by remember { mutableStateOf<PendingDeleteDialog?>(null) }
+    var pendingCleanupConfirmIds by remember { mutableStateOf<List<String>?>(null) }
+    var awaitingSystemDeleteIds by remember { mutableStateOf<List<String>>(emptyList()) }
     val logs = remember { mutableStateListOf<String>() }
     val progress by runner.progress.collectAsState()
     val isPausedRequested by runner.controller.isPaused.collectAsState()
@@ -403,6 +408,88 @@ private fun ImmichMeshSyncApp(
         }
     }
 
+    fun finishAckCleaned(cleanedIds: List<String>) {
+        if (cleanedIds.isEmpty()) {
+            appendLog("⏭️ 未删除任何本机文件")
+            toolBusy = false
+            return
+        }
+        scope.launch {
+            try {
+                val acked = withContext(Dispatchers.IO) {
+                    CoordinatorApi(settings.serverUrl, settings.syncToken, settings.maxNetworkConcurrency)
+                        .ackCleaned(settings.deviceId, cleanedIds)
+                }
+                val removedSet = cleanedIds.toHashSet()
+                syncPlan = syncPlan?.let { p ->
+                    p.copy(
+                        manifest = p.manifest.copy(
+                            pendingLocalCleanup = p.manifest.pendingLocalCleanup.filterNot {
+                                it.localId in removedSet
+                            }
+                        )
+                    )
+                }
+                appendLog("🧹 已安全清理本机副本 ${cleanedIds.size} 张（服务端确认 $acked 项）")
+            } catch (t: Throwable) {
+                appendLog("⚠️ 本机文件已删除，但上报清理确认失败（下次同步会自动收敛）：${t.message}")
+            } finally {
+                toolBusy = false
+            }
+        }
+    }
+
+    val systemDeleteLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { _ ->
+        val ids = awaitingSystemDeleteIds
+        awaitingSystemDeleteIds = emptyList()
+        if (ids.isEmpty()) {
+            toolBusy = false
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            val removed = withContext(Dispatchers.IO) {
+                gallery.filterRemovedLocalIds(ids)
+            }
+            if (removed.isEmpty()) {
+                appendLog("⏭️ 已取消本机副本清理")
+                toolBusy = false
+            } else {
+                finishAckCleaned(removed)
+            }
+        }
+    }
+
+    fun executePendingLocalCleanup(ids: List<String>) {
+        if (isBusy || ids.isEmpty()) return
+        toolBusy = true
+        scope.launch {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val sender = withContext(Dispatchers.IO) {
+                        gallery.createSystemDeleteIntentSender(ids)
+                    }
+                    if (sender != null) {
+                        awaitingSystemDeleteIds = ids
+                        systemDeleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                    } else {
+                        // All selected files are already absent on disk -> just acknowledge cleanup
+                        finishAckCleaned(ids)
+                    }
+                } else {
+                    val removed = withContext(Dispatchers.IO) {
+                        gallery.deleteLocalMediaDirect(ids)
+                    }
+                    finishAckCleaned(removed)
+                }
+            } catch (t: Throwable) {
+                appendLog("❌ 清理本机副本失败：${t.message}")
+                toolBusy = false
+            }
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -492,6 +579,11 @@ private fun ImmichMeshSyncApp(
                     onOptionsChange = { syncOptions = it },
                     onRescan = { triggerScanPreview(jumpToPreview = false) },
                     onStartSync = { triggerExecuteSync(useExistingPlan = syncPlan, options = syncOptions) },
+                    onCleanPendingLocal = { ids ->
+                        if (ids.isNotEmpty() && !isBusy) {
+                            pendingCleanupConfirmIds = ids
+                        }
+                    },
                 )
 
                 AppTab.LOGS -> LogsConsoleTab(
@@ -507,6 +599,38 @@ private fun ImmichMeshSyncApp(
                 )
             }
         }
+    }
+
+    pendingCleanupConfirmIds?.let { ids ->
+        AlertDialog(
+            onDismissRequest = { pendingCleanupConfirmIds = null },
+            icon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null) },
+            title = { Text("确认清理本机冗余副本") },
+            text = {
+                Text(
+                    "确认清理选中的 ${ids.size} 张本机副本？\n\n" +
+                        "这些照片已在其他设备移入 Immich 留存相册，清理仅会删除当前手机的本地文件（Android 11+ 将继续弹出系统删除确认框），不会影响云端留存区。"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingCleanupConfirmIds = null
+                        executePendingLocalCleanup(ids)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Text("继续清理")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCleanupConfirmIds = null }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 
     pendingDialog?.let { dlg ->

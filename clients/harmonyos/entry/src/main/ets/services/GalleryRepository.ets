@@ -937,7 +937,8 @@ export class GalleryRepository {
     targetJpgPath: string,
     canonicalTakenAtSec: number,
     tzOffsetSeconds: number,
-    fetchFallbackPreview: () => Promise<ArrayBuffer | null>
+    fetchFallbackPreview: () => Promise<ArrayBuffer | null>,
+    fetchServerCompatJpg?: () => Promise<ArrayBuffer | null>
   ): Promise<HdrHeicConvertResult | null> {
     let src: image.ImageSource | null = null;
     let probePm: image.PixelMap | null = null;
@@ -1079,14 +1080,29 @@ export class GalleryRepository {
         });
         await packer.packToFile(fullPm, outFile.fd, packOpts);
       } else {
-        // Tier 2: Huawei native HEIF decoder failed/blacked out -> fetch Immich server-rendered SDR preview
-        const previewBytes: ArrayBuffer | null = await fetchFallbackPreview();
-        if (previewBytes === null || previewBytes.byteLength <= 0) {
-          return null;
+        // Tier 2a: Huawei native HEIF decoder failed/blacked out -> try coordinator full-res HEIC->JPG first
+        let wroteFullRes: boolean = false;
+        if (fetchServerCompatJpg !== undefined) {
+          const fullJpg: ArrayBuffer | null = await fetchServerCompatJpg();
+          if (fullJpg !== null && fullJpg.byteLength >= 4) {
+            const view: Uint8Array = new Uint8Array(fullJpg);
+            if (view[0] === 0xff && view[1] === 0xd8) {
+              fileIo.writeSync(outFile.fd, fullJpg);
+              wroteFullRes = true;
+              usedServerFallback = true;
+            }
+          }
         }
-        previewSrc = image.createImageSource(previewBytes);
-        await packer.packToFile(previewSrc, outFile.fd, packOpts);
-        usedServerFallback = true;
+        if (!wroteFullRes) {
+          // Tier 2b: Fall back to Immich server-rendered SDR preview
+          const previewBytes: ArrayBuffer | null = await fetchFallbackPreview();
+          if (previewBytes === null || previewBytes.byteLength <= 0) {
+            return null;
+          }
+          previewSrc = image.createImageSource(previewBytes);
+          await packer.packToFile(previewSrc, outFile.fd, packOpts);
+          usedServerFallback = true;
+        }
       }
 
       fileIo.closeSync(outFile);
@@ -1364,6 +1380,18 @@ export class GalleryRepository {
       // Asset is already safely stored in system library; album linkage is best-effort
       return 0;
     }
+  }
+
+  /**
+   * Triggers HarmonyOS's native single system confirmation dialog to trash the specified
+   * local PhotoAssets (used for explicit user-approved cross-device pending cleanup).
+   */
+  async deleteLocalPhotoAssets(assets: photoAccessHelper.PhotoAsset[]): Promise<boolean> {
+    if (assets.length === 0) {
+      return true;
+    }
+    await photoAccessHelper.MediaAssetChangeRequest.deleteAssets(this.context, assets);
+    return true;
   }
 
   async loadLocalThumbnail(asset: photoAccessHelper.PhotoAsset | null, sizePx: number = 320): Promise<image.PixelMap | null> {

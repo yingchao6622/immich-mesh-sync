@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.PlayCircleFilled
 import androidx.compose.material.icons.rounded.Preview
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -81,12 +82,14 @@ private sealed class OpenedAlbum {
     data class Cloud(val album: PullAlbumSummaryDto) : OpenedAlbum()
     data class Local(val album: LocalAlbumSummary) : OpenedAlbum()
     data object Deleted : OpenedAlbum()
+    data object PendingCleanup : OpenedAlbum()
 }
 
 private sealed class LightboxTarget {
     data class Remote(val item: PullAssetItemDto, val targetDir: String) : LightboxTarget()
     data class Local(val item: LocalMediaItem) : LightboxTarget()
     data class Deleted(val item: DeletedCandidateDto) : LightboxTarget()
+    data class PendingCleanup(val item: PendingLocalCleanupDto, val local: LocalMediaItem?) : LightboxTarget()
 }
 
 @Composable
@@ -98,6 +101,7 @@ fun VisualPreviewTab(
     onOptionsChange: (SyncOptions) -> Unit,
     onRescan: () -> Unit,
     onStartSync: () -> Unit,
+    onCleanPendingLocal: (List<String>) -> Unit = {},
 ) {
     if (plan == null) {
         Box(
@@ -228,6 +232,22 @@ fun VisualPreviewTab(
             )
         }
 
+        OpenedAlbum.PendingCleanup -> {
+            PendingCleanupDetailScreen(
+                items = plan.manifest.pendingLocalCleanup,
+                localById = plan.localById,
+                thumbLoader = thumbLoader,
+                isBusy = isBusy,
+                onBack = { openedAlbum = null },
+                onItemClick = { item ->
+                    lightbox = LightboxTarget.PendingCleanup(item, plan.localById[item.localId])
+                },
+                onCleanSelected = { ids ->
+                    onCleanPendingLocal(ids)
+                },
+            )
+        }
+
         null -> {
             AlbumOverviewScreen(
                 plan = plan,
@@ -245,6 +265,8 @@ fun VisualPreviewTab(
                 onOpenCloudAlbum = { openedAlbum = OpenedAlbum.Cloud(it) },
                 onOpenLocalAlbum = { openedAlbum = OpenedAlbum.Local(it) },
                 onOpenDeletedCandidates = { openedAlbum = OpenedAlbum.Deleted },
+                onOpenPendingCleanup = { openedAlbum = OpenedAlbum.PendingCleanup },
+                onCleanPendingLocal = onCleanPendingLocal,
             )
         }
     }
@@ -275,6 +297,8 @@ private fun AlbumOverviewScreen(
     onOpenCloudAlbum: (PullAlbumSummaryDto) -> Unit,
     onOpenLocalAlbum: (LocalAlbumSummary) -> Unit,
     onOpenDeletedCandidates: () -> Unit,
+    onOpenPendingCleanup: () -> Unit,
+    onCleanPendingLocal: (List<String>) -> Unit,
 ) {
     val cloudAlbums = plan.manifest.pullSummary.albums
     val deletedCandidates = plan.manifest.deletedCandidates
@@ -421,6 +445,21 @@ private fun AlbumOverviewScreen(
                             onOptionsChange(options.copy(enableArchiveDeletes = checked))
                         },
                         onClick = onOpenDeletedCandidates,
+                    )
+                }
+            }
+
+            // 1.6 Cross-device deleted -> Pending Local Cleanup Visual Card (explicit opt-in action)
+            val pendingCleanup = plan.manifest.pendingLocalCleanup
+            if (pendingCleanup.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    PendingCleanupOverviewCard(
+                        items = pendingCleanup,
+                        localById = plan.localById,
+                        thumbLoader = thumbLoader,
+                        isBusy = isBusy,
+                        onOpenDetail = onOpenPendingCleanup,
+                        onCleanAll = { onCleanPendingLocal(pendingCleanup.map { it.localId }) },
                     )
                 }
             }
@@ -1319,6 +1358,244 @@ private fun DeletedCandidatesDetailScreen(
 }
 
 @Composable
+private fun PendingCleanupOverviewCard(
+    items: List<PendingLocalCleanupDto>,
+    localById: Map<String, LocalMediaItem>,
+    thumbLoader: ThumbnailLoader,
+    isBusy: Boolean,
+    onOpenDetail: () -> Unit,
+    onCleanAll: () -> Unit,
+) {
+    val previewStrip = items.take(4)
+    ElevatedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpenDetail),
+        shape = RoundedCornerShape(16.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.42f))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "其他设备已删 · 本机待清理（${items.size} 项）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                    Text(
+                        text = "已在其他设备移入留存区，常规同步不会自动删除；点击可逐张复核或一键清理本机副本",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(
+                    onClick = onCleanAll,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    Text("一键清理", color = MaterialTheme.colorScheme.error)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                previewStrip.forEachIndexed { idx, item ->
+                    val isLastOverflow = idx == previewStrip.lastIndex && items.size > previewStrip.size
+                    val local = localById[item.localId]
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .aspectRatio(1f)
+                            .clip(RoundedCornerShape(8.dp)),
+                    ) {
+                        if (local != null) {
+                            LocalThumbnailImage(
+                                loader = thumbLoader,
+                                uri = local.contentUri,
+                                contentDescription = item.originalFilename,
+                                targetPx = 256,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            RemoteThumbnailImage(
+                                loader = thumbLoader,
+                                assetId = item.immichAssetId,
+                                contentDescription = item.originalFilename,
+                                size = "thumbnail",
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        if (isLastOverflow) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.52f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "+${items.size - previewStrip.size}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                    }
+                }
+                repeat((4 - previewStrip.size).coerceAtLeast(0)) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PendingCleanupDetailScreen(
+    items: List<PendingLocalCleanupDto>,
+    localById: Map<String, LocalMediaItem>,
+    thumbLoader: ThumbnailLoader,
+    isBusy: Boolean,
+    onBack: () -> Unit,
+    onItemClick: (PendingLocalCleanupDto) -> Unit,
+    onCleanSelected: (List<String>) -> Unit,
+) {
+    val allIds = remember(items) { items.map { it.localId }.toSet() }
+    var selectedIds by remember(items) { mutableStateOf(allIds) }
+
+    LaunchedEffect(items.isEmpty()) {
+        if (items.isEmpty()) onBack()
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回相册列表")
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "其他设备已删 · 本机待清理",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                    Text(
+                        text = "已选 ${selectedIds.size} / ${items.size} 项 · 清理仅删除本机副本（云端留存区不受影响）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        selectedIds = if (selectedIds.size == allIds.size) emptySet() else allIds
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    Text(if (selectedIds.size == allIds.size) "全不选" else "全选")
+                }
+            }
+        }
+
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(3),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            items(items, key = { "clean:${it.localId}:${it.immichAssetId}" }) { item ->
+                val checked = item.localId in selectedIds
+                val local = localById[item.localId]
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1f)
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { onItemClick(item) },
+                ) {
+                    if (local != null) {
+                        LocalThumbnailImage(
+                            loader = thumbLoader,
+                            uri = local.contentUri,
+                            contentDescription = item.originalFilename,
+                            targetPx = 300,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        RemoteThumbnailImage(
+                            loader = thumbLoader,
+                            assetId = item.immichAssetId,
+                            contentDescription = item.originalFilename,
+                            size = "thumbnail",
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    Checkbox(
+                        checked = checked,
+                        onCheckedChange = { c ->
+                            selectedIds = if (c) selectedIds + item.localId else selectedIds - item.localId
+                        },
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = MaterialTheme.colorScheme.error,
+                            uncheckedColor = Color.White,
+                        ),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(2.dp),
+                    )
+                }
+            }
+        }
+
+        Surface(tonalElevation = 3.dp, shadowElevation = 6.dp, modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            ) {
+                Button(
+                    onClick = { onCleanSelected(selectedIds.toList()) },
+                    enabled = !isBusy && selectedIds.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                ) {
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("清理选中的 ${selectedIds.size} 张本机副本")
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun AssetLightboxDialog(
     target: LightboxTarget,
     thumbLoader: ThumbnailLoader,
@@ -1369,6 +1646,29 @@ private fun AssetLightboxDialog(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize(),
                         )
+
+                        is LightboxTarget.PendingCleanup -> {
+                            val local = target.local
+                            if (local != null) {
+                                LocalThumbnailImage(
+                                    loader = thumbLoader,
+                                    uri = local.contentUri,
+                                    contentDescription = target.item.originalFilename,
+                                    targetPx = 1080,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                RemoteThumbnailImage(
+                                    loader = thumbLoader,
+                                    assetId = target.item.immichAssetId,
+                                    contentDescription = target.item.originalFilename,
+                                    size = "preview",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
                     }
                     IconButton(
                         onClick = onDismiss,
@@ -1436,6 +1736,24 @@ private fun AssetLightboxDialog(
                             )
                             Text(
                                 text = "拍摄时间：${formatPreviewDateTime(target.item.canonicalTakenAt)}  ·  Asset ID: ${target.item.immichAssetId.take(12)}...",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        is LightboxTarget.PendingCleanup -> {
+                            Text(
+                                text = target.item.originalFilename,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "状态：其他设备已移入留存区（清理仅删除本机副本，云端留存区不受影响）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.tertiary,
+                            )
+                            Text(
+                                text = "Local ID: ${target.item.localId}  ·  Asset ID: ${target.item.immichAssetId.take(12)}...",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
