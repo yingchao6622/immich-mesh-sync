@@ -175,8 +175,17 @@ class GalleryRepository(private val context: Context) {
      * directly to EXIF-repaired cloud originals without duplicate uploads.
      */
     fun computeRawAndPayloadSha1(item: LocalMediaItem): Pair<String, String?> {
+        val lowerMime = item.mimeType.lowercase()
+        val lowerName = item.displayName.lowercase()
+        val isJpegOrPng = lowerMime == "image/jpeg" ||
+            lowerMime == "image/jpg" ||
+            lowerMime == "image/png" ||
+            lowerName.endsWith(".jpg") ||
+            lowerName.endsWith(".jpeg") ||
+            lowerName.endsWith(".png")
         val isCandidateImage = item.mediaType.equals("IMAGE", ignoreCase = true) &&
-            item.fileSize in 4L..(60L * 1024L * 1024L)
+            isJpegOrPng &&
+            item.fileSize in 4L..(40L * 1024L * 1024L)
         if (!isCandidateImage) {
             return computeSha1Hex(item.contentUri) to null
         }

@@ -97,6 +97,9 @@ impl SyncEngine {
     /// Reconcile assets previously moved to retention:
     /// - If user unarchived them in Immich Web -> transition back to ACTIVE
     /// - If user permanently emptied trash in Immich Web -> transition to DELETED_PERMANENT
+    ///
+    /// Runs with bounded concurrency (8 parallel Immich lookups) and tolerates transient
+    /// per-asset errors so a momentary Immich hiccup never aborts phone manifest sync.
     pub async fn reconcile_retention_status(&self) -> AppResult<usize> {
         let store = self.store.clone();
         let archived_ids =
@@ -104,17 +107,45 @@ impl SyncEngine {
                 .await
                 .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
 
+        if archived_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut handles = Vec::with_capacity(archived_ids.len());
+        for id in archived_ids {
+            let sem = sem.clone();
+            let immich = self.immich.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                match immich.get_asset_info(&id).await {
+                    Ok(None) => Some((id, GlobalStatus::DeletedPermanent)),
+                    Ok(Some(info)) => match info.global_status {
+                        GlobalStatus::Active => Some((id, GlobalStatus::Active)),
+                        GlobalStatus::DeletedPermanent => Some((id, GlobalStatus::DeletedPermanent)),
+                        GlobalStatus::ArchivedRetention => None,
+                    },
+                    Err(e) => {
+                        tracing::warn!(
+                            "reconcile_retention_status skipped asset {} due to transient Immich error: {}",
+                            id,
+                            e
+                        );
+                        None
+                    }
+                }
+            }));
+        }
+
         let mut restored = Vec::new();
         let mut deleted = Vec::new();
-
-        for id in archived_ids {
-            match self.immich.get_asset_info(&id).await? {
-                None => deleted.push(id),
-                Some(info) => match info.global_status {
+        for h in handles {
+            if let Ok(Some((id, target))) = h.await {
+                match target {
                     GlobalStatus::Active => restored.push(id),
                     GlobalStatus::DeletedPermanent => deleted.push(id),
                     GlobalStatus::ArchivedRetention => {}
-                },
+                }
             }
         }
 
@@ -964,6 +995,12 @@ impl SyncEngine {
                                         _ => Outcome::Failed,
                                     }
                                 } else {
+                                    let aid = asset_id.clone();
+                                    let ts = Utc::now().timestamp();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        store.mark_payload_skipped(&aid, ts)
+                                    })
+                                    .await;
                                     Outcome::Skipped
                                 }
                             }

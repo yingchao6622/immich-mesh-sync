@@ -547,8 +547,17 @@ export class SyncRunner {
             return hashSem.withPermit(async (): Promise<HashResultPair | null> => {
               await gate('并发计算 SHA-1', hashedDone, hashTotal);
               try {
-                const isImg: boolean = item.mediaType.toUpperCase() === 'IMAGE';
-                const hashes: RawAndPayloadSha1 = await this.gallery.computeRawAndPayloadSha1(item.uri, isImg);
+                const lowerMime: string = item.mimeType.toLowerCase();
+                const lowerName: string = item.displayName.toLowerCase();
+                const isJpegOrPng: boolean = item.mediaType.toUpperCase() === 'IMAGE' && (
+                  lowerMime === 'image/jpeg' ||
+                  lowerMime === 'image/jpg' ||
+                  lowerMime === 'image/png' ||
+                  lowerName.endsWith('.jpg') ||
+                  lowerName.endsWith('.jpeg') ||
+                  lowerName.endsWith('.png')
+                );
+                const hashes: RawAndPayloadSha1 = await this.gallery.computeRawAndPayloadSha1(item.uri, isJpegOrPng);
                 hashedDone++;
                 if (hashedDone % 10 === 0 || hashedDone === hashTotal) {
                   emitProgress('并发计算 SHA-1', hashedDone, hashTotal);

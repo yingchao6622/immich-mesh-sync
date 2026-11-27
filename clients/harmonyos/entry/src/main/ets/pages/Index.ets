@@ -175,8 +175,11 @@ struct Index {
     try {
       const api: CoordinatorApi = new CoordinatorApi(this.settings.serverUrl, this.settings.syncToken);
       const res: BootstrapResponse = await api.bootstrapImmich();
-      const msg: string = `✅ 索引刷新完成：同步 ${res.imported_or_updated} 项（活跃 ${res.active_count} / 归档 ${res.archived_count}）`;
+      const prunedCount: number = res.pruned_count || 0;
+      const prunedPart: string = prunedCount > 0 ? ` / 清理幽灵 ${prunedCount}` : '';
+      const msg: string = `✅ 索引刷新完成：同步 ${res.imported_or_updated} 项（活跃 ${res.active_count} / 归档 ${res.archived_count}${prunedPart}）`;
       this.healthSummary = msg;
+      this.plan = null;
       this.appendLog(msg);
       this.showToast('云端索引刷新完成');
     } catch (err) {
@@ -209,6 +212,10 @@ struct Index {
         (msg: string) => this.appendLog(msg)
       );
       this.plan = scannedPlan;
+      const nextOpt: SyncOptions = this.options.clone();
+      nextOpt.selectedPullAlbumKeys = null;
+      nextOpt.selectedUploadAlbumKeys = null;
+      this.options = nextOpt;
       this.showToast('预览扫描完成');
       this.currentTab = 1;
     } catch (err) {
@@ -333,7 +340,7 @@ struct Index {
             .fontSize(19)
             .fontWeight(FontWeight.Bold)
             .fontColor('#0F172A')
-          Text('HarmonyOS 原生图库双向同步 · v0.7.0')
+          Text('HarmonyOS 原生图库双向同步 · v0.8.1')
             .fontSize(11)
             .fontColor('#64748B')
         }

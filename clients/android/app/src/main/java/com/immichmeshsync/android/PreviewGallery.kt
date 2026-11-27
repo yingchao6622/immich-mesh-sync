@@ -167,10 +167,15 @@ fun VisualPreviewTab(
                 defaultAlbumName = settings.defaultUnassignedAlbum,
                 api = previewApi,
                 thumbLoader = thumbLoader,
-                isChecked = opened.album.albumName in effectiveSelected,
+                isChecked = options.enablePull && (opened.album.albumName in effectiveSelected),
                 onToggleChecked = { checked ->
-                    val next = effectiveSelected.toMutableSet()
-                    if (checked) next.add(opened.album.albumName) else next.remove(opened.album.albumName)
+                    val next = if (!options.enablePull && checked) {
+                        setOf(opened.album.albumName)
+                    } else {
+                        effectiveSelected.toMutableSet().apply {
+                            if (checked) add(opened.album.albumName) else remove(opened.album.albumName)
+                        }
+                    }
                     onOptionsChange(
                         options.copy(
                             enablePull = next.isNotEmpty() || options.enablePull,
@@ -189,8 +194,13 @@ fun VisualPreviewTab(
                 thumbLoader = thumbLoader,
                 isChecked = options.enableUpload && (opened.album.albumName in effectiveSelectedUploads),
                 onToggleChecked = { checked ->
-                    val next = effectiveSelectedUploads.toMutableSet()
-                    if (checked) next.add(opened.album.albumName) else next.remove(opened.album.albumName)
+                    val next = if (!options.enableUpload && checked) {
+                        setOf(opened.album.albumName)
+                    } else {
+                        effectiveSelectedUploads.toMutableSet().apply {
+                            if (checked) add(opened.album.albumName) else remove(opened.album.albumName)
+                        }
+                    }
                     onOptionsChange(
                         options.copy(
                             enableUpload = next.isNotEmpty() || options.enableUpload,
@@ -471,8 +481,13 @@ private fun AlbumOverviewScreen(
                         thumbLoader = thumbLoader,
                         isChecked = isChecked,
                         onToggleChecked = { checked ->
-                            val next = effectiveSelectedUploads.toMutableSet()
-                            if (checked) next.add(alb.albumName) else next.remove(alb.albumName)
+                            val next = if (!options.enableUpload && checked) {
+                                setOf(alb.albumName)
+                            } else {
+                                effectiveSelectedUploads.toMutableSet().apply {
+                                    if (checked) add(alb.albumName) else remove(alb.albumName)
+                                }
+                            }
                             onOptionsChange(
                                 options.copy(
                                     enableUpload = next.isNotEmpty() || options.enableUpload,
@@ -552,15 +567,20 @@ private fun AlbumOverviewScreen(
                 }
             } else {
                 items(cloudAlbums, key = { "cloud:${it.albumName ?: "__unassigned__"}" }) { alb ->
-                    val isChecked = alb.albumName in effectiveSelected
+                    val isChecked = options.enablePull && (alb.albumName in effectiveSelected)
                     CloudAlbumCoverCard(
                         album = alb,
                         defaultAlbumName = defaultAlbumName,
                         thumbLoader = thumbLoader,
                         isChecked = isChecked,
                         onToggleChecked = { checked ->
-                            val next = effectiveSelected.toMutableSet()
-                            if (checked) next.add(alb.albumName) else next.remove(alb.albumName)
+                            val next = if (!options.enablePull && checked) {
+                                setOf(alb.albumName)
+                            } else {
+                                effectiveSelected.toMutableSet().apply {
+                                    if (checked) add(alb.albumName) else remove(alb.albumName)
+                                }
+                            }
                             onOptionsChange(
                                 options.copy(
                                     enablePull = next.isNotEmpty() || options.enablePull,

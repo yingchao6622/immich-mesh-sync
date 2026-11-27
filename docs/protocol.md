@@ -6,17 +6,39 @@ All endpoints under `/api/v1/*` require:
 Authorization: Bearer <SYNC_TOKEN>
 ```
 
-Request bodies support optional `Content-Encoding: gzip` (recommended for `/api/v1/sync/manifest` when uploading ~100k items; gzip compresses 100k items to ~1.5–2.5 MB).
+`GET /` serves the embedded Web Admin Dashboard (HTML/JS); all dashboard API calls authenticate with the same `Authorization: Bearer <SYNC_TOKEN>` header.
+
+Request bodies support optional `Content-Encoding: gzip` (recommended for `/api/v1/sync/manifest` when uploading ~100k items; gzip compresses 100k items to ~1.5–2.5 MB, max body limit 64 MB).
 
 ---
 
 ## 1. Health & Admin
 
 ### `GET /api/v1/health`
-Verifies coordinator health, SQLite availability, Immich reachability, detected Immich version, and retention album readiness.
+Verifies coordinator health, SQLite availability, Immich reachability, detected Immich version, `visibility` API support, retention album readiness, and tracked asset count.
+
+### `GET /api/v1/admin/overview`
+Returns coordinator version, Immich connectivity, asset counts (`active_count`, `archived_retention_count`, `deleted_permanent_count`, `indexable_image_count`, `payload_indexed_count`), registered device summaries, and current background payload-index status.
 
 ### `POST /api/v1/admin/bootstrap-immich`
-Scans existing Immich assets via `GET /api/timeline/buckets` and `GET /api/timeline/bucket` (both `timeline` and `archive` visibility) and populates/updates the coordinator's SQLite `assets` table so devices can link existing local photos without re-uploading.
+Authoritative full-library sync from Immich (uses paginated `POST /api/search/metadata` with `/api/timeline/buckets` fallback, plus album mapping). Updates active/archived assets and automatically marks vanished assets (e.g., merged duplicates or emptied trash) as `DELETED_PERMANENT`, returning `{ imported_or_updated, active_count, archived_count, pruned_count }`.
+
+### `POST /api/v1/admin/index-payload-hashes`
+Starts an incremental background worker that downloads unindexed active JPEG/PNG assets from Immich and records their metadata-stripped `IMAGE_PAYLOAD` SHA-1 aliases.
+- Optional JSON body: `{ "concurrency": 1 | 2 | 4 }` (default `1` for low NAS load, clamped to `1..=8`). Empty body is accepted.
+- Already-indexed assets and unparseable/disguised files (`IMAGE_PAYLOAD_SKIP`) are skipped on subsequent runs.
+
+### `POST /api/v1/admin/stop-payload-index`
+Requests a cooperative stop of the running payload indexer. In-flight files finish cleanly; written index entries are preserved so the next run resumes incrementally.
+
+### `GET /api/v1/admin/payload-index-status`
+Returns `{ running, total_candidates, processed, indexed, skipped, failed, last_started_at, last_finished_at, message, concurrency, cancelled }`.
+
+### `GET /api/v1/admin/retention?limit=48&offset=0`
+Returns paginated assets currently in `ARCHIVED_RETENTION` (`{ total, items }`).
+
+### `POST /api/v1/admin/retention/restore`
+Request: `{ "asset_ids": ["uuid-..."] }`. Unarchives the specified assets in Immich (restoring back to timeline), removes them from the retention album, and transitions their coordinator status back to `ACTIVE`.
 
 ---
 
@@ -31,6 +53,8 @@ Request:
   "device_name": "Pixel 9 Pro"
 }
 ```
+`platform` is one of `"android"`, `"harmonyos"`, `"ios"`.
+
 Response:
 ```json
 {
@@ -91,7 +115,15 @@ Response:
   "pull_summary": {
     "missing_count": 42,
     "missing_total_bytes": 318291000,
-    "storage_sufficient": true
+    "storage_sufficient": true,
+    "albums": [
+      {
+        "album_name": "Camera",
+        "missing_count": 30,
+        "missing_bytes": 240000000,
+        "cover_asset_id": "uuid-..."
+      }
+    ]
   },
   "restored_from_retention_count": 0
 }
@@ -105,35 +137,45 @@ Response:
 Transitions confirmed deleted assets to `ARCHIVED_RETENTION` in coordinator SQLite, updates Immich (`visibility: "archive"` on modern Immich or `isArchived: true` on legacy versions), and adds them to the configured retention album.
 
 ### Step C — `POST /api/v1/sync/check-hashes`
-Phone hashes `need_hash_local_ids` in batches (recommended 500/batch) using streaming SHA-1 (256KB buffer) and checks deduplication:
-1. Checks coordinator `hash_aliases` (covers both `RAW` and `EXIF_PATCHED` hashes to prevent re-upload loops).
-2. Checks Immich `POST /api/assets/bulk-upload-check` for remaining hashes.
+Phone hashes `need_hash_local_ids` in batches (recommended 200–500/batch). For JPEG/PNG images, clients also compute the optional metadata-stripped `payload_sha1` (skipping JPEG `APP0..APP15`/`COM` segments and PNG `eXIf`/`tEXt`/`iTXt`/`zTXt`/`tIME`/`pHYs` chunks).
+1. Checks coordinator `hash_aliases` (`RAW`, `EXIF_PATCHED`, and `IMAGE_PAYLOAD`).
+2. Checks Immich `POST /api/assets/bulk-upload-check` for remaining raw hashes.
 3. Automatically creates `device_assets` (`origin = LINKED`) for already-existing assets.
-4. Returns `missing_local_ids` that must be uploaded.
+4. Returns `{ linked, missing_local_ids }`.
 
 ### Step D — `POST /api/v1/sync/upload` (`multipart/form-data`)
 Fields:
 - `device_id` (text)
 - `local_id` (text)
 - `original_filename` (text)
-- `file_size` (text, integer)
 - `taken_at` (text, Unix seconds from local gallery)
 - `modified_at` (text, Unix seconds)
 - `media_type` (text, `"IMAGE"` or `"VIDEO"`)
+- `album_name` (text, optional; adds asset to matching Immich album)
 - `file` (binary file stream)
 
-Server streams upload to a temp file while computing SHA-1, runs `exifnorm` to compute `canonical_taken_at` & `exif_status`, forwards to Immich `POST /api/assets`, and records `assets` + `hash_aliases` + `device_assets`.
+Server streams upload to a temp file while computing SHA-1, checks both raw SHA-1 and `payload_sha1` aliases for dedup, runs `exifnorm` to compute `canonical_taken_at` & `exif_status`, forwards to Immich `POST /api/assets`, and records `assets` + `hash_aliases` (including `IMAGE_PAYLOAD`) + `device_assets`.
 
 ### Step E — `GET /api/v1/sync/pull-batch`
-Query params: `device_id`, `limit` (default 200, max 1000), optional override `cursor_taken_at` & `cursor_asset_id`.
-Returns missing `ACTIVE` assets strictly ordered by `(canonical_taken_at ASC, immich_asset_id ASC)` for deterministic serial gallery insertion.
+Query params:
+- `device_id` (required)
+- `limit` (default `200`, max `1000`)
+- `cursor_taken_at` & `cursor_asset_id` (optional pagination cursor)
+- `albums_json` (optional JSON array of album names / `null` for unassigned)
+- `order` (`"ASC"` default for pull writes, `"DESC"` for newest-first preview browsing)
 
-### Step F — `GET /api/v1/sync/download/{asset_id}`
-Streams original file from Immich `GET /api/assets/{id}/original`.
-Optional query param `?patch_exif=true`: when the asset is a JPEG with `exif_status == MISSING_EXIF`, losslessly injects an APP1/EXIF header containing `DateTimeOriginal` + `OffsetTimeOriginal` without re-encoding pixels.
+Returns missing `ACTIVE` assets strictly ordered by `(canonical_taken_at, immich_asset_id)`.
 
-### Step G — `POST /api/v1/sync/ack-pulled`
-After writing a batch strictly in ascending order into the native gallery, phone acknowledges each created `local_id` and its `local_sha1` (critical if `patch_exif=true` modified the file hash!) and advances the device's `last_pull_taken_at` / `last_pull_asset_id` cursor.
+### Step F — `GET /api/v1/sync/download/{asset_id}` & `GET /api/v1/sync/thumbnail/{asset_id}`
+- `download/{asset_id}` streams the original file from Immich `GET /api/assets/{id}/original`.
+  Optional `?patch_exif=true`: when the asset is a JPEG or PNG with `exif_status == MISSING_EXIF`, losslessly injects EXIF `DateTimeOriginal` + `OffsetTimeOriginal` without re-encoding pixels (indicated by response header `X-Exif-Patched: true`).
+- `thumbnail/{asset_id}?size=thumbnail|preview` proxies Immich thumbnails with private 24h caching for preview grids & lightboxes.
 
-### Step H — `POST /api/v1/sync/ack-cleaned`
+### Step G — `GET /api/v1/sync/device-timestamps?device_id=...`
+Returns `{ items }` mapping a device's `PRESENT` local assets to their authoritative `canonical_taken_at`, used by the client timestamp-repair tool.
+
+### Step H — `POST /api/v1/sync/ack-pulled`
+After writing a batch strictly in ascending order into the native gallery, phone acknowledges each created `local_id` and its `local_sha1` (critical if `patch_exif=true` or HEIC rescue modified the file hash) and advances the device's `last_pull_taken_at` / `last_pull_asset_id` cursor.
+
+### Step I — `POST /api/v1/sync/ack-cleaned`
 Phone confirms removal of `pending_local_cleanup` local files (assets already moved to retention by another device).

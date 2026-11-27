@@ -1972,3 +1972,106 @@ async fn test_payload_indexer_concurrency_and_graceful_stop() {
     assert_eq!(done.total_candidates, 0);
     assert_eq!(done.concurrency, 1);
 }
+
+#[tokio::test]
+async fn test_payload_indexer_duplicate_collision_and_skip_marker() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(2, 2, 0)));
+    let bare_jpeg = vec![
+        0xFF, 0xD8,
+        0xFF, 0xDB, 0x00, 0x04, 0x00, 0x01,
+        0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02, 0x55, 0x66, 0x77,
+        0xFF, 0xD9,
+    ];
+    let exif_jpeg = coordinator::exifnorm::inject_jpeg_exif_lossless(&bare_jpeg, 1732360000, 28800)
+        .expect("inject EXIF");
+    let expected_payload = coordinator::exifnorm::compute_image_payload_sha1(&bare_jpeg).unwrap();
+    let disguised_heic = b"0000ftypheicfakebytes".to_vec();
+
+    {
+        let mut st = mock_state.lock().unwrap();
+        for (id, name, bytes) in [
+            ("dup-a", "IMG_A.jpg", bare_jpeg.clone()),
+            ("dup-b", "IMG_B.jpg", exif_jpeg.clone()),
+            ("fake-jpg", "FAKE.jpg", disguised_heic),
+        ] {
+            st.assets.insert(
+                id.to_string(),
+                MockImmichAsset {
+                    id: id.to_string(),
+                    sha1_hex: hex::encode(Sha1::digest(&bytes)),
+                    bytes,
+                    filename: name.to_string(),
+                    mime_type: "image/jpeg".to_string(),
+                    created_at_rfc3339: "2025-06-01T10:00:00Z".to_string(),
+                    visibility: "timeline".to_string(),
+                    is_archived: false,
+                    is_trashed: false,
+                },
+            );
+        }
+    }
+
+    let immich_url = start_mock_immich(mock_state.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(immich_url, &tmp);
+
+    let (st, _) = send_json(&app, "POST", "/api/v1/admin/bootstrap-immich", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Run 1: indexes both duplicates (same payload_sha1) + marks disguised file skipped.
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/index-payload-hashes",
+        json!({ "concurrency": 2 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let run1 = wait_payload_index_idle(&app).await;
+    assert_eq!(run1.indexed, 2);
+    assert_eq!(run1.skipped, 1);
+    assert_eq!(run1.failed, 0);
+
+    // Run 2: MUST have 0 remaining candidates (no ping-pong between dup-a & dup-b, no re-download of fake-jpg!)
+    let (st, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/index-payload-hashes",
+        json!({ "concurrency": 1 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let run2: PayloadIndexStatus = serde_json::from_value(val).unwrap();
+    assert!(!run2.running);
+    assert_eq!(run2.total_candidates, 0);
+
+    let (st, ov_val) = send_json(&app, "GET", "/api/v1/admin/overview", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ov_val["stats"]["indexable_image_count"], 3);
+    assert_eq!(ov_val["stats"]["payload_indexed_count"], 3);
+
+    // Now delete whichever duplicate held the primary slot in Immich & prune via bootstrap:
+    // lookup_active_or_archived_by_payload_sha1 must STILL resolve to the surviving duplicate!
+    let primary = engine
+        .store
+        .lookup_active_or_archived_by_payload_sha1(&expected_payload)
+        .unwrap()
+        .expect("primary payload hit")
+        .0;
+    let survivor = if primary == "dup-a" { "dup-b" } else { "dup-a" };
+    mock_state.lock().unwrap().assets.remove(&primary);
+    // Advance at least 1s so updated_at < sync_ts triggers ghost pruning cleanly
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (st, boot_val) = send_json(&app, "POST", "/api/v1/admin/bootstrap-immich", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(boot_val["pruned_count"], 1);
+
+    let hit_after = engine
+        .store
+        .lookup_active_or_archived_by_payload_sha1(&expected_payload)
+        .unwrap()
+        .expect("surviving duplicate should still resolve");
+    assert_eq!(hit_after.0, survivor);
+    assert_eq!(hit_after.1, GlobalStatus::Active);
+}
+

@@ -330,9 +330,10 @@ private fun ImmichMeshSyncApp(
                     CoordinatorApi(settings.serverUrl, settings.syncToken, settings.maxNetworkConcurrency)
                         .bootstrapImmich()
                 }
+                val prunedPart = if (b.prunedCount > 0) " / 清理幽灵 ${b.prunedCount}" else ""
                 appendLog(
                     "✅ 历史库导入完成：处理 ${b.importedOrUpdated} 项" +
-                        "（活跃 ${b.activeCount} / 归档留存 ${b.archivedCount}），可点「扫描预览」查看待拉取清单"
+                        "（活跃 ${b.activeCount} / 归档留存 ${b.archivedCount}$prunedPart），可点「扫描预览」查看待拉取清单"
                 )
                 syncPlan = null
             } catch (t: Throwable) {

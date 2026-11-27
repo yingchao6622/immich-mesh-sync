@@ -315,17 +315,23 @@ impl Store {
         if clean.is_empty() {
             return Ok(None);
         }
-        let key = format!("payload:{clean}");
+        let base_key = format!("payload:{clean}");
+        // Secondary slots for duplicate assets with the same pixel payload use `payload:<hex>#<id>`.
+        // '#' (ASCII 35) .. '$' (ASCII 36) lets SQLite use a B-tree range scan on the PRIMARY KEY.
+        let range_lo = format!("{base_key}#");
+        let range_hi = format!("{base_key}$");
         let row = conn
             .query_row(
                 r#"
                 SELECT a.immich_asset_id, a.global_status
                 FROM hash_aliases h
                 JOIN assets a ON a.immich_asset_id = h.immich_asset_id
-                WHERE h.sha1 = ?1
+                WHERE (h.sha1 = ?1 OR (h.sha1 >= ?2 AND h.sha1 < ?3))
                   AND a.global_status != 'DELETED_PERMANENT'
+                ORDER BY CASE WHEN a.global_status = 'ACTIVE' THEN 0 ELSE 1 END
+                LIMIT 1
                 "#,
-                params![key],
+                params![base_key, range_lo, range_hi],
                 |r| {
                     let status_str: String = r.get(1)?;
                     Ok((r.get(0)?, GlobalStatus::from_db(&status_str)))
@@ -348,17 +354,37 @@ impl Store {
             return Ok(());
         }
         if kind == HashAliasKind::ImagePayload {
-            let key = if norm.starts_with("payload:") {
+            let base_key = if norm.starts_with("payload:") {
                 norm
             } else {
                 format!("payload:{norm}")
             };
+            let existing: Option<(String, String)> = conn
+                .query_row(
+                    r#"
+                    SELECT h.immich_asset_id, a.global_status
+                    FROM hash_aliases h
+                    JOIN assets a ON a.immich_asset_id = h.immich_asset_id
+                    WHERE h.sha1 = ?1
+                    "#,
+                    params![base_key],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+
+            let slot_key = match existing {
+                None => base_key,
+                Some((ref eid, _)) if eid == immich_asset_id => base_key,
+                Some((_, ref gs)) if gs == "DELETED_PERMANENT" => base_key,
+                Some(_) => format!("{base_key}#{immich_asset_id}"),
+            };
+
             conn.execute(
                 r#"
                 INSERT OR REPLACE INTO hash_aliases (sha1, immich_asset_id, kind, created_at)
                 VALUES (?1, ?2, ?3, ?4)
                 "#,
-                params![key, immich_asset_id, kind.as_str(), now],
+                params![slot_key, immich_asset_id, kind.as_str(), now],
             )?;
         } else {
             conn.execute(
@@ -369,6 +395,21 @@ impl Store {
                 params![norm, immich_asset_id, kind.as_str(), now],
             )?;
         }
+        Ok(())
+    }
+
+    /// Marks an asset whose filename/MIME looked like JPEG/PNG but whose bytes could not yield
+    /// a payload hash (e.g. a HEIC disguised with `.jpg`) so incremental index runs skip it.
+    pub fn mark_payload_skipped(&self, immich_asset_id: &str, now: i64) -> AppResult<()> {
+        let conn = self.lock()?;
+        let key = format!("payload_skip:{immich_asset_id}");
+        conn.execute(
+            r#"
+            INSERT OR REPLACE INTO hash_aliases (sha1, immich_asset_id, kind, created_at)
+            VALUES (?1, ?2, 'IMAGE_PAYLOAD_SKIP', ?3)
+            "#,
+            params![key, immich_asset_id, now],
+        )?;
         Ok(())
     }
 
@@ -863,7 +904,7 @@ impl Store {
               AND NOT EXISTS (
                   SELECT 1 FROM hash_aliases ha
                   WHERE ha.immich_asset_id = a.immich_asset_id
-                    AND ha.kind = 'IMAGE_PAYLOAD'
+                    AND ha.kind IN ('IMAGE_PAYLOAD', 'IMAGE_PAYLOAD_SKIP')
               )
             ORDER BY a.canonical_taken_at DESC
             "#,
@@ -911,8 +952,15 @@ impl Store {
             SELECT COUNT(DISTINCT ha.immich_asset_id)
             FROM hash_aliases ha
             JOIN assets a ON a.immich_asset_id = ha.immich_asset_id
-            WHERE ha.kind = 'IMAGE_PAYLOAD'
+            WHERE ha.kind IN ('IMAGE_PAYLOAD', 'IMAGE_PAYLOAD_SKIP')
               AND a.global_status = 'ACTIVE'
+              AND a.media_type = 'IMAGE'
+              AND (
+                  LOWER(a.mime_type) IN ('image/jpeg', 'image/jpg', 'image/png')
+                  OR LOWER(a.original_filename) LIKE '%.jpg'
+                  OR LOWER(a.original_filename) LIKE '%.jpeg'
+                  OR LOWER(a.original_filename) LIKE '%.png'
+              )
             "#,
             [],
             |r| r.get(0),

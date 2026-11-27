@@ -254,6 +254,71 @@ struct CloudAlbumCard {
 }
 
 @Component
+struct LocalAlbumCard {
+  coverItem: LocalMediaItem | null = null;
+  gallery: GalleryRepository | null = null;
+  @Prop title: string = '';
+  @Prop subtitle: string = '';
+  @Prop selected: boolean = true;
+
+  onToggleSelect: () => void = () => {};
+  onOpenAlbum: () => void = () => {};
+
+  build() {
+    Column() {
+      Stack({ alignContent: Alignment.TopEnd }) {
+        LocalThumbTile({
+          item: this.coverItem,
+          gallery: this.gallery,
+          cornerRadius: 12
+        })
+          .width('100%')
+          .height(120)
+
+        Row() {
+          Text(this.selected ? '✓' : '')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(Color.White)
+        }
+        .width(26)
+        .height(26)
+        .margin({ top: 8, right: 8 })
+        .borderRadius(13)
+        .backgroundColor(this.selected ? '#2563EB' : '#66000000')
+        .border({ width: 1.5, color: Color.White })
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => this.onToggleSelect())
+      }
+      .width('100%')
+      .height(120)
+
+      Column({ space: 2 }) {
+        Text(this.title)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#0F172A')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.subtitle)
+          .fontSize(12)
+          .fontColor('#64748B')
+      }
+      .width('100%')
+      .padding({ left: 8, right: 8, top: 8, bottom: 10 })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .backgroundColor(Color.White)
+    .borderRadius(14)
+    .clip(true)
+    .opacity(this.selected ? 1.0 : 0.55)
+    .onClick(() => this.onOpenAlbum())
+  }
+}
+
+@Component
 export struct PreviewTab {
   @Link plan: SyncPlan | null;
   @Link settings: SyncSettings;
@@ -306,13 +371,23 @@ export struct PreviewTab {
   }
 
   private isAlbumSelected(albumName: string | null): boolean {
+    if (!this.options.enablePull) {
+      return false;
+    }
     const selected: Set<string> = this.getEffectiveSelectedKeys();
     return selected.has(albumKeyOf(albumName));
   }
 
   private toggleCloudAlbumSelection(albumName: string | null): void {
-    const selected: Set<string> = this.getEffectiveSelectedKeys();
     const key: string = albumKeyOf(albumName);
+    const nextOpt: SyncOptions = this.options.clone();
+    if (!this.options.enablePull) {
+      nextOpt.enablePull = true;
+      nextOpt.selectedPullAlbumKeys = [key];
+      this.onOptionsChange(nextOpt);
+      return;
+    }
+    const selected: Set<string> = this.getEffectiveSelectedKeys();
     if (selected.has(key)) {
       selected.delete(key);
     } else {
@@ -320,7 +395,6 @@ export struct PreviewTab {
     }
     const nextList: string[] = [];
     selected.forEach((k: string) => nextList.push(k));
-    const nextOpt: SyncOptions = this.options.clone();
     nextOpt.selectedPullAlbumKeys = nextList;
     if (nextList.length > 0) {
       nextOpt.enablePull = true;
@@ -370,8 +444,15 @@ export struct PreviewTab {
   }
 
   private toggleUploadAlbumSelection(albumName: string | null): void {
-    const selected: Set<string> = this.getEffectiveSelectedUploadKeys();
     const key: string = albumKeyOf(albumName);
+    const nextOpt: SyncOptions = this.options.clone();
+    if (!this.options.enableUpload) {
+      nextOpt.enableUpload = true;
+      nextOpt.selectedUploadAlbumKeys = [key];
+      this.onOptionsChange(nextOpt);
+      return;
+    }
+    const selected: Set<string> = this.getEffectiveSelectedUploadKeys();
     if (selected.has(key)) {
       selected.delete(key);
     } else {
@@ -379,7 +460,6 @@ export struct PreviewTab {
     }
     const nextList: string[] = [];
     selected.forEach((k: string) => nextList.push(k));
-    const nextOpt: SyncOptions = this.options.clone();
     nextOpt.selectedUploadAlbumKeys = nextList;
     if (nextList.length > 0) {
       nextOpt.enableUpload = true;
@@ -784,6 +864,16 @@ export struct PreviewTab {
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
+
+        DirectionChip({
+          label: this.isUploadAlbumSelected(this.openedLocalAlbum?.albumName || null) ? '已勾选' : '未勾选',
+          active: this.isUploadAlbumSelected(this.openedLocalAlbum?.albumName || null),
+          onToggle: () => {
+            if (this.openedLocalAlbum !== null) {
+              this.toggleUploadAlbumSelection(this.openedLocalAlbum.albumName);
+            }
+          }
+        })
       }
       .width('100%')
       .padding({ left: 12, right: 16, top: 10, bottom: 10 })
@@ -889,7 +979,7 @@ export struct PreviewTab {
       return '';
     }
     const uploadText: string = this.options.enableUpload
-      ? `待上传 ${this.plan.uploadCandidates.length} 项`
+      ? `待上传 ${this.selectedUploadItemCount()} 项`
       : '上传已关闭';
     const delCount: number = this.plan.manifest.deleted_candidates.length;
     if (delCount <= 0) {
@@ -1121,57 +1211,17 @@ export struct PreviewTab {
                   Grid() {
                     ForEach(this.plan.uploadAlbums, (album: LocalAlbumSummary) => {
                       GridItem() {
-                        Column() {
-                          Stack({ alignContent: Alignment.TopEnd }) {
-                            LocalThumbTile({
-                              item: album.coverItem,
-                              gallery: this.gallery,
-                              cornerRadius: 12
-                            })
-                              .width('100%')
-                              .height(120)
-
-                            Row() {
-                              Text(this.isUploadAlbumSelected(album.albumName) ? '✓' : '')
-                                .fontSize(14)
-                                .fontWeight(FontWeight.Bold)
-                                .fontColor(Color.White)
-                            }
-                            .width(26)
-                            .height(26)
-                            .borderRadius(13)
-                            .justifyContent(FlexAlign.Center)
-                            .backgroundColor(this.isUploadAlbumSelected(album.albumName) ? '#2563EB' : '#66000000')
-                            .border({ width: 1.5, color: Color.White })
-                            .margin({ top: 8, right: 8 })
-                            .onClick(() => this.toggleUploadAlbumSelection(album.albumName))
-                          }
-                          .width('100%')
-                          .height(120)
-
-                          Column({ space: 2 }) {
-                            Text(resolveDisplayAlbumName(album.albumName, '本机图库'))
-                              .fontSize(14)
-                              .fontWeight(FontWeight.Medium)
-                              .fontColor('#0F172A')
-                              .maxLines(1)
-                              .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            Text(`${album.count} 项 · ${formatBytes(album.totalBytes)}`)
-                              .fontSize(12)
-                              .fontColor('#64748B')
-                          }
-                          .width('100%')
-                          .padding({ left: 8, right: 8, top: 8, bottom: 10 })
-                          .alignItems(HorizontalAlign.Start)
-                        }
-                        .width('100%')
-                        .backgroundColor(Color.White)
-                        .borderRadius(14)
-                        .clip(true)
-                        .opacity(this.isUploadAlbumSelected(album.albumName) ? 1.0 : 0.55)
-                        .onClick(() => this.openLocalAlbum(album))
+                        LocalAlbumCard({
+                          coverItem: album.coverItem,
+                          gallery: this.gallery,
+                          title: resolveDisplayAlbumName(album.albumName, '本机图库'),
+                          subtitle: `${album.count} 项 · ${formatBytes(album.totalBytes)}`,
+                          selected: this.isUploadAlbumSelected(album.albumName),
+                          onToggleSelect: () => this.toggleUploadAlbumSelection(album.albumName),
+                          onOpenAlbum: () => this.openLocalAlbum(album)
+                        })
                       }
-                    }, (album: LocalAlbumSummary) => `local_${albumKeyOf(album.albumName)}_${this.isUploadAlbumSelected(album.albumName) ? '1' : '0'}`)
+                    }, (album: LocalAlbumSummary) => `local_${albumKeyOf(album.albumName)}`)
                   }
                   .columnsTemplate('1fr 1fr')
                   .columnsGap(10)

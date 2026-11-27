@@ -89,7 +89,7 @@ function computeRawAndPayloadSha1Worker(uri: string, includePayload: boolean): s
     const mdRaw: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
     const hexChars: string = '0123456789abcdef';
 
-    const wantPayload: boolean = includePayload && fileSize >= 4 && fileSize <= 60 * 1024 * 1024;
+    const wantPayload: boolean = includePayload && fileSize >= 4 && fileSize <= 40 * 1024 * 1024;
     let payloadHex: string = '';
 
     if (wantPayload) {
@@ -108,7 +108,9 @@ function computeRawAndPayloadSha1Worker(uri: string, includePayload: boolean): s
         off += take;
       }
       const data: Uint8Array = off === fileSize ? bytes : bytes.subarray(0, off);
-      mdRaw.updateSync({ data: data });
+      if (data.length > 0) {
+        mdRaw.updateSync({ data: data });
+      }
 
       // Metadata-stripped payload SHA-1 (byte-identical to Rust server compute_image_payload_sha1)
       if (data.length >= 4 && data[0] === 0xff && data[1] === 0xd8) {
@@ -146,7 +148,9 @@ function computeRawAndPayloadSha1Worker(uri: string, includePayload: boolean): s
               end = data.length;
             }
             mdPay.updateSync({ data: new Uint8Array([0xff, 0xda]) });
-            mdPay.updateSync({ data: data.subarray(pos, end) });
+            if (end > pos) {
+              mdPay.updateSync({ data: data.subarray(pos, end) });
+            }
             hashedAny = true;
             break;
           }
