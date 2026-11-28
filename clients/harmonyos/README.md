@@ -44,9 +44,9 @@ Following Huawei's official [Obtaining Command Line Tools](https://developer.hua
      ```
 3. Create a Fine-grained GitHub PAT with **only `Contents: Read-only`** access to your private CLT repo, then configure in this repo's **Settings → Secrets and variables → Actions**:
    - **Variables**:
-     - `HARMONY_SDK_REPO` = `<your-username>/harmonyos-clt-private`
      - `HARMONY_SDK_TAG` = `v26.0.0` *(matching the Release tag you created)*
    - **Secrets**:
+     - `HARMONY_SDK_REPO` = `<your-username>/harmonyos-clt-private` *(kept secret so private repo name never appears in public CI logs)*
      - `HARMONY_SDK_TOKEN` = the read-only PAT
 
 ### Step 2 — Local Signing & Real-Device Installation

@@ -24,22 +24,20 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sdk_ready: ${{ steps.check.outputs.ready }}
-      sdk_repo: ${{ vars.HARMONY_SDK_REPO }}
       sdk_tag: ${{ vars.HARMONY_SDK_TAG }}
     steps:
-      - name: Check HARMONY_SDK_REPO and HARMONY_SDK_TAG variables
+      - name: Check HARMONY_SDK_REPO and HARMONY_SDK_TAG configuration
         id: check
         env:
-          SDK_REPO: ${{ vars.HARMONY_SDK_REPO }}
+          SDK_REPO: ${{ secrets.HARMONY_SDK_REPO || vars.HARMONY_SDK_REPO }}
           SDK_TAG: ${{ vars.HARMONY_SDK_TAG }}
         run: |
           if [ -n "$SDK_REPO" ] && [ -n "$SDK_TAG" ]; then
-            echo "::add-mask::$SDK_REPO"
             echo "ready=true" >> "$GITHUB_OUTPUT"
             echo "HarmonyOS Command Line Tools configured: ${SDK_TAG}"
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::HARMONY_SDK_REPO / HARMONY_SDK_TAG variables not set yet. Skipping HAP build. See clients/harmonyos/README.md."
+            echo "::notice::HARMONY_SDK_REPO / HARMONY_SDK_TAG not set yet. Skipping HAP build. See clients/harmonyos/README.md."
           fi
 
   build-harmonyos:
@@ -75,11 +73,10 @@ jobs:
         if: steps.clt-cache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ secrets.HARMONY_SDK_TOKEN || secrets.GITHUB_TOKEN }}
-          SDK_REPO: ${{ needs.check-config.outputs.sdk_repo }}
+          SDK_REPO: ${{ secrets.HARMONY_SDK_REPO || vars.HARMONY_SDK_REPO }}
           SDK_TAG: ${{ needs.check-config.outputs.sdk_tag }}
         run: |
           set -euo pipefail
-          echo "::add-mask::$SDK_REPO"
           DL_DIR="${RUNNER_TEMP}/clt-dl"
           mkdir -p "$DL_DIR" "$HOME/harmonyos-clt"
           gh release download "$SDK_TAG" -R "$SDK_REPO" -D "$DL_DIR"
