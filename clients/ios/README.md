@@ -18,7 +18,7 @@ Native **iOS 16+** client built with pure **Swift + SwiftUI + PhotoKit + CryptoK
 ## Installation
 
 ### Option A — Sideload Prebuilt IPA from GitHub Actions / Releases (No Mac Required)
-GitHub Actions ([`.github/workflows/ios-build.yml`](../../.github/workflows/ios-build.yml)) automatically builds `immich-mesh-sync-ios-unsigned.ipa` on `macos-15`.
+GitHub Actions ([`.github/workflows/ios-build.yml`](../../.github/workflows/ios-build.yml)) automatically builds `immich-mesh-sync-ios-unsigned.ipa` on Apple Silicon `macos-26` (Xcode 26).
 
 Install on your iPhone / iPad using any standard signing tool:
 - **AltStore / SideStore**: Open `immich-mesh-sync-ios-unsigned.ipa` in AltStore/SideStore to sign with your free Apple ID.
@@ -26,7 +26,7 @@ Install on your iPhone / iPad using any standard signing tool:
 - **TrollStore / Developer Certificate**: Install directly or re-sign with your Apple Developer certificate.
 
 ### Option B — Build Locally with Xcode
-Requires macOS with Xcode 16+ and [XcodeGen](https://github.com/yonaskolb/XcodeGen):
+Requires macOS with Xcode 16+ (or Xcode 26) and [XcodeGen](https://github.com/yonaskolb/XcodeGen):
 
 ```bash
 cd clients/ios

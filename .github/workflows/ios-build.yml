@@ -20,8 +20,8 @@ permissions:
 
 jobs:
   build-ios:
-    name: Build iOS IPA (Xcode 16)
-    runs-on: macos-15
+    name: Build iOS IPA (Xcode 26)
+    runs-on: macos-26
     timeout-minutes: 25
 
     steps:

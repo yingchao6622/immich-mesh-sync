@@ -22,7 +22,7 @@
 - [x] **多架构容器自动构建**：GitHub Actions 自动发布 `linux/amd64` + `linux/arm64` 镜像至 GHCR。
 
 ### M2 — Android 原生客户端 (`clients/android/`, `v0.6.0` – `v0.10`)
-- [x] **Material You 4 标签界面**：同步 / 预览 / 日志 / 设置，支持暂停、继续、安全中止与并发参数调节，升级至 AGP 9.5 + Gradle 9.6 + Kotlin 2.4 + compileSdk 37.2 / targetSdk 36 + Compose BOM 2026.11 + OkHttp 5.5。
+- [x] **Material You 4 标签界面**：同步 / 预览 / 日志 / 设置，支持暂停、继续、安全中止与并发参数调节，升级至 AGP 9.5 + Gradle 9.9 + Kotlin 2.4 + compileSdk 37.2 / targetSdk 36 + Compose BOM 2026.11 + OkHttp 5.5。
 - [x] **双通道并发同步 + 去 EXIF 纯图像流查重**：本地并发 SHA-1 + `payload_sha1` 去重、流式大文件上传、严格拍摄时间升序流水线拉取与完整性防坏图校验。
 - [x] **智能相册路由、一键云端相册对账与精准时间保留**：相机相册落盘 `DCIM/<Album>`、社交/截图相册落盘 `Pictures/<Album>`；支持按需「同步云端相册」无损移动已拉取文件至最新云端相册；接入所有文件访问权限精准保留 `mtime` 与 `DATE_TAKEN`，附带一键时间戳校准工具。
 - [x] **Android 原生 Motion Photo 1.0 合成**：拉取云端实况照片时自动嵌入 `GCamera:MotionPhoto="1"` + `Container:Directory` XMP 元数据并追加无损重封装 MP4 尾流，命名 `*_MP.jpg`，系统相册与 Google Photos 原生播放动态效果。
@@ -42,7 +42,7 @@
 ## ⏸️ 暂搁置 / Paused
 
 ### M3b — iOS 原生客户端 (`clients/ios/`)
-- [x] **纯 Swift + SwiftUI + `PhotoKit` 原生初版**与 **`macos-15` Xcode 16 自动打包 IPA 流水线**（已编译通过）。
+- [x] **纯 Swift + SwiftUI + `PhotoKit` 原生初版**与 **`macos-26` Xcode 26 自动打包 IPA 流水线**（已编译通过）。
 - [ ] **后续推进（暂搁置）**：待接入 iPhone 真机自签（Sideloadly / SideStore / 个人证书）时，补齐 `v0.8`–`v0.10` 新增特性（`payload_sha1` 去 EXIF 查重、跨设备待清理本机副本 UI、云端相册一键对账、`PHLivePhoto` 双向实况照片互通）并完成真机实测。
 
 ---

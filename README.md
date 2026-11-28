@@ -1,6 +1,7 @@
 # immich-mesh-sync
 
 [![Release](https://img.shields.io/github/v/release/yingchao6622/immich-mesh-sync?color=2563eb)](https://github.com/yingchao6622/immich-mesh-sync/releases)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Docker Multi-Arch](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/docker-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/docker-build.yml)
 [![Android APK](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/android-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/android-build.yml)
 [![HarmonyOS HAP](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/harmonyos-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/harmonyos-build.yml)
@@ -201,4 +202,10 @@ cargo clippy --all-targets
 - [EXIF 与拍摄时间规范化策略 (`docs/exif-strategy.md`)](docs/exif-strategy.md)
 - [Android 客户端说明 (`clients/android/README.md`)](clients/android/README.md)
 - [HarmonyOS 5/6/7 客户端说明 (`clients/harmonyos/README.md`)](clients/harmonyos/README.md)
-- [iOS 客户端规划 (`clients/ios/README.md`)](clients/ios/README.md)
+- [iOS 客户端说明 (`clients/ios/README.md`)](clients/ios/README.md)
+
+---
+
+## 开源协议
+
+本项目与上游 Immich 保持一致，基于 [**GNU Affero General Public License v3.0 (AGPL-3.0)**](LICENSE) 开源发布。
