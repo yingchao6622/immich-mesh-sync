@@ -43,32 +43,36 @@
 
 ### M3b — iOS 原生客户端 (`clients/ios/`)
 - [x] **纯 Swift + SwiftUI + `PhotoKit` 原生初版**与 **`macos-15` Xcode 16 自动打包 IPA 流水线**（已编译通过）。
-- [ ] **后续推进（暂搁置）**：待需要接入 iPhone 真机自签（Sideloadly / SideStore+私有 Anisette / 个人证书）时再继续真机实测与 Live Photo 适配。
+- [ ] **后续推进（暂搁置）**：待接入 iPhone 真机自签（Sideloadly / SideStore / 个人证书）时，补齐 `v0.8`–`v0.10` 新增特性（`payload_sha1` 去 EXIF 查重、跨设备待清理本机副本 UI、云端相册一键对账、`PHLivePhoto` 双向实况照片互通）并完成真机实测。
 
 ---
 
-## 🔜 近期规划 / Near-Term (`v0.10.x`+)
+## 🔜 近期规划：跨端细节补齐 / Cross-Platform Polish (`v0.10.x`+)
 
 - [ ] **HarmonyOS 正式 ACL Release 签名证书切换**（华为 AGC 审核中）
-  - 待华为 AGC `READ_IMAGEVIDEO` / `WRITE_IMAGEVIDEO` 正式 Release 权限审批通过后，由短期调试 Profile 平滑切换为长期 Release 签名。
-- [x] **跨端动态照片（Live Photo / Moving Photo / Motion Photo）配对与互转**（已在 `v0.10.0` 完成服务端纯 Rust ISOBMFF 重封装 + 鸿蒙双向 Moving Photo + Android Motion Photo 1.0 拉取）
-- [x] **显式 `Option<i32>` 时区语义增强**（已在 `v0.10.0` 全链路落地，区分未携带时区 `None` 与显式零时区 `Some(0)`）
-- [ ] **Android Motion Photo 上传拆解（可选）**
-  - 当前 Android 端已支持拉取合成 Motion Photo 1.0；未来若需将安卓原生 `*_MP.jpg` 反向拆解上传为 Immich Live Photo 伴生资产，可按需补齐（目前上传完整 `*_MP.jpg` 时 Immich 原生已可自动识别内嵌 MP4）。
+  - 待华为 AGC `READ_IMAGEVIDEO` / `WRITE_IMAGEVIDEO` 正式 Release 权限审批通过后，本地自签由调试 Profile 平滑切换为长期 Release 签名。
+- [ ] **非 H.264/HEVC 罕见编码实况视频可选转码兜底（低优按需）**
+  - 当前纯 Rust `isobmff` 零转码重封装已覆盖 99%+ iOS / 鸿蒙实况照片且不增大镜像体积；仅当实测遇到非标编码伴生视频无法播放时，提供可选 `ffmpeg` / 局域网伴侣转码兜底。
+- [ ] **Android 定制相机私有动态照片尾流拆解上传（按需）**
+  - 拉取侧已支持合成标准 Motion Photo 1.0（`*_MP.jpg`），上传标准 XMP 动态照片时 Immich 服务端可直接自动解包；若遇到部分国产定制 ROM 私有尾流格式 Immich 无法识别，可在客户端上传前主动拆出尾部 MP4 走 `live_photo_video` 双部件关联上传。
+- [ ] **HarmonyOS 存量无 EXIF 已入库旧图时间修复辅助（按需）**
+  - 鸿蒙 `PhotoAccessHelper` 沙箱禁止直接修改已有资产文件 `mtime`，图库时间线以 EXIF `DateTimeOriginal` 为准（新拉取资产已自动补齐）；针对早期无 EXIF 入库旧图，可按需提供「生成带 EXIF 副本 + 用户确认移入系统回收站」的一键修复辅助。
 
 ---
 
-## 🚀 中期规划 / Mid-Term（日常无感化，低优先级）
+## 🚀 中期规划：日常体验进阶 / Seamless Daily UX
 
-- [ ] **增量媒体库变更监听（告别每次全量扫描）**
-  - 接入 Android `MediaStore` Generation 与 HarmonyOS `PhotoAccessHelper` 变更监听，将 5 万～10 万张图库的日常扫描缩短至毫秒级。
-- [ ] **充电 + Wi-Fi 后台定时自动同步**
-  - 基于 Android `WorkManager` 与 HarmonyOS `BackgroundTasksKit` 提供可选的无感后台增量同步。
+- [ ] **增量媒体库变更监听（毫秒级秒扫）**
+  - 接入 Android `MediaStore.getGeneration` 与 HarmonyOS `PhotoAccessHelper` 变更通知并持久化本地元数据快照，在无变更或少量新拍照片时跳过全盘分页遍历，将 5 万～10 万张图库的日常扫描压缩至毫秒级。
+- [ ] **充电 + 指定局域网 Wi-Fi 后台定时自动同步**
+  - 基于 Android `WorkManager` 与 HarmonyOS `WorkScheduler` 提供可选的「插电且连接家庭 Wi-Fi 时每日自动增量同步」。
+- [ ] **Android 前台服务（`ForegroundService` `dataSync`）长时保活对齐**
+  - 对齐鸿蒙端 `BackgroundKeepAlive`，为 Android 端首次数万张大图库后台拉取增加带实时进度通知栏的 `dataSync` 前台服务，防止切后台被系统省电策略回收。
 
 ---
 
 ## 🌐 长期愿景 / Long-Term (`v1.0+`)
 
-- [ ] **多用户与多 Immich 图库隔离**
+- [ ] **多用户与多 Immich 图库隔离**（单协调器容器映射多家庭成员独立 Immich API Key）
 - [ ] **局域网 P2P 网格加速（可选）**
 - [ ] **跨端自动化回归测试矩阵**
