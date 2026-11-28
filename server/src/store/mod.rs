@@ -1041,12 +1041,18 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
+        let live_photo_pair_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM assets WHERE global_status = 'ACTIVE' AND live_photo_video_id IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
         Ok(crate::models::AdminAssetStats {
             active_count,
             archived_retention_count,
             deleted_permanent_count,
             indexable_image_count,
             payload_indexed_count,
+            live_photo_pair_count,
         })
     }
 

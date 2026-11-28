@@ -1,5 +1,11 @@
 # immich-mesh-sync
 
+[![Release](https://img.shields.io/github/v/release/yingchao6622/immich-mesh-sync?color=2563eb)](https://github.com/yingchao6622/immich-mesh-sync/releases)
+[![Docker Multi-Arch](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/docker-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/docker-build.yml)
+[![Android APK](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/android-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/android-build.yml)
+[![HarmonyOS HAP](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/harmonyos-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/harmonyos-build.yml)
+[![iOS IPA](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/ios-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/ios-build.yml)
+
 **中文 | [English](README.en.md) | [Roadmap 路线图](ROADMAP.md)**
 
 基于已有 **Immich** 服务端构建的跨平台（**Android / HarmonyOS 5·6·7 / iOS**）全量镜像相册同步系统，面向 **10 万+ 照片与视频资产**设计。

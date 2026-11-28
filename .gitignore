@@ -17,6 +17,7 @@ data/
 
 # Android
 clients/android/.gradle/
+clients/android/.kotlin/
 clients/android/local.properties
 clients/android/build/
 clients/android/app/build/
@@ -25,7 +26,11 @@ clients/android/app/build/
 
 # iOS
 clients/ios/.build/
-clients/ios/*.xcodeproj/xcuserdata/
+clients/ios/build/
+clients/ios/*.xcodeproj/
+
+# CI / Release staging
+dist/
 
 # HarmonyOS
 clients/harmonyos/.hvigor/

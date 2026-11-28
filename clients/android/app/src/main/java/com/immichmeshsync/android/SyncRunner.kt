@@ -558,7 +558,7 @@ class SyncRunner(
 
                 val targetMissingCount: Long
                 val targetMissingBytes: Long
-                if (useAlbumFilter && selectedSet != null) {
+                if (useAlbumFilter) {
                     val matched = plan.manifest.pullSummary.albums.filter { it.albumName in selectedSet }
                     targetMissingCount = matched.sumOf { it.missingCount }
                     targetMissingBytes = matched.sumOf { it.missingBytes }
@@ -568,7 +568,7 @@ class SyncRunner(
                 }
 
                 val storageOk = plan.availableStorageBytes >= targetMissingBytes
-                if (useAlbumFilter && selectedSet != null && selectedSet.isEmpty()) {
+                if (useAlbumFilter && selectedSet.isEmpty()) {
                     onLog("⏭️ 未勾选任何云端相册，跳过拉取阶段")
                 } else if (!storageOk) {
                     onLog(
@@ -577,7 +577,7 @@ class SyncRunner(
                     )
                 } else {
                     val pullTotal = targetMissingCount.toInt().coerceAtLeast(0)
-                    val selectedList = if (useAlbumFilter) selectedSet?.toList() else null
+                    val selectedList = if (useAlbumFilter) selectedSet.toList() else null
                     val filterDesc = if (selectedList != null) "，已选 ${selectedList.size} 个相册" else ""
                     val mtimeMode = if (gallery.hasAllFilesAccess()) {
                         "直写模式：精准保留文件原修改时间"

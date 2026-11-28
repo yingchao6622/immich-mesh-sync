@@ -265,7 +265,7 @@ class CoordinatorApi(
     fun healthCheck(): HealthResponse {
         val httpReq = authBuilder("$base/api/v1/health").get().build()
         client.newCall(httpReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             check(resp.isSuccessful) { "healthCheck failed (${resp.code}): $text" }
             return json.decodeFromString(text)
         }
@@ -275,7 +275,7 @@ class CoordinatorApi(
         val body = "{}".toRequestBody(jsonMediaType)
         val httpReq = authBuilder("$base/api/v1/admin/bootstrap-immich").post(body).build()
         client.newCall(httpReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             check(resp.isSuccessful) { "bootstrapImmich failed (${resp.code}): $text" }
             return json.decodeFromString(text)
         }
@@ -285,7 +285,7 @@ class CoordinatorApi(
         val body = json.encodeToString(req).toRequestBody(jsonMediaType)
         val httpReq = authBuilder("$base/api/v1/devices/register").post(body).build()
         client.newCall(httpReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             check(resp.isSuccessful) { "registerDevice failed (${resp.code}): $text" }
             return json.decodeFromString(text)
         }
@@ -302,7 +302,7 @@ class CoordinatorApi(
             .post(gzBody)
             .build()
         client.newCall(httpReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             check(resp.isSuccessful) { "manifest failed (${resp.code}): $text" }
             return json.decodeFromString(text)
         }
@@ -313,7 +313,7 @@ class CoordinatorApi(
             .toRequestBody(jsonMediaType)
         val httpReq = authBuilder("$base/api/v1/sync/confirm-deletes").post(body).build()
         client.newCall(httpReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             check(resp.isSuccessful) { "confirmDeletes failed (${resp.code}): $text" }
             return json.decodeFromString(text)
         }
@@ -324,7 +324,7 @@ class CoordinatorApi(
             .toRequestBody(jsonMediaType)
         val httpReq = authBuilder("$base/api/v1/sync/check-hashes").post(body).build()
         client.newCall(httpReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             check(resp.isSuccessful) { "checkHashes failed (${resp.code}): $text" }
             return json.decodeFromString(text)
         }
@@ -373,7 +373,7 @@ class CoordinatorApi(
 
         val httpReq = authBuilder("$base/api/v1/sync/upload").post(multipart).build()
         client.newCall(httpReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             check(resp.isSuccessful) { "upload failed (${resp.code}): $text" }
             return json.decodeFromString(text)
         }
@@ -407,7 +407,7 @@ class CoordinatorApi(
         }
         val httpReq = authBuilder(sb.toString()).get().build()
         client.newCall(httpReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             check(resp.isSuccessful) { "pullBatch failed (${resp.code}): $text" }
             return json.decodeFromString(text)
         }
@@ -420,7 +420,7 @@ class CoordinatorApi(
         val httpReq = authBuilder(url).get().build()
         client.newCall(httpReq).execute().use { resp ->
             if (!resp.isSuccessful) return null
-            return resp.body?.bytes()
+            return resp.body.bytes()
         }
     }
 
@@ -443,7 +443,7 @@ class CoordinatorApi(
             client.newCall(httpReq).execute().use { resp ->
                 check(resp.isSuccessful) { "download $assetId failed (${resp.code})" }
                 val patched = resp.header("x-exif-patched").equals("true", ignoreCase = true)
-                val body = resp.body ?: error("empty download body")
+                val body = resp.body
                 val expectedLen = body.contentLength()
                 val digest = MessageDigest.getInstance("SHA-1")
                 var bytesWritten = 0L
@@ -518,7 +518,7 @@ class CoordinatorApi(
         return runCatching {
             client.newCall(httpReq).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
-                val bytes = resp.body?.bytes() ?: return@use null
+                val bytes = resp.body.bytes()
                 if (bytes.size >= 4 && (bytes[0].toInt() and 0xFF) == 0xFF && (bytes[1].toInt() and 0xFF) == 0xD8) {
                     bytes
                 } else {
@@ -542,7 +542,7 @@ class CoordinatorApi(
         return try {
             client.newCall(httpReq).execute().use { resp ->
                 if (!resp.isSuccessful) return false
-                val body = resp.body ?: return false
+                val body = resp.body
                 var written = 0L
                 body.byteStream().use { input ->
                     FileOutputStream(targetFile).use { out ->
@@ -574,7 +574,7 @@ class CoordinatorApi(
         val body = json.encodeToString(req).toRequestBody(jsonMediaType)
         val httpReq = authBuilder("$base/api/v1/sync/ack-pulled").post(body).build()
         client.newCall(httpReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             check(resp.isSuccessful) { "ackPulled failed (${resp.code}): $text" }
             return json.decodeFromString(text)
         }
@@ -585,7 +585,7 @@ class CoordinatorApi(
             .toRequestBody(jsonMediaType)
         val httpReq = authBuilder("$base/api/v1/sync/ack-cleaned").post(payload).build()
         client.newCall(httpReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             check(resp.isSuccessful) { "ackCleaned failed (${resp.code}): $text" }
             return Regex("\"cleaned\"\\s*:\\s*(\\d+)").find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         }
@@ -595,7 +595,7 @@ class CoordinatorApi(
         val encodedId = java.net.URLEncoder.encode(deviceId, "UTF-8")
         val httpReq = authBuilder("$base/api/v1/sync/device-timestamps?device_id=$encodedId").get().build()
         client.newCall(httpReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             check(resp.isSuccessful) { "getDeviceTimestamps failed (${resp.code}): $text" }
             return json.decodeFromString(text)
         }

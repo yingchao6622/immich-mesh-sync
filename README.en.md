@@ -1,5 +1,11 @@
 # immich-mesh-sync
 
+[![Release](https://img.shields.io/github/v/release/yingchao6622/immich-mesh-sync?color=2563eb)](https://github.com/yingchao6622/immich-mesh-sync/releases)
+[![Docker Multi-Arch](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/docker-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/docker-build.yml)
+[![Android APK](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/android-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/android-build.yml)
+[![HarmonyOS HAP](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/harmonyos-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/harmonyos-build.yml)
+[![iOS IPA](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/ios-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/ios-build.yml)
+
 **[中文](README.md) | English | [Roadmap](ROADMAP.md)**
 
 Cross-platform (**Android / HarmonyOS 5·6·7 / iOS**) full-mirror photo & video sync system designed for **100k+ media assets**, built on top of an existing **Immich** server.
@@ -13,7 +19,7 @@ Cross-platform (**Android / HarmonyOS 5·6·7 / iOS**) full-mirror photo & video
   - [1. Configure environment variables](#1-configure-environment-variables)
   - [2. Run with Docker Compose (recommended, amd64 & arm64)](#2-run-with-docker-compose-recommended-amd64--arm64)
   - [3. Run locally with Cargo](#3-run-locally-with-cargo)
-  - [4. Health check & bootstrap existing Immich library](#4-health-check--bootstrap-existing-immich-library)
+  - [4. Web Admin Dashboard & bootstrapping existing Immich library](#4-web-admin-dashboard--bootstrapping-existing-immich-library)
   - [5. Run the Android client](#5-run-the-android-client)
   - [6. Run the HarmonyOS 5/6/7 client](#6-run-the-harmonyos-567-client)
 - [Environment Variables](#environment-variables)
@@ -30,10 +36,11 @@ Cross-platform (**Android / HarmonyOS 5·6·7 / iOS**) full-mirror photo & video
   - Supports Gzip-compressed manifests up to 64 MB and completes **100k-asset manifest diffs in under 1 second**.
   - **Non-Destructive Retention + Deletion Circuit Breaker**: Local deletions on a phone never hard-delete originals; assets are archived into a dedicated Immich retention album (default `本地已删-待复核`). Exceeding the safety threshold (`> 50` items or `> 5%`, or an empty manifest) forces explicit user confirmation. Unarchiving in Immich Web UI automatically restores assets back to `ACTIVE`.
   - **Immich Version Auto-Adaptation**: Automatically detects server version — fully tested against Immich v1 / v2 / v3.4+.
-  - **Canonical Capture Time & Magic-Byte Lossless EXIF Injection**: Resolves `canonical_taken_at` from valid EXIF, filename timestamps, and 8-hour video UTC-shift calibration; sniffs real file magic bytes to inject lossless JPEG `APP1` / PNG `eXIf` headers (`?patch_exif=true`) while preserving original timezone offsets, paired with `hash_aliases` double-hash tracking to prevent re-upload loops.
+  - **Canonical Capture Time & Magic-Byte Lossless EXIF Injection**: Resolves `canonical_taken_at` from valid EXIF, filename timestamps, and 8-hour video UTC-shift calibration; sniffs real file magic bytes to inject lossless JPEG `APP1` / PNG `eXIf` headers (`?patch_exif=true`) while preserving explicit timezone offsets (`Option<i32>`), paired with `hash_aliases` double-hash & metadata-stripped `payload_sha1` tracking to prevent re-upload loops.
   - **Strictly Ordered Ascending Pulls**: Pulls missing `ACTIVE` assets ordered by `(canonical_taken_at ASC, immich_asset_id ASC)` for consistent gallery timelines across devices, automatically catching older backdated uploads and restored assets.
+  - **End-to-End Live / Motion / Moving Photo Interop (Pure-Rust ISOBMFF Remuxer)**: Filters companion `.mov`/`.mp4` streams out of standalone pulls, losslessly remuxes Apple QuickTime `.mov` into faststart ISO `mp42` `.mp4` in zero-dependency pure Rust (zero Docker image size bloat), and synthesizes native **HarmonyOS Moving Photos (`PhotoSubtype.MOVING_PHOTO`, bidirectional upload + pull)** and **Android Motion Photos 1.0 (`*_MP.jpg` XMP `Container:Directory`)**.
   - **Constant-Memory Streaming**: Streams uploads and downloads end-to-end to handle multi-GB 4K videos safely.
-- **Native Clients (`clients/`)**: Both Android (Jetpack Compose) and Pure HarmonyOS 5/6/7 (ArkTS + ArkUI + `rcp` Keep-Alive + `TaskPool`) ship with 4-tab visual previews, selective album sync, and real-device verification.
+- **Native Clients (`clients/`)**: Android (Jetpack Compose + AGP 9 / compileSdk 37.2) and Pure HarmonyOS 5/6/7 (ArkTS + ArkUI + `rcp` Keep-Alive + `TaskPool` + `dataTransfer` background keep-alive) ship with 4-tab visual previews, per-album upload/pull toggles, one-tap cloud album reconciliation, and real-device verification.
 
 ---
 
@@ -64,16 +71,17 @@ immich-mesh-sync/
 │   ├── Cargo.toml
 │   ├── Dockerfile
 │   ├── src/
-│   │   ├── api/              # HTTP routes, Bearer auth, Gzip decompression, streaming I/O
+│   │   ├── api/              # HTTP routes, Bearer auth, Gzip decompression, streaming & live-video endpoints
 │   │   ├── exifnorm/         # EXIF parsing, filename timestamps, 8h video fix, lossless JPEG/PNG EXIF patch
 │   │   ├── immich/           # Immich REST client with v1/v2/v3 version adaptation
+│   │   ├── isobmff/          # Zero-dep pure-Rust QuickTime .mov → faststart ISO .mp4 remuxer
 │   │   ├── store/            # SQLite WAL persistence & schema.sql
 │   │   └── syncengine/       # 100k diff, circuit breaker, hash dedup, pull & retention reconciliation
 │   └── tests/                # Mock-Immich E2E integration & 100k performance tests
 └── clients/
     ├── android/              # Android native client (M2)
     ├── harmonyos/            # Pure HarmonyOS 5/6/7 native client (M3a)
-    └── ios/                  # iOS native client plan (M3b)
+    └── ios/                  # iOS native client (M3b)
 ```
 
 ---

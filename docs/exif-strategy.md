@@ -1,13 +1,16 @@
-# EXIF & Timestamp Normalization Strategy
+# EXIF, Timezone & Deduplication Strategy
 
-## 1. Single Source of Truth (`canonical_taken_at`)
+## 1. Single Source of Truth (`canonical_taken_at` & `explicit_tz_offset_seconds`)
 
-Every asset stored in the Coordinator gets a normalized `(canonical_taken_at, tz_offset_seconds, exif_status)`:
+Every asset stored in the Coordinator resolves normalized capture metadata `(canonical_taken_at, tz_offset_seconds, explicit_tz_offset_seconds, exif_status)`:
 
-1. **Image EXIF** (`DateTimeOriginal` + `OffsetTimeOriginal` via `kamadak-exif`):
+1. **Image EXIF** (`DateTimeOriginal` + `OffsetTimeOriginal` / `OffsetTimeDigitized` / `OffsetTime` via `kamadak-exif`):
    - Validated against plausible range (`1990-01-01` .. `now + 48h`).
-   - If present and valid → `exif_status = OK`.
-2. **Filename timestamp extraction** (when EXIF is absent — e.g. screenshots, WeChat exports):
+   - Explicit timezone semantics (`Option<i32>`):
+     - `Some(offset_sec)` when an explicit EXIF/ISO timezone tag is present — including `Some(0)` for genuine `UTC+00:00` (`Z` / `+00:00`) travel photos.
+     - `None` when no timezone offset tag was embedded in the file (falls back to `DEFAULT_TZ_OFFSET_SECONDS`, e.g. `28800` for `UTC+08:00`, or the client's local timezone).
+   - Marks `exif_status = OK`.
+2. **Filename timestamp extraction** (when EXIF is absent — e.g. screenshots, WeChat/QQ exports):
    - Matches `YYYYMMDD_HHMMSS` / `YYYY-MM-DD-HH-MM-SS` / Unix ms (`wx_camera_1732360000000`, `mmexport1732360000000`).
    - Marks `exif_status = MISSING_EXIF`.
 3. **Video 8-hour UTC shift detection**:
@@ -16,11 +19,17 @@ Every asset stored in the Coordinator gets a normalized `(canonical_taken_at, tz
 4. **Fallback**:
    - Uses source device gallery `taken_at` (or `modified_at`), marking `exif_status = MISSING_EXIF` for images.
 
-## 2. Layered Write-Back Strategy by Platform
+## 2. Magic-Byte Sniffing & Layered Write-Back Strategy
 
-- **Camera originals with valid EXIF (`OK`)**: Zero byte modification across all 3 platforms; write via native gallery APIs + ascending serial order.
-- **iOS (`PhotoKit`)**: Always zero byte modification; `PHAssetCreationRequest.creationDate = Date(timeIntervalSince1970: canonicalTakenAt)` handles screenshots, PNGs, HEICs, and videos accurately.
-- **Android (`MediaStore`) & HarmonyOS 7 (`PhotoAccessHelper`)**:
-  - Default: native API `DATE_TAKEN` + `DATE_MODIFIED` + file `mtime`.
-  - On-demand (`?patch_exif=true`): for `MISSING_EXIF` JPEGs, coordinator losslessly inserts a standard APP1/EXIF segment (`DateTimeOriginal`, `DateTimeDigitized`, `OffsetTimeOriginal`) directly after JPEG SOI (`FF D8`) without touching image scan data.
-  - Anti-loop guarantee: phone submits the post-write `local_sha1` in `/api/v1/sync/ack-pulled`, which the coordinator stores in `hash_aliases(kind = 'EXIF_PATCHED')` so modified hashes are never treated as new photos.
+- **Camera originals with valid EXIF (`OK`)**: Zero byte modification across all platforms; written via native gallery APIs in strict ascending `(canonical_taken_at ASC, immich_asset_id ASC)` order.
+- **iOS (`PhotoKit`)**: Zero byte modification on pull (`PHAssetCreationRequest.creationDate = Date(timeIntervalSince1970: canonicalTakenAt)`), plus lossless `CGImageDestinationCopyImageSource` EXIF patching when enabled.
+- **Android (`MediaStore`) & HarmonyOS 5/6/7 (`PhotoAccessHelper`)**:
+  - Native API `DATE_TAKEN` + `DATE_MODIFIED` + exact filesystem `mtime` (when Android All Files Access is granted).
+  - **Magic-byte lossless EXIF injection (`?patch_exif=true`)**: Sniffs actual file header bytes (handling disguised extensions like JPEG saved as `.png`) and losslessly injects:
+    - **JPEG**: Standard `APP1` EXIF segment (`DateTimeOriginal`, `DateTimeDigitized`, `OffsetTimeOriginal`) right after SOI (`FF D8`) without re-encoding scan data.
+    - **PNG**: Standard `eXIf` chunk (with valid IEEE CRC-32) right after `IHDR` without touching `IDAT` compressed pixel data.
+
+## 3. Dual-Layer Anti-Loop Hash Aliases (`hash_aliases`)
+
+1. **`EXIF_PATCHED` / `MOTION_PHOTO` / `HEIC_COMPAT` post-pull aliases**: Clients submit the final written `local_sha1` in `/api/v1/sync/ack-pulled`, which the Coordinator records in `hash_aliases` so patched JPEGs/PNGs, synthesized `*_MP.jpg` Motion Photos, or rescued HEIC→JPGs are never re-uploaded as new photos.
+2. **`IMAGE_PAYLOAD` metadata-stripped deduplication (`payload_sha1`)**: Both the Coordinator background indexer and Android/HarmonyOS clients compute a deterministic SHA-1 over pure image scan/chunk payloads (skipping JPEG `APP0–APP15`/`COM` and PNG `eXIf`/`tEXt`/`iTXt`/`zTXt`/`tIME`/`pHYs`), automatically linking legacy EXIF-stripped phone copies to EXIF-intact cloud originals without duplicate uploads.

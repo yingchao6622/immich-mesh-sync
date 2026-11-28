@@ -861,7 +861,7 @@ class GalleryRepository(private val context: Context) {
                 else -> return prepared
             }
 
-            val srcJpeg = baseJpegFile ?: return prepared
+            val srcJpeg = baseJpegFile
             val jpegBytes = srcJpeg.readBytes()
             val mp4Len = liveMp4File.length()
             val motionFile = File(prepared.file.parentFile, "${item.immichAssetId}_motion.jpg")

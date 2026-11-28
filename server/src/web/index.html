@@ -212,7 +212,7 @@
       <div class="kpi">
         <div class="kpi-label">活跃云端资产（ACTIVE）</div>
         <div id="kpiActive" class="kpi-value">-</div>
-        <div class="kpi-sub">跨设备全量镜像事实源</div>
+        <div id="kpiActiveSub" class="kpi-sub">跨设备全量镜像事实源</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">留存待复核（ARCHIVED）</div>
@@ -506,6 +506,9 @@
 
       const s = data.stats;
       $("kpiActive").textContent = s.active_count.toLocaleString();
+      $("kpiActiveSub").textContent = s.live_photo_pair_count > 0
+        ? `含 ${s.live_photo_pair_count.toLocaleString()} 组实况照片 · 跨设备镜像事实源`
+        : "跨设备全量镜像事实源";
       $("kpiRetention").textContent = s.archived_retention_count.toLocaleString();
       $("kpiRetentionAlbum").textContent = `留存相册：${data.retention_album_name}`;
       $("kpiDeleted").textContent = s.deleted_permanent_count.toLocaleString();

@@ -4,23 +4,24 @@ Native **HarmonyOS 5 / 6 / 7（纯血鸿蒙）** Stage Model client built with p
 
 ## Features
 
-- **4-Tab Native ArkUI Interface** (aligned with Android `v0.6.2+`):
-  - **同步 (Sync)**: Permission check banner, live progress bar + throughput speed, Uploaded / Linked / Pulled / Archived counters, Pause / Resume / Safe Stop controls, Coordinator health check & Immich cloud index bootstrap.
-  - **预览 (Visual Preview)**: 100% read-only dry-run scan → 2-column visual album cover cards (cloud pull albums + local upload albums), per-album checkboxes, 3-column infinite-scrolling thumbnail grids (`order=DESC`), full-screen high-res lightbox, and selective sync CTA.
-  - **日志 (Logs)**: Timestamped live sync event console.
-  - **设置 (Settings)**: Coordinator URL, Sync Token, Device Name, concurrency sliders, lossless JPEG/PNG EXIF injection toggle (`?patch_exif=true`), keep-screen-on toggle, and album sync options.
-- **Native `@kit.MediaLibraryKit` (`PhotoAccessHelper`) Integration**:
-  - Scans all local photos & videos with explicit `PhotoKeys` projection and maps user albums (`AlbumType.USER`) so uploads preserve album names.
-  - Computes streaming 256 KB chunk SHA-1 via `@kit.CryptoArchitectureKit` (`cryptoFramework.createMd('SHA1')`) with O(1) memory.
-  - Streams uploads (`http.MultiFormData` via `filePath`) and downloads (`requestInStream`) with strict `Content-Length`, SHA-1, and JPEG/PNG framing verification.
-  - Writes pulled assets strictly in ascending shooting-time order via `MediaAssetChangeRequest.createAssetRequest` and links them into matching HarmonyOS user albums via `MediaAlbumChangeRequest.addAssets`.
-  - Enforces the coordinator's deletion circuit breaker with an explicit confirmation dialog before archiving deletions into Immich's retention album.
+- **4-Tab Native ArkUI Interface** (`v0.10.0` full parity):
+  - **同步 (Sync)**: Permission check banner, live progress bar + throughput speed, Uploaded / Linked / Pulled / Archived counters, Pause / Resume / Safe Stop controls, Coordinator health check, Immich cloud index bootstrap, and one-tap **Sync Cloud Albums** (`reconcileCloudAlbums`).
+  - **预览 (Visual Preview)**: 100% read-only dry-run scan → 2-column visual album cover cards (cloud pull albums + local upload albums with per-album checkboxes), **「本机已删 · 待留存」** preview, **「云端已删 · 待清理本机副本」** safe cross-device trash confirmation (`MediaAssetChangeRequest.deleteAssets`), 3-column infinite-scrolling thumbnail grids (`order=DESC`), and full-screen high-res lightbox.
+  - **日志 (Logs)**: Timestamped live sync event console with per-batch telemetry.
+  - **设置 (Settings)**: Coordinator URL, Sync Token, Device Name, concurrency sliders, lossless JPEG/PNG EXIF injection toggle (`?patch_exif=true`), HDR/special HEIC compatibility toggle, keep-screen-on toggle, and album sync options.
+- **Native HarmonyOS SDK Kits Integration**:
+  - Scans `USER` + `SOURCE` (API 23+/26+) albums via `@kit.MediaLibraryKit` (`PhotoAccessHelper`) and computes parallel `raw_sha1` + metadata-stripped JPEG/PNG `payload_sha1` via `@kit.ArkTS` `TaskPool` + `@kit.CryptoArchitectureKit`.
+  - High-throughput HTTP/1.1 Keep-Alive connection pooling via `@kit.RemoteCommunicationKit` (`rcp`) with strict `Content-Length`, SHA-1, magic-byte format sniffing, and JPEG/PNG framing verification.
+  - **Bidirectional Native Moving Photo (`PhotoSubtype.MOVING_PHOTO`)**: Pulls iOS/HarmonyOS Live Photos with coordinator-remuxed faststart MP4s into native HarmonyOS Moving Photos (with safe still-photo fallback), and exports local Moving Photo video streams via `MediaAssetManager.requestMovingPhoto` on upload to preserve `livePhotoVideoId` in Immich.
+  - **Continuous Background Keep-Alive (`BackgroundKeepAlive.ets`)**: Uses `@kit.BackgroundTasksKit` (`dataTransfer`) + throttled `@kit.NotificationKit` live progress notifications so large syncs continue smoothly when minimized.
+  - **Apple Special HEIC Rescue**: Native PixelMap decode probe preserves normal camera SDR/HDR HEIC originals while rescuing undecodable iOS HEICs via full-resolution server Q95 JPG transcoding (`?heic_compat=jpg`) with exact EXIF & timezone preservation.
 
 ## Required Permissions & AGC ACL
 
 Declared in [`entry/src/main/module.json5`](entry/src/main/module.json5):
 
 - `ohos.permission.INTERNET`, `ohos.permission.GET_NETWORK_INFO`
+- `ohos.permission.KEEP_BACKGROUND_RUNNING` *(continuous `dataTransfer` background sync keep-alive)*
 - `ohos.permission.READ_IMAGEVIDEO` *(ACL restricted — enable in AGC Debug/Release Profile)*
 - `ohos.permission.WRITE_IMAGEVIDEO` *(ACL restricted — enable in AGC Debug/Release Profile)*
 - `ohos.permission.MEDIA_LOCATION` *(optional — preserves original EXIF GPS metadata on upload)*

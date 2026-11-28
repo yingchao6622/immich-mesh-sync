@@ -512,6 +512,8 @@ pub struct AdminAssetStats {
     pub deleted_permanent_count: i64,
     pub indexable_image_count: i64,
     pub payload_indexed_count: i64,
+    #[serde(default)]
+    pub live_photo_pair_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
