@@ -41,9 +41,9 @@ Cross-platform (**Android / HarmonyOS 5·6·7 / iOS**) full-mirror photo & video
 
 | Component | Path | Tech Stack | Status |
 | --- | --- | --- | --- |
-| Coordinator Server (M1) | [`server/`](server/) | Rust 2024 + Axum + SQLite WAL | ✅ Implemented & verified on x86_64 and ARM64 (GHCR multi-arch) |
-| Android Client (M2) | [`clients/android/`](clients/android/) | Kotlin + Jetpack Compose + `MediaStore` + OkHttp | ✅ Implemented & verified on device (signed Release APK CI) |
-| HarmonyOS 5/6/7 Client (M3a) | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` + `rcp` + `TaskPool` | ✅ Implemented & verified on HarmonyOS 7 device (signed HAP CI) |
+| Coordinator Server (M1) | [`server/`](server/) | Rust 2024 + Axum + SQLite WAL + Debian Trixie (`libheif`) | ✅ Implemented & verified on x86_64 and ARM64 (GHCR multi-arch) |
+| Android Client (M2) | [`clients/android/`](clients/android/) | Kotlin 2.4 + AGP 9.5 + Jetpack Compose + `MediaStore` + OkHttp 5 | ✅ Implemented & verified on device (signed Release APK CI) |
+| HarmonyOS 5/6/7 Client (M3a) | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` + `rcp` + `TaskPool` + `BackgroundTasksKit` | ✅ Implemented & verified on device (unsigned Release HAP CI) |
 | iOS Client (M3b) | [`clients/ios/`](clients/ios/) | Swift + SwiftUI + `PhotoKit` + `ImageIO` | 🧪 Full sync flow & GitHub Actions IPA build implemented (ready for device testing) |
 
 ---
@@ -91,9 +91,6 @@ cp .env.example .env
 
 - **Option A (Recommended, zero local compilation)**: GitHub Actions ([`.github/workflows/docker-build.yml`](.github/workflows/docker-build.yml)) automatically builds and pushes multi-arch (`linux/amd64` + `linux/arm64`) images to `ghcr.io/yingchao6622/immich-mesh-sync:latest`:
   ```bash
-  # For private repos, log in to GHCR once (or make the GHCR package public)
-  echo "<YOUR_GITHUB_PAT_WITH_READ_PACKAGES>" | docker login ghcr.io -u yingchao6622 --password-stdin
-
   docker compose pull && docker compose up -d
   ```
 - **Option B (Build locally from source)**:
@@ -152,11 +149,8 @@ curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
 
 ### 6. Run the HarmonyOS 5/6/7 client
 
-- **Option A (Recommended, signed HAP from Releases)**: Download `immich-mesh-sync-harmonyos-signed.hap` from **Releases** (built & signed by [`.github/workflows/harmonyos-build.yml`](.github/workflows/harmonyos-build.yml) using Huawei's official Command Line Tools) and install via `hdc`:
-  ```bash
-  hdc install -r immich-mesh-sync-harmonyos-signed.hap
-  ```
-- **Option B (Self-sign / Development)**: Follow [`clients/harmonyos/README.md`](clients/harmonyos/README.md) to configure your own AGC Profile & GitHub Secrets, or open [`clients/harmonyos`](clients/harmonyos/) in DevEco Studio.
+- **Option A (Unsigned Release HAP + local self-signing)**: Because Huawei AGC provisioning profiles embed developer identity and device UDIDs, public **Releases** publish `immich-mesh-sync-harmonyos-unsigned.hap` (built by [`.github/workflows/harmonyos-build.yml`](.github/workflows/harmonyos-build.yml) using Huawei's official Command Line Tools). Sign it locally with your own AGC `.p12`/`.cer`/`.p7b` and install via `hdc` following [`clients/harmonyos/README.md`](clients/harmonyos/README.md).
+- **Option B (DevEco Studio)**: Open [`clients/harmonyos`](clients/harmonyos/) in DevEco Studio, configure your own `bundleName` & AGC signing profile (with `READ_IMAGEVIDEO` / `WRITE_IMAGEVIDEO` ACL permissions), and run directly on your device.
 
 ---
 

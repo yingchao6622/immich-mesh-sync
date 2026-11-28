@@ -44,7 +44,7 @@
 | --- | --- | --- | --- |
 | 协调服务端（M1） | [`server/`](server/) | Rust 2024 + Axum + SQLite WAL + Debian Trixie (`libheif`) | ✅ 已完成并通过 x86_64 与 ARM64 实测（GHCR 多架构镜像） |
 | Android 客户端（M2） | [`clients/android/`](clients/android/) | Kotlin 2.4 + AGP 9.5 + Jetpack Compose + `MediaStore` + OkHttp 5 | ✅ 已完成并真机实测通过（Release 自动签名 APK） |
-| HarmonyOS 5/6/7 客户端（M3a） | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` + `rcp` + `TaskPool` + `BackgroundTasksKit` | ✅ 已完成并真机实测通过（Release 自动签名 HAP） |
+| HarmonyOS 5/6/7 客户端（M3a） | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` + `rcp` + `TaskPool` + `BackgroundTasksKit` | ✅ 已完成并真机实测通过（Release 自动构建无签名 HAP） |
 | iOS 客户端（M3b） | [`clients/ios/`](clients/ios/) | Swift + SwiftUI + `PhotoKit` + `ImageIO` | 🧪 已实现完整同步链路与 GitHub Actions 自动打包 IPA（待真机实测） |
 
 ---
@@ -93,12 +93,9 @@ cp .env.example .env
 
 - **方式 A（推荐，免编译秒部署）**：GitHub Actions（[`.github/workflows/docker-build.yml`](.github/workflows/docker-build.yml)）会自动构建并推送 `linux/amd64` + `linux/arm64` 多架构镜像到 `ghcr.io/yingchao6622/immich-mesh-sync:latest`：
   ```bash
-  # 私有仓库首次拉取需先登录 GHCR（或在 GitHub Packages 将该镜像设为 Public）
-  echo "<你的 GitHub PAT (含 read:packages)>" | docker login ghcr.io -u yingchao6622 --password-stdin
-
   docker compose pull && docker compose up -d
   ```
-- **方式 B（本机源码编译，无需登录 GHCR）**：
+- **方式 B（本机源码编译，无需拉取镜像）**：
   ```bash
   docker compose up -d --build
   ```
@@ -154,11 +151,8 @@ curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
 
 ### 6. 运行 HarmonyOS 5/6/7 客户端
 
-- **方式 A（推荐，从 Releases 下载签名 HAP）**：从仓库 **Releases** 页面下载 `immich-mesh-sync-harmonyos-signed.hap`（由 [`.github/workflows/harmonyos-build.yml`](.github/workflows/harmonyos-build.yml) 基于华为官方 Command Line Tools 自动编译签名），通过 `hdc` 安装至真机：
-  ```bash
-  hdc install -r immich-mesh-sync-harmonyos-signed.hap
-  ```
-- **方式 B（自签名 / 二次开发）**：参考 [`clients/harmonyos/README.md`](clients/harmonyos/README.md) 配置你自己的 AGC Profile / Secrets 或使用 DevEco Studio 打开 [`clients/harmonyos`](clients/harmonyos/) 编译。
+- **方式 A（下载无签名 Release HAP 本地自签）**：由于华为 AGC 调试/个人证书内嵌开发者身份与真机 UDID，公开 **Releases** 页面提供由官方 Command Line Tools 编译好的无签名版 `immich-mesh-sync-harmonyos-unsigned.hap`。请参考 [`clients/harmonyos/README.md`](clients/harmonyos/README.md) 使用你自己的 AGC `.p12`/`.cer`/`.p7b` 本地签名后通过 `hdc install -r` 安装至真机。
+- **方式 B（DevEco Studio 源码编译）**：使用 DevEco Studio 打开 [`clients/harmonyos`](clients/harmonyos/)，配置你自己的 `bundleName` 与 AGC 签名（勾选 `READ_IMAGEVIDEO` / `WRITE_IMAGEVIDEO` ACL 权限）后直接真机运行。
 
 ---
 

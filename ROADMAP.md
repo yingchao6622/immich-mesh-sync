@@ -35,7 +35,7 @@
 - [x] **高吞吐拉取流水线 + 去 EXIF 图像流查重 + 后台数据传输保活**：`rcp` HTTP/1.1 Keep-Alive 连接池 + `TaskPool` 多核 `raw_sha1` & `payload_sha1` 校验 + `BackgroundTasksKit` (`dataTransfer`) 后台长时保活与节流进度通知 + 一键云端相册对账。
 - [x] **鸿蒙原生动态照片（`PhotoSubtype.MOVING_PHOTO`）双向互通**：拉取 iOS/鸿蒙云端实况照片时合成原生动态照片（含降级静态图兜底）；上传本机动态照片时自动提取伴生视频随原图一并上传并关联至 Immich。
 - [x] **iOS 特殊 HEIC 截图黑屏全分辨率兜底（保留原画 HDR HEIC）**、**魔数级伪装格式 & 缺失 EXIF 修补**、**全量可视化预览（云端/本地逐相册勾选 + 本机已删待留存 + 跨设备待清理本机副本安全移入系统回收站）**。
-- [x] **纯 GitHub Actions 官方 CLT + AGC 自动签名构建**。
+- [x] **纯 GitHub Actions 官方 CLT 自动构建无签名 Release HAP**（因华为 AGC 证书/Profile 内嵌开发者身份与真机 UDID，公开仓库仅发布无签名 HAP 供自签安装）。
 
 ---
 

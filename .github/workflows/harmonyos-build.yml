@@ -34,8 +34,9 @@ jobs:
           SDK_TAG: ${{ vars.HARMONY_SDK_TAG }}
         run: |
           if [ -n "$SDK_REPO" ] && [ -n "$SDK_TAG" ]; then
+            echo "::add-mask::$SDK_REPO"
             echo "ready=true" >> "$GITHUB_OUTPUT"
-            echo "HarmonyOS Command Line Tools configured: ${SDK_REPO}@${SDK_TAG}"
+            echo "HarmonyOS Command Line Tools configured: ${SDK_TAG}"
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
             echo "::notice::HARMONY_SDK_REPO / HARMONY_SDK_TAG variables not set yet. Skipping HAP build. See clients/harmonyos/README.md."
@@ -68,7 +69,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/harmonyos-clt
-          key: harmonyos-clt-linux-${{ needs.check-config.outputs.sdk_repo }}-${{ needs.check-config.outputs.sdk_tag }}
+          key: harmonyos-clt-linux-${{ needs.check-config.outputs.sdk_tag }}
 
       - name: Download & verify official Command Line Tools from private GitHub Release
         if: steps.clt-cache.outputs.cache-hit != 'true'
@@ -78,6 +79,7 @@ jobs:
           SDK_TAG: ${{ needs.check-config.outputs.sdk_tag }}
         run: |
           set -euo pipefail
+          echo "::add-mask::$SDK_REPO"
           DL_DIR="${RUNNER_TEMP}/clt-dl"
           mkdir -p "$DL_DIR" "$HOME/harmonyos-clt"
           gh release download "$SDK_TAG" -R "$SDK_REPO" -D "$DL_DIR"
@@ -95,7 +97,7 @@ jobs:
           elif ls "$DL_DIR"/*.tar.gz >/dev/null 2>&1; then
             ARCHIVE_PATH="$(ls "$DL_DIR"/*.tar.gz | head -n 1)"
           else
-            echo "::error::No .zip, .tar.gz, or split archive found in ${SDK_REPO}@${SDK_TAG}"
+            echo "::error::No .zip, .tar.gz, or split archive found in SDK release ${SDK_TAG}"
             exit 1
           fi
 
@@ -149,15 +151,7 @@ jobs:
           hvigorw assembleHap --mode module -p product=default -p buildMode=release --analyze=normal --parallel --incremental --no-daemon
           ls -la entry/build/default/outputs/default/
 
-      - name: Sign HAP with AGC Secrets (non-PR builds only)
-        if: github.event_name != 'pull_request'
-        env:
-          P12_B64: ${{ secrets.HARMONY_P12_BASE64 }}
-          CER_B64: ${{ secrets.HARMONY_CER_BASE64 }}
-          P7B_B64: ${{ secrets.HARMONY_P7B_BASE64 }}
-          KEYSTORE_PWD: ${{ secrets.HARMONY_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.HARMONY_KEY_ALIAS }}
-          KEY_PWD: ${{ secrets.HARMONY_KEY_PASSWORD }}
+      - name: Package Unsigned Release HAP (privacy-safe for public releases)
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -167,49 +161,6 @@ jobs:
             exit 1
           fi
           cp "$UNSIGNED_HAP" dist/immich-mesh-sync-harmonyos-unsigned.hap
-
-          if [ -n "$P12_B64" ] && [ -n "$CER_B64" ] && [ -n "$P7B_B64" ] && [ -n "$KEYSTORE_PWD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PWD" ]; then
-            SIGN_DIR="${RUNNER_TEMP}/hm_sign"
-            mkdir -p "$SIGN_DIR"
-            printf '%s' "$P12_B64" | base64 -d > "${SIGN_DIR}/release.p12"
-            printf '%s' "$CER_B64" | base64 -d > "${SIGN_DIR}/release.cer"
-            printf '%s' "$P7B_B64" | base64 -d > "${SIGN_DIR}/release.p7b"
-
-            SIGN_JAR="$(find "$COMMANDLINE_TOOL_DIR" -name "hap-sign-tool.jar" | head -n 1)"
-            if [ -z "$SIGN_JAR" ]; then
-              echo "::error::hap-sign-tool.jar not found under $COMMANDLINE_TOOL_DIR"
-              exit 1
-            fi
-            java -jar "$SIGN_JAR" sign-app \
-              -keyAlias "$KEY_ALIAS" \
-              -signAlg SHA256withECDSA \
-              -mode localSign \
-              -appCertFile "${SIGN_DIR}/release.cer" \
-              -profileFile "${SIGN_DIR}/release.p7b" \
-              -inFile dist/immich-mesh-sync-harmonyos-unsigned.hap \
-              -keystoreFile "${SIGN_DIR}/release.p12" \
-              -outFile dist/immich-mesh-sync-harmonyos-signed.hap \
-              -keyPwd "$KEY_PWD" \
-              -keystorePwd "$KEYSTORE_PWD" \
-              -signCode 1
-          else
-            echo "::notice::HarmonyOS AGC signing Secrets not configured yet; publishing unsigned HAP only."
-          fi
-
-      - name: Package Unsigned HAP (PR fallback without Secrets)
-        if: github.event_name == 'pull_request'
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          UNSIGNED_HAP="$(find clients/harmonyos/entry/build/default/outputs/default -maxdepth 2 -name '*unsigned.hap' | head -n 1)"
-          cp "$UNSIGNED_HAP" dist/immich-mesh-sync-harmonyos-unsigned.hap
-
-      - name: Clean up temporary signing materials
-        if: always()
-        run: rm -rf "${RUNNER_TEMP}/hm_sign"
-
-      - name: Generate SHA256 checksums
-        run: |
           (cd dist && sha256sum *.hap > SHA256SUMS-harmonyos.txt)
           ls -lh dist/
 
