@@ -58,6 +58,13 @@ impl Store {
         if !cols.iter().any(|c| c == "album_name") {
             conn.execute("ALTER TABLE assets ADD COLUMN album_name TEXT", [])?;
         }
+        if !cols.iter().any(|c| c == "tz_offset_explicit") {
+            conn.execute("ALTER TABLE assets ADD COLUMN tz_offset_explicit INTEGER", [])?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assets_live_photo_video_id ON assets(live_photo_video_id) WHERE live_photo_video_id IS NOT NULL",
+            [],
+        )?;
         Ok(())
     }
 
@@ -217,10 +224,10 @@ impl Store {
                 r#"
                 INSERT INTO assets (
                     immich_asset_id, raw_sha1, media_type, mime_type, original_filename,
-                    file_size, canonical_taken_at, tz_offset_seconds, exif_status,
+                    file_size, canonical_taken_at, tz_offset_seconds, tz_offset_explicit, exif_status,
                     global_status, live_photo_video_id, album_name, updated_at
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                 ON CONFLICT(immich_asset_id) DO UPDATE SET
                     raw_sha1 = CASE WHEN excluded.raw_sha1 != '' THEN excluded.raw_sha1 ELSE assets.raw_sha1 END,
                     media_type = excluded.media_type,
@@ -228,7 +235,8 @@ impl Store {
                     original_filename = CASE WHEN excluded.original_filename != '' THEN excluded.original_filename ELSE assets.original_filename END,
                     file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE assets.file_size END,
                     canonical_taken_at = excluded.canonical_taken_at,
-                    tz_offset_seconds = excluded.tz_offset_seconds,
+                    tz_offset_seconds = COALESCE(excluded.tz_offset_explicit, assets.tz_offset_explicit, excluded.tz_offset_seconds),
+                    tz_offset_explicit = COALESCE(excluded.tz_offset_explicit, assets.tz_offset_explicit),
                     exif_status = excluded.exif_status,
                     global_status = excluded.global_status,
                     live_photo_video_id = COALESCE(excluded.live_photo_video_id, assets.live_photo_video_id),
@@ -246,6 +254,7 @@ impl Store {
 
             for asset in assets {
                 let sha_lower = asset.raw_sha1.to_lowercase();
+                let fallback_tz = asset.tz_offset_seconds.unwrap_or(28800);
                 stmt_asset.execute(params![
                     asset.immich_asset_id,
                     sha_lower,
@@ -254,6 +263,7 @@ impl Store {
                     asset.original_filename,
                     asset.file_size,
                     asset.canonical_taken_at,
+                    fallback_tz,
                     asset.tz_offset_seconds,
                     asset.exif_status.as_str(),
                     asset.global_status.as_str(),
@@ -296,7 +306,7 @@ impl Store {
             .query_row(
                 r#"
                 SELECT immich_asset_id, raw_sha1, media_type, mime_type, original_filename,
-                       file_size, canonical_taken_at, tz_offset_seconds, exif_status,
+                       file_size, canonical_taken_at, tz_offset_explicit, exif_status,
                        global_status, live_photo_video_id, album_name, updated_at
                 FROM assets WHERE immich_asset_id = ?1
                 "#,
@@ -644,6 +654,12 @@ impl Store {
                     AND da.immich_asset_id = a.immich_asset_id
                     AND da.state = 'PRESENT'
               )
+              AND NOT EXISTS (
+                  SELECT 1 FROM assets lp
+                  WHERE lp.live_photo_video_id = a.immich_asset_id
+                    AND lp.live_photo_video_id IS NOT NULL
+                    AND lp.global_status = 'ACTIVE'
+              )
             "#,
             params![device_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -668,6 +684,12 @@ impl Store {
                       WHERE da.device_id = ?1
                         AND da.immich_asset_id = a.immich_asset_id
                         AND da.state = 'PRESENT'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM assets lp
+                      WHERE lp.live_photo_video_id = a.immich_asset_id
+                        AND lp.live_photo_video_id IS NOT NULL
+                        AND lp.global_status = 'ACTIVE'
                   )
             )
             SELECT album_name,
@@ -699,17 +721,19 @@ impl Store {
         albums_filter: Option<&[Option<String>]>,
         descending: bool,
         limit: usize,
+        default_tz_offset_seconds: i32,
     ) -> AppResult<(Vec<PullAssetItem>, bool)> {
-        if let Some(filter) = albums_filter {
-            if filter.is_empty() {
-                return Ok((Vec::new(), false));
-            }
+        if let Some(filter) = albums_filter
+            && filter.is_empty()
+        {
+            return Ok((Vec::new(), false));
         }
 
         let conn = self.lock()?;
         let fetch_limit = (limit as i64) + 1;
         let row_mapper = |r: &rusqlite::Row<'_>| {
             let media_type: String = r.get(2)?;
+            let explicit_tz: Option<i32> = r.get(7)?;
             let exif_status: String = r.get(8)?;
             Ok(PullAssetItem {
                 immich_asset_id: r.get(0)?,
@@ -719,9 +743,11 @@ impl Store {
                 original_filename: r.get(4)?,
                 file_size: r.get(5)?,
                 canonical_taken_at: r.get(6)?,
-                tz_offset_seconds: r.get(7)?,
+                tz_offset_seconds: explicit_tz.unwrap_or(default_tz_offset_seconds),
+                explicit_tz_offset_seconds: explicit_tz,
                 exif_status: ExifStatus::from_db(&exif_status),
                 album_name: r.get(9)?,
+                live_photo_video_id: r.get(10)?,
             })
         };
 
@@ -729,7 +755,8 @@ impl Store {
             r#"
             SELECT a.immich_asset_id, a.raw_sha1, a.media_type, a.mime_type,
                    a.original_filename, a.file_size, a.canonical_taken_at,
-                   a.tz_offset_seconds, a.exif_status, a.album_name
+                   a.tz_offset_explicit, a.exif_status, a.album_name,
+                   a.live_photo_video_id
             FROM assets a
             WHERE a.global_status = 'ACTIVE'
               AND NOT EXISTS (
@@ -737,6 +764,12 @@ impl Store {
                   WHERE da.device_id = ?1
                     AND da.immich_asset_id = a.immich_asset_id
                     AND da.state = 'PRESENT'
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM assets lp
+                  WHERE lp.live_photo_video_id = a.immich_asset_id
+                    AND lp.live_photo_video_id IS NOT NULL
+                    AND lp.global_status = 'ACTIVE'
               )
             "#,
         );
@@ -901,7 +934,8 @@ impl Store {
         let mut stmt = conn.prepare(
             r#"
             SELECT da.local_id, da.immich_asset_id, da.local_sha1, da.file_size,
-                   a.canonical_taken_at, a.media_type, a.mime_type, a.original_filename
+                   a.canonical_taken_at, a.media_type, a.mime_type, a.original_filename,
+                   a.album_name
             FROM device_assets da
             JOIN assets a ON a.immich_asset_id = da.immich_asset_id
             WHERE da.device_id = ?1
@@ -922,6 +956,7 @@ impl Store {
                     media_type: MediaType::from_db(&mt),
                     mime_type: r.get(6)?,
                     original_filename: r.get(7)?,
+                    album_name: r.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

@@ -602,6 +602,7 @@ class SyncRunner(
                     val heicRescuedLocal = AtomicInteger(0)
                     val heicRescuedServer = AtomicInteger(0)
                     val extOrExifRepairedCount = AtomicInteger(0)
+                    val motionPhotosAssembled = AtomicInteger(0)
 
                     suspend fun flushAckBuffer() {
                         if (ackBuffer.isEmpty()) return
@@ -640,7 +641,7 @@ class SyncRunner(
                             }
                             if (batch.items.isEmpty()) break
 
-                            // Pipeline: launch all downloads + HEIC/EXIF probes in this batch concurrently,
+                            // Pipeline: launch all downloads + HEIC/EXIF/MotionPhoto prep concurrently,
                             // while awaiting and writing them to MediaStore strictly in ASC index order!
                             coroutineScope {
                                 val deferreds = batch.items.map { asset ->
@@ -648,6 +649,7 @@ class SyncRunner(
                                         dlSem.withPermit {
                                             controller.checkPauseOrCancel()
                                             val tmpFile = File(dlDir, "${asset.immichAssetId}.tmp")
+                                            val liveMp4Tmp = File(dlDir, "${asset.immichAssetId}_live.mp4")
                                             val result = runCatching {
                                                 val dl = withRetry(settings.maxRetries, "下载 ${asset.originalFilename}", onLog) {
                                                     api.downloadToTempFile(
@@ -658,7 +660,7 @@ class SyncRunner(
                                                         onBytesTransferred = { speedTracker.add(it) },
                                                     )
                                                 }
-                                                val prepared = gallery.preparePulledImageIfNeeded(
+                                                var prepared = gallery.preparePulledImageIfNeeded(
                                                     item = asset,
                                                     downloadedFile = dl.file,
                                                     downloadedSha1 = dl.sha1Hex,
@@ -674,7 +676,25 @@ class SyncRunner(
                                                         api.fetchThumbnailBytes(asset.immichAssetId, "preview")
                                                     },
                                                 )
+                                                val liveVidId = asset.livePhotoVideoId?.trim().orEmpty()
+                                                if (!asset.mediaType.equals("VIDEO", ignoreCase = true) && liveVidId.isNotEmpty()) {
+                                                    val lvOk = api.downloadLiveVideoToFile(
+                                                        videoAssetId = liveVidId,
+                                                        targetFile = liveMp4Tmp,
+                                                        onBytesTransferred = { speedTracker.add(it) },
+                                                    )
+                                                    if (lvOk) {
+                                                        prepared = gallery.assembleAndroidMotionPhotoIfApplicable(
+                                                            item = asset,
+                                                            prepared = prepared,
+                                                            liveMp4File = liveMp4Tmp,
+                                                        )
+                                                    }
+                                                    liveMp4Tmp.delete()
+                                                }
                                                 dl to prepared
+                                            }.onFailure {
+                                                liveMp4Tmp.delete()
                                             }
                                             asset to result
                                         }
@@ -715,6 +735,9 @@ class SyncRunner(
                                         if (prepared.extOrExifRepaired) {
                                             extOrExifRepairedCount.incrementAndGet()
                                         }
+                                        if (prepared.motionPhotoAssembled) {
+                                            motionPhotosAssembled.incrementAndGet()
+                                        }
                                         ackBuffer.add(
                                             AckPulledItemDto(
                                                 immichAssetId = asset.immichAssetId,
@@ -741,6 +764,7 @@ class SyncRunner(
                                         onLog("❌ 写入相册失败：${prepared.filename} - ${t.message}")
                                     } finally {
                                         prepared.extraTempFileToDelete?.delete()
+                                        prepared.extraTempFilesToDelete.forEach { it.delete() }
                                         dl.file.delete()
                                     }
                                 }
@@ -762,6 +786,9 @@ class SyncRunner(
                         }
                         if (extOrExifRepairedCount.get() > 0) {
                             onLog("🔧 魔数扩展名 / 缺失 EXIF 拍摄时间修补：${extOrExifRepairedCount.get()} 项")
+                        }
+                        if (motionPhotosAssembled.get() > 0) {
+                            onLog("🎬 实况动态照片（Motion Photo）无损合成：${motionPhotosAssembled.get()} 项")
                         }
                     } finally {
                         flushAckBuffer()
@@ -880,6 +907,94 @@ class SyncRunner(
         _progress.value = SyncProgress(
             runState = SyncRunState.COMPLETED,
             phase = doneMsg,
+            current = total,
+            total = total,
+        )
+    }
+
+    /**
+     * Reconciles cloud Immich album assignments onto already-synced local Android files
+     * by updating MediaStore `RELATIVE_PATH` (preserving `_id` / `local_id` and capture timestamps).
+     */
+    suspend fun reconcileSyncedAlbums(
+        settings: SyncSettings,
+        onLog: (String) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val api = CoordinatorApi(settings.serverUrl, settings.syncToken, maxConcurrency = 8)
+        _progress.value = SyncProgress(
+            runState = SyncRunState.RUNNING,
+            phase = "刷新 Immich 云端相册索引...",
+        )
+        onLog("📁 开始同步云端相册归属（先刷新 Immich 最新相册映射）...")
+        runCatching { api.bootstrapImmich() }.onFailure { err ->
+            onLog("ℹ️ 刷新最新 Immich 索引失败（将使用协调服务现有索引继续）：${err.message}")
+        }
+
+        _progress.value = SyncProgress(
+            runState = SyncRunState.RUNNING,
+            phase = "查询已同步资产的云端相册...",
+        )
+        val resp = api.getDeviceTimestamps(settings.deviceId)
+        val total = resp.items.size
+        if (total == 0) {
+            onLog("ℹ️ 本机暂无已同步资产记录，请先执行一次双向同步")
+            _progress.value = SyncProgress(runState = SyncRunState.COMPLETED, phase = "无需核对相册")
+            return@withContext
+        }
+
+        var checked = 0
+        var moved = 0
+        var unchanged = 0
+        var missing = 0
+        var skipped = 0
+        var noAlbum = 0
+
+        for (item in resp.items) {
+            checked += 1
+            val desiredAlbum = item.albumName?.trim().orEmpty()
+            if (desiredAlbum.isEmpty()) {
+                noAlbum += 1
+            } else {
+                val isVideo = item.mediaType.equals("VIDEO", ignoreCase = true) ||
+                    item.mimeType.startsWith("video/", ignoreCase = true)
+                when (
+                    gallery.reconcileLocalAlbum(
+                        localId = item.localId,
+                        desiredAlbum = desiredAlbum,
+                        isVideo = isVideo,
+                        canonicalTakenAtSec = item.canonicalTakenAt,
+                        defaultAlbumName = settings.defaultUnassignedAlbum,
+                    )
+                ) {
+                    "moved" -> moved += 1
+                    "unchanged" -> unchanged += 1
+                    "missing" -> missing += 1
+                    else -> skipped += 1
+                }
+            }
+            if (checked % 50 == 0 || checked == total) {
+                _progress.value = SyncProgress(
+                    runState = SyncRunState.RUNNING,
+                    phase = "核对云端相册归属（已归类 $moved / 检查 $checked）",
+                    current = checked,
+                    total = total,
+                )
+            }
+        }
+
+        val summary = buildString {
+            append("✅ 云端相册归属核对完成：移动归册 $moved 项 / 已在目标相册 $unchanged 项")
+            if (skipped > 0) append(" / 受系统分区权限跳过 $skipped 项")
+            if (missing > 0) append(" / 本机未找到 $missing 项")
+            if (noAlbum > 0) append(" / 云端未分册 $noAlbum 项")
+        }
+        onLog(summary)
+        if (skipped > 0) {
+            onLog("ℹ️ 提示：受 Android 分区存储限制，非本应用创建的系统相册原图无法跨目录移动（已安全跳过，不影响同步记录）。")
+        }
+        _progress.value = SyncProgress(
+            runState = SyncRunState.COMPLETED,
+            phase = summary,
             current = total,
             total = total,
         )

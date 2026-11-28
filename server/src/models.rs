@@ -180,7 +180,8 @@ pub struct AssetRecord {
     pub original_filename: String,
     pub file_size: i64,
     pub canonical_taken_at: i64,
-    pub tz_offset_seconds: i32,
+    /// Explicit EXIF/Immich timezone offset (`Some(0)` = explicit UTC+00:00, `None` = unknown).
+    pub tz_offset_seconds: Option<i32>,
     pub exif_status: ExifStatus,
     pub global_status: GlobalStatus,
     pub live_photo_video_id: Option<String>,
@@ -356,8 +357,12 @@ pub struct UploadResponse {
     pub raw_sha1: String,
     pub canonical_taken_at: i64,
     pub tz_offset_seconds: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_tz_offset_seconds: Option<i32>,
     pub exif_status: ExifStatus,
     pub duplicate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_photo_video_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -380,9 +385,13 @@ pub struct PullAssetItem {
     pub file_size: i64,
     pub canonical_taken_at: i64,
     pub tz_offset_seconds: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_tz_offset_seconds: Option<i32>,
     pub exif_status: ExifStatus,
     #[serde(default)]
     pub album_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_photo_video_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -445,6 +454,8 @@ pub struct DeviceTimestampItem {
     pub media_type: MediaType,
     pub mime_type: String,
     pub original_filename: String,
+    #[serde(default)]
+    pub album_name: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

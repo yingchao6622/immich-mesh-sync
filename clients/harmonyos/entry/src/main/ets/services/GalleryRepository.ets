@@ -584,6 +584,18 @@ export class PreparedImageResult {
   }
 }
 
+class MovingPhotoDataHandler implements photoAccessHelper.MediaAssetDataHandler<photoAccessHelper.MovingPhoto> {
+  private resolver: (mp: photoAccessHelper.MovingPhoto | null) => void;
+
+  constructor(resolver: (mp: photoAccessHelper.MovingPhoto | null) => void) {
+    this.resolver = resolver;
+  }
+
+  onDataPrepared(movingPhoto: photoAccessHelper.MovingPhoto): void {
+    this.resolver(movingPhoto !== undefined && movingPhoto !== null ? movingPhoto : null);
+  }
+}
+
 export class GalleryRepository {
   private context: common.UIAbilityContext;
   private userAlbumCache: Map<string, photoAccessHelper.Album> = new Map<string, photoAccessHelper.Album>();
@@ -764,6 +776,7 @@ export class GalleryRepository {
       fetchColumns: [
         photoAccessHelper.PhotoKeys.URI,
         photoAccessHelper.PhotoKeys.PHOTO_TYPE,
+        photoAccessHelper.PhotoKeys.PHOTO_SUBTYPE,
         photoAccessHelper.PhotoKeys.DISPLAY_NAME,
         photoAccessHelper.PhotoKeys.SIZE,
         photoAccessHelper.PhotoKeys.DATE_TAKEN,
@@ -791,6 +804,15 @@ export class GalleryRepository {
           continue;
         }
         const isVideo: boolean = asset.photoType === photoAccessHelper.PhotoType.VIDEO;
+        let isMovingPhoto: boolean = false;
+        if (!isVideo) {
+          try {
+            const sub: number = Number(asset.get(photoAccessHelper.PhotoKeys.PHOTO_SUBTYPE)) || 0;
+            isMovingPhoto = sub === photoAccessHelper.PhotoSubtype.MOVING_PHOTO;
+          } catch (_) {
+            isMovingPhoto = false;
+          }
+        }
         const displayName: string = asset.displayName && asset.displayName.length > 0
           ? asset.displayName
           : `${extractBaseTitle(uri)}.${isVideo ? 'mp4' : 'jpg'}`;
@@ -818,7 +840,8 @@ export class GalleryRepository {
             takenSec,
             modSec,
             albumName,
-            asset
+            asset,
+            isMovingPhoto
           )
         );
       }
@@ -938,7 +961,8 @@ export class GalleryRepository {
     canonicalTakenAtSec: number,
     tzOffsetSeconds: number,
     fetchFallbackPreview: () => Promise<ArrayBuffer | null>,
-    fetchServerCompatJpg?: () => Promise<ArrayBuffer | null>
+    fetchServerCompatJpg?: () => Promise<ArrayBuffer | null>,
+    explicitTzOffsetSeconds: number | null = null
   ): Promise<HdrHeicConvertResult | null> {
     let src: image.ImageSource | null = null;
     let probePm: image.PixelMap | null = null;
@@ -1110,14 +1134,14 @@ export class GalleryRepository {
 
       // Priority 1: exact DateTimeOriginal from original HEIC; Priority 2: server wall-clock without +8h double shift
       const localTzSec: number = localDeviceTzOffsetSeconds(canonicalTakenAtSec);
+      const effectiveTzSec: number = (explicitTzOffsetSeconds !== null && Number.isFinite(explicitTzOffsetSeconds))
+        ? explicitTzOffsetSeconds
+        : ((Number.isFinite(tzOffsetSeconds) && tzOffsetSeconds !== 0) ? tzOffsetSeconds : localTzSec);
       const finalDtStr: string = origExifDate !== null
         ? origExifDate
         : (canonicalTakenAtSec >= 631152000
-          ? formatExifWallClockFromEpoch(canonicalTakenAtSec, tzOffsetSeconds)
+          ? formatExifWallClockFromEpoch(canonicalTakenAtSec, effectiveTzSec)
           : '');
-      const effectiveTzSec: number = (Number.isFinite(tzOffsetSeconds) && tzOffsetSeconds !== 0)
-        ? tzOffsetSeconds
-        : localTzSec;
       const finalTzStr: string = origExifOffset !== null
         ? origExifOffset
         : formatTzOffsetString(effectiveTzSec);
@@ -1193,7 +1217,8 @@ export class GalleryRepository {
     assetId: string,
     patchExif: boolean,
     canonicalTakenAtSec: number,
-    tzOffsetSeconds: number
+    tzOffsetSeconds: number,
+    explicitTzOffsetSeconds: number | null = null
   ): Promise<PreparedImageResult> {
     let finalPath: string = filePath;
     let finalExt: string = currentExt.toLowerCase();
@@ -1225,11 +1250,11 @@ export class GalleryRepository {
           existingDate = null;
         }
         if (existingDate === null) {
-          const dtStr: string = formatExifWallClockFromEpoch(canonicalTakenAtSec, tzOffsetSeconds);
           const localTzSec: number = localDeviceTzOffsetSeconds(canonicalTakenAtSec);
-          const effectiveTzSec: number = (Number.isFinite(tzOffsetSeconds) && tzOffsetSeconds !== 0)
-            ? tzOffsetSeconds
-            : localTzSec;
+          const effectiveTzSec: number = (explicitTzOffsetSeconds !== null && Number.isFinite(explicitTzOffsetSeconds))
+            ? explicitTzOffsetSeconds
+            : ((Number.isFinite(tzOffsetSeconds) && tzOffsetSeconds !== 0) ? tzOffsetSeconds : localTzSec);
+          const dtStr: string = formatExifWallClockFromEpoch(canonicalTakenAtSec, effectiveTzSec);
           const tzStr: string = formatTzOffsetString(effectiveTzSec);
 
           // Release ImageSource before lossless APP1 rewrite if file has no EXIF APP1 yet
@@ -1284,7 +1309,88 @@ export class GalleryRepository {
   }
 
   /**
+   * Exports the companion MP4 video stream of a HarmonyOS native Moving Photo (`PhotoSubtype.MOVING_PHOTO`)
+   * to a sandbox temp file so it can be uploaded alongside the still image to Immich (`livePhotoVideoId`).
+   */
+  async exportMovingPhotoVideoToFile(
+    asset: photoAccessHelper.PhotoAsset,
+    targetMp4Path: string
+  ): Promise<boolean> {
+    let outFile: fileIo.File | null = null;
+    try {
+      const movingPhoto: photoAccessHelper.MovingPhoto | null =
+        await new Promise<photoAccessHelper.MovingPhoto | null>((resolve: (mp: photoAccessHelper.MovingPhoto | null) => void) => {
+          let settled: boolean = false;
+          const finish = (mp: photoAccessHelper.MovingPhoto | null): void => {
+            if (!settled) {
+              settled = true;
+              resolve(mp);
+            }
+          };
+          const timerId: number = setTimeout(() => {
+            finish(null);
+          }, 15000);
+          const handler: MovingPhotoDataHandler = new MovingPhotoDataHandler((mp: photoAccessHelper.MovingPhoto | null) => {
+            clearTimeout(timerId);
+            finish(mp);
+          });
+          const reqOpts: photoAccessHelper.RequestOptions = {
+            deliveryMode: photoAccessHelper.DeliveryMode.HIGH_QUALITY_MODE
+          };
+          try {
+            photoAccessHelper.MediaAssetManager.requestMovingPhoto(this.context, asset, reqOpts, handler)
+              .catch(() => {
+                clearTimeout(timerId);
+                finish(null);
+              });
+          } catch (_) {
+            clearTimeout(timerId);
+            finish(null);
+          }
+        });
+
+      if (movingPhoto === null) {
+        return false;
+      }
+
+      const videoBuf: ArrayBuffer = await movingPhoto.requestContent(photoAccessHelper.ResourceType.VIDEO_RESOURCE);
+      if (videoBuf === null || videoBuf === undefined || videoBuf.byteLength <= 16) {
+        return false;
+      }
+
+      outFile = fileIo.openSync(
+        targetMp4Path,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
+      );
+      fileIo.writeSync(outFile.fd, videoBuf);
+      fileIo.closeSync(outFile);
+      outFile = null;
+      return true;
+    } catch (_) {
+      try {
+        if (fileIo.accessSync(targetMp4Path)) {
+          fileIo.unlinkSync(targetMp4Path);
+        }
+      } catch (_) {
+        // ignore
+      }
+      return false;
+    } finally {
+      if (outFile !== null) {
+        try {
+          fileIo.closeSync(outFile);
+        } catch (_) {
+          // ignore
+        }
+      }
+    }
+  }
+
+  /**
    * Inserts a downloaded & verified asset into the HarmonyOS Media Library via MediaAssetChangeRequest.
+   * When [liveVideoFilePath] is provided for an image, creates a native HarmonyOS Moving Photo
+   * (`PhotoSubtype.MOVING_PHOTO` with both `IMAGE_RESOURCE` and `VIDEO_RESOURCE`), gracefully
+   * falling back to a standard still photo if the system rejects the companion video.
    * When [deferAlbumLink] is true, returns the created PhotoAsset handle and matching target album name
    * without issuing a per-item MediaAlbumChangeRequest IPC, so SyncRunner can batch addAssets() per album.
    */
@@ -1293,7 +1399,8 @@ export class GalleryRepository {
     downloadedFilePath: string,
     defaultAlbumName: string,
     deferAlbumLink: boolean = false,
-    overrideExt: string | null = null
+    overrideExt: string | null = null,
+    liveVideoFilePath: string | null = null
   ): Promise<InsertedAssetResult> {
     const helper: photoAccessHelper.PhotoAccessHelper = this.getHelper();
     const isVideo: boolean = item.media_type.toUpperCase() === 'VIDEO' ||
@@ -1305,26 +1412,59 @@ export class GalleryRepository {
       ? overrideExt.trim().toLowerCase()
       : sanitizeExtension(item.original_filename, item.mime_type, isVideo);
     const title: string = extractBaseTitle(item.original_filename);
-
-    const createOptions: photoAccessHelper.CreateOptions = {
-      title: title
-    };
-    const assetRequest: photoAccessHelper.MediaAssetChangeRequest =
-      photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(
-        this.context,
-        photoType,
-        ext,
-        createOptions
-      );
-
-    const resourceType: photoAccessHelper.ResourceType = isVideo
-      ? photoAccessHelper.ResourceType.VIDEO_RESOURCE
-      : photoAccessHelper.ResourceType.IMAGE_RESOURCE;
     const srcUri: string = fileUri.getUriFromPath(downloadedFilePath);
-    assetRequest.addResource(resourceType, srcUri);
-    await helper.applyChanges(assetRequest);
 
-    const createdAsset: photoAccessHelper.PhotoAsset = assetRequest.getAsset();
+    let createdAsset: photoAccessHelper.PhotoAsset | null = null;
+    let movingPhotoCreated: boolean = false;
+
+    if (!isVideo && liveVideoFilePath !== null && liveVideoFilePath.length > 0) {
+      try {
+        if (fileIo.accessSync(liveVideoFilePath) && fileIo.statSync(liveVideoFilePath).size > 16) {
+          const movingOptions: photoAccessHelper.CreateOptions = {
+            title: title,
+            subtype: photoAccessHelper.PhotoSubtype.MOVING_PHOTO
+          };
+          const movingRequest: photoAccessHelper.MediaAssetChangeRequest =
+            photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(
+              this.context,
+              photoAccessHelper.PhotoType.IMAGE,
+              ext,
+              movingOptions
+            );
+          const vidUri: string = fileUri.getUriFromPath(liveVideoFilePath);
+          movingRequest.addResource(photoAccessHelper.ResourceType.IMAGE_RESOURCE, srcUri);
+          movingRequest.addResource(photoAccessHelper.ResourceType.VIDEO_RESOURCE, vidUri);
+          await helper.applyChanges(movingRequest);
+          createdAsset = movingRequest.getAsset();
+          movingPhotoCreated = true;
+        }
+      } catch (_) {
+        // Fallback cleanly to standard still photo if HarmonyOS rejects the companion video (e.g. >10s)
+        createdAsset = null;
+        movingPhotoCreated = false;
+      }
+    }
+
+    if (createdAsset === null) {
+      const createOptions: photoAccessHelper.CreateOptions = {
+        title: title
+      };
+      const assetRequest: photoAccessHelper.MediaAssetChangeRequest =
+        photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(
+          this.context,
+          photoType,
+          ext,
+          createOptions
+        );
+
+      const resourceType: photoAccessHelper.ResourceType = isVideo
+        ? photoAccessHelper.ResourceType.VIDEO_RESOURCE
+        : photoAccessHelper.ResourceType.IMAGE_RESOURCE;
+      assetRequest.addResource(resourceType, srcUri);
+      await helper.applyChanges(assetRequest);
+      createdAsset = assetRequest.getAsset();
+    }
+
     const createdUri: string = createdAsset.uri;
 
     let actualModSec: number = Math.floor(Date.now() / 1000);
@@ -1343,7 +1483,13 @@ export class GalleryRepository {
     const matchedAlbum: string | null = this.resolveMatchedUserAlbum(desiredAlbum);
 
     if (deferAlbumLink) {
-      return new InsertedAssetResult(createdUri, actualModSec, matchedAlbum, matchedAlbum !== null ? createdAsset : null);
+      return new InsertedAssetResult(
+        createdUri,
+        actualModSec,
+        matchedAlbum,
+        matchedAlbum !== null ? createdAsset : null,
+        movingPhotoCreated
+      );
     }
 
     let addedAlbum: string | null = null;
@@ -1354,7 +1500,45 @@ export class GalleryRepository {
       }
     }
 
-    return new InsertedAssetResult(createdUri, actualModSec, addedAlbum, null);
+    return new InsertedAssetResult(createdUri, actualModSec, addedAlbum, null, movingPhotoCreated);
+  }
+
+  /**
+   * Lists the set of asset URIs currently present inside a cached HarmonyOS User Album.
+   */
+  async listUserAlbumAssetUris(albumName: string): Promise<Set<string>> {
+    const uris: Set<string> = new Set<string>();
+    const resolved: string | null = this.resolveMatchedUserAlbum(albumName);
+    if (resolved === null) {
+      return uris;
+    }
+    const targetAlbum: photoAccessHelper.Album | undefined = this.userAlbumCache.get(resolved);
+    if (targetAlbum === undefined) {
+      return uris;
+    }
+    let fetchRes: photoAccessHelper.FetchResult<photoAccessHelper.PhotoAsset> | null = null;
+    try {
+      const pred: dataSharePredicates.DataSharePredicates = new dataSharePredicates.DataSharePredicates();
+      fetchRes = await targetAlbum.getAssets({
+        fetchColumns: [photoAccessHelper.PhotoKeys.URI],
+        predicates: pred
+      });
+      if (fetchRes.getCount() > 0) {
+        const objs: photoAccessHelper.PhotoAsset[] = await fetchRes.getAllObjects();
+        for (let i: number = 0; i < objs.length; i++) {
+          if (objs[i].uri) {
+            uris.add(objs[i].uri);
+          }
+        }
+      }
+    } catch (_) {
+      // best effort
+    } finally {
+      if (fetchRes !== null) {
+        fetchRes.close();
+      }
+    }
+    return uris;
   }
 
   /**

@@ -32,8 +32,9 @@
   - **兼容新旧版 Immich API**：自动探测服务器版本，完整兼容 Immich v1 / v2 / v3.4+。
   - **规范拍摄时间与魔数级无损 EXIF 注入**：统一解析 `canonical_taken_at`（支持 EXIF、文件名时间、视频 8 小时时区偏移校准），按文件真实字节魔数无损注入 JPEG `APP1` / PNG `eXIf` 头（`?patch_exif=true`）并保留原始时区偏移，配合 `hash_aliases` 双哈希防止二次回传死循环。
   - **严格升序全量拉取**：按 `(canonical_taken_at ASC, immich_asset_id ASC)` 顺序落盘，保持各端相册时间线一致，且自动补拉晚上传的历史旧照与从留存区恢复的照片。
+  - **实况 / 动态照片端到端原生互通（纯 Rust 无损 ISOBMFF 重封装）**：拉取时自动过滤 iOS/鸿蒙实况照片的伴生 `.mov`/`.mp4` 避免重复落盘，通过零外部依赖纯 Rust `isobmff` 重封装器将 QuickTime `.mov` 无损重封装为 faststart ISO `.mp4`（不增大 Docker 镜像体积），按目标端自动合成为**鸿蒙原生动态照片（`PhotoSubtype.MOVING_PHOTO`，双向上传+拉取）**或 **Android Motion Photo 1.0（`*_MP.jpg` XMP `Container:Directory`）**。
   - **恒定内存流式传输**：服务端上传与下载均采用流式读写，支持数 GB 4K 视频。
-- **原生薄壳客户端（`clients/`）**：Android（Jetpack Compose）与纯血鸿蒙 HarmonyOS 5/6/7（ArkTS + ArkUI + `rcp` Keep-Alive + `TaskPool`）均已实现 4 标签可视化预览、按相册勾选拉取与高吞吐真机验证。
+- **原生薄壳客户端（`clients/`）**：Android（Jetpack Compose + AGP 9 / compileSdk 37.2）与纯血鸿蒙 HarmonyOS 5/6/7（ArkTS + ArkUI + `rcp` Keep-Alive + `TaskPool` + 后台 `dataTransfer` 长时保活）均已实现 4 标签可视化预览、按相册勾选上传/拉取、一键云端相册对账与高吞吐真机验证。
 
 ---
 
@@ -41,9 +42,9 @@
 
 | 模块 | 路径 | 技术栈 | 状态 |
 | --- | --- | --- | --- |
-| 协调服务端（M1） | [`server/`](server/) | Rust 2024 + Axum + SQLite WAL | ✅ 已完成并通过 x86_64 与 ARM64 实测（GHCR 多架构镜像） |
-| Android 客户端（M2） | [`clients/android/`](clients/android/) | Kotlin + Jetpack Compose + `MediaStore` + OkHttp | ✅ 已完成并真机实测通过（Release 自动签名 APK） |
-| HarmonyOS 5/6/7 客户端（M3a） | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` + `rcp` + `TaskPool` | ✅ 已完成并真机实测通过（Release 自动签名 HAP） |
+| 协调服务端（M1） | [`server/`](server/) | Rust 2024 + Axum + SQLite WAL + Debian Trixie (`libheif`) | ✅ 已完成并通过 x86_64 与 ARM64 实测（GHCR 多架构镜像） |
+| Android 客户端（M2） | [`clients/android/`](clients/android/) | Kotlin 2.4 + AGP 9.5 + Jetpack Compose + `MediaStore` + OkHttp 5 | ✅ 已完成并真机实测通过（Release 自动签名 APK） |
+| HarmonyOS 5/6/7 客户端（M3a） | [`clients/harmonyos/`](clients/harmonyos/) | ArkTS + ArkUI + `PhotoAccessHelper` + `rcp` + `TaskPool` + `BackgroundTasksKit` | ✅ 已完成并真机实测通过（Release 自动签名 HAP） |
 | iOS 客户端（M3b） | [`clients/ios/`](clients/ios/) | Swift + SwiftUI + `PhotoKit` + `ImageIO` | 🧪 已实现完整同步链路与 GitHub Actions 自动打包 IPA（待真机实测） |
 
 ---
@@ -64,9 +65,10 @@ immich-mesh-sync/
 │   ├── Cargo.toml
 │   ├── Dockerfile
 │   ├── src/
-│   │   ├── api/              # HTTP 路由、Bearer 鉴权、Gzip 解压、流式上传/下载
+│   │   ├── api/              # HTTP 路由、Bearer 鉴权、Gzip 解压、流式上传/下载与实况伴生视频端点
 │   │   ├── exifnorm/         # EXIF 解析、文件名时间提取、8h 视频校准、无损 JPEG/PNG EXIF 注入
 │   │   ├── immich/           # Immich REST 客户端（含 v1/v2/v3 版本自适应）
+│   │   ├── isobmff/          # 零依赖纯 Rust QuickTime .mov → faststart ISO .mp4 无损重封装器
 │   │   ├── store/            # SQLite WAL 存储与 schema.sql
 │   │   └── syncengine/       # 10 万级清单 Diff、熔断、查重、拉取与留存对账
 │   └── tests/                # Mock Immich 端到端集成测试 & 10 万级性能测试

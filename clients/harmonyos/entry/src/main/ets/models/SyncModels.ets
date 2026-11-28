@@ -137,8 +137,10 @@ export interface UploadResponse {
   raw_sha1: string;
   canonical_taken_at: number;
   tz_offset_seconds: number;
+  explicit_tz_offset_seconds?: number | null;
   exif_status: string;
   duplicate: boolean;
+  live_photo_video_id?: string | null;
 }
 
 export interface PullAssetItemDto {
@@ -150,8 +152,10 @@ export interface PullAssetItemDto {
   file_size: number;
   canonical_taken_at: number;
   tz_offset_seconds: number;
+  explicit_tz_offset_seconds?: number | null;
   exif_status: string;
   album_name?: string | null;
+  live_photo_video_id?: string | null;
 }
 
 export interface PullBatchResponse {
@@ -196,6 +200,7 @@ export interface DeviceTimestampItemDto {
   media_type: string;
   mime_type: string;
   original_filename: string;
+  album_name?: string | null;
 }
 
 export interface DeviceTimestampsResponse {
@@ -249,6 +254,7 @@ export class LocalMediaItem {
   modifiedAtSeconds: number = 0;
   albumName: string | null = null;
   photoAsset: photoAccessHelper.PhotoAsset | null = null;
+  isMovingPhoto: boolean = false;
 
   constructor(
     localId: string,
@@ -260,7 +266,8 @@ export class LocalMediaItem {
     takenAtSeconds: number,
     modifiedAtSeconds: number,
     albumName: string | null,
-    photoAsset: photoAccessHelper.PhotoAsset | null
+    photoAsset: photoAccessHelper.PhotoAsset | null,
+    isMovingPhoto: boolean = false
   ) {
     this.localId = localId;
     this.uri = uri;
@@ -272,6 +279,7 @@ export class LocalMediaItem {
     this.modifiedAtSeconds = modifiedAtSeconds;
     this.albumName = albumName;
     this.photoAsset = photoAsset;
+    this.isMovingPhoto = isMovingPhoto;
   }
 }
 
@@ -466,17 +474,20 @@ export class InsertedAssetResult {
   actualModifiedAtSeconds: number = 0;
   addedToAlbumName: string | null = null;
   createdAsset: photoAccessHelper.PhotoAsset | null = null;
+  movingPhotoCreated: boolean = false;
 
   constructor(
     localId: string,
     actualModifiedAtSeconds: number,
     addedToAlbumName: string | null,
-    createdAsset: photoAccessHelper.PhotoAsset | null = null
+    createdAsset: photoAccessHelper.PhotoAsset | null = null,
+    movingPhotoCreated: boolean = false
   ) {
     this.localId = localId;
     this.actualModifiedAtSeconds = actualModifiedAtSeconds;
     this.addedToAlbumName = addedToAlbumName;
     this.createdAsset = createdAsset;
+    this.movingPhotoCreated = movingPhotoCreated;
   }
 }
 

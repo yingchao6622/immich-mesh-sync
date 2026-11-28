@@ -354,7 +354,8 @@ export class CoordinatorApi {
     deviceId: string,
     item: LocalMediaItem,
     syncAlbumName: boolean,
-    onBytesTransferred?: (delta: number) => void
+    onBytesTransferred?: (delta: number) => void,
+    liveVideoPath: string | null = null
   ): Promise<UploadResponse> {
     const tmpDir: string = `${cacheDir}/upload_tmp`;
     try {
@@ -406,6 +407,23 @@ export class CoordinatorApi {
           contentType: 'text/plain',
           data: item.albumName.trim()
         });
+      }
+
+      if (liveVideoPath !== null && liveVideoPath.length > 0) {
+        try {
+          if (fileIo.accessSync(liveVideoPath) && fileIo.statSync(liveVideoPath).size > 0) {
+            const dot: number = item.displayName.lastIndexOf('.');
+            const stem: string = dot > 0 ? item.displayName.substring(0, dot) : item.displayName;
+            formParts.push({
+              name: 'live_photo_video',
+              contentType: 'video/mp4',
+              filePath: liveVideoPath,
+              remoteFileName: `${stem}.mp4`
+            });
+          }
+        } catch (_) {
+          // Proceed with still upload only
+        }
       }
 
       formParts.push({
@@ -598,6 +616,44 @@ export class CoordinatorApi {
     } catch (err) {
       safeUnlink(targetFilePath);
       throw new Error(toErrorMessage(err as Object));
+    }
+  }
+
+  /**
+   * Downloads a coordinator-remuxed faststart MP4 companion video for a Live/Motion Photo.
+   * Returns true if a non-empty MP4 was written to [targetFilePath], false otherwise.
+   */
+  async downloadLiveVideoToFile(
+    videoAssetId: string,
+    targetFilePath: string,
+    onBytesTransferred?: (delta: number) => void
+  ): Promise<boolean> {
+    const url: string = `${this.base}/api/v1/sync/live-video/${encodeURIComponent(videoAssetId)}`;
+    const session: rcp.Session = this.getDownloadSession();
+    try {
+      safeUnlink(targetFilePath);
+      const dlTarget: rcp.DownloadToFile = {
+        kind: 'file',
+        file: targetFilePath,
+        keepLocal: false
+      } as rcp.DownloadToFile;
+      const resp: rcp.Response = await session.downloadToFile(url, dlTarget);
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        safeUnlink(targetFilePath);
+        return false;
+      }
+      const st: fileIo.Stat = fileIo.statSync(targetFilePath);
+      if (st.size <= 16) {
+        safeUnlink(targetFilePath);
+        return false;
+      }
+      if (onBytesTransferred !== undefined) {
+        onBytesTransferred(st.size);
+      }
+      return true;
+    } catch (_) {
+      safeUnlink(targetFilePath);
+      return false;
     }
   }
 

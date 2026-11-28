@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM rust:1-bookworm AS builder
+FROM --platform=$BUILDPLATFORM rust:1-trixie AS builder
 ARG TARGETARCH
 ARG BUILDARCH
 ARG CARGO_BUILD_JOBS=""
@@ -52,7 +52,7 @@ RUN set -eux; \
       cp target/release/coordinator /usr/local/bin/coordinator; \
     fi
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata libheif-examples && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=builder /usr/local/bin/coordinator /usr/local/bin/coordinator

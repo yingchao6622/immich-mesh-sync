@@ -19,12 +19,13 @@ import {
   SyncRunState,
   SyncSettings
 } from '../models/SyncModels';
+import { BackgroundKeepAlive } from '../services/BackgroundKeepAlive';
 import { CoordinatorApi } from '../services/CoordinatorApi';
 import { GalleryRepository } from '../services/GalleryRepository';
 import { SettingsStore } from '../services/SettingsStore';
 import { SyncRunner } from '../services/SyncRunner';
 import { ThumbnailCache } from '../services/ThumbnailCache';
-import { formatLogTime, toErrorMessage } from '../utils/Formatters';
+import { formatLogTime, formatSpeed, toErrorMessage } from '../utils/Formatters';
 
 @Entry
 @Component
@@ -45,6 +46,7 @@ struct Index {
   private gallery: GalleryRepository | null = null;
   private runner: SyncRunner | null = null;
   private thumbCache: ThumbnailCache | null = null;
+  private keepAlive: BackgroundKeepAlive = new BackgroundKeepAlive();
   private logSeq: number = 1;
 
   aboutToAppear(): void {
@@ -52,6 +54,9 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    if (this.context !== null) {
+      this.keepAlive.stop(this.context).catch(() => {});
+    }
     if (this.thumbCache !== null) {
       this.thumbCache.clearMemory();
     }
@@ -273,6 +278,9 @@ struct Index {
     if (this.settings.keepScreenOn) {
       this.setKeepScreenOn(true);
     }
+    if (this.context !== null) {
+      await this.keepAlive.start(this.context, (msg: string) => this.appendLog(msg));
+    }
 
     try {
       await this.runner.executeSync(
@@ -282,6 +290,8 @@ struct Index {
         (p: SyncProgress) => {
           this.progress = p;
           this.isPaused = p.runState === SyncRunState.PAUSED;
+          const speedLabel: string = p.speedBytesPerSec > 0 ? formatSpeed(p.speedBytesPerSec) : '';
+          this.keepAlive.updateProgress(p.phase, p.current, p.total, speedLabel);
         },
         (msg: string) => this.appendLog(msg),
         async (candidates: DeletedCandidateDto[], reason: string | null) => {
@@ -290,9 +300,41 @@ struct Index {
       );
       this.plan = null;
     } finally {
+      if (this.context !== null) {
+        await this.keepAlive.stop(this.context);
+      }
       this.isBusy = false;
       this.isPaused = false;
       this.setKeepScreenOn(false);
+    }
+  }
+
+  private async handleSyncCloudAlbums(): Promise<void> {
+    if (!this.validateConfig() || this.runner === null || this.isBusy) {
+      return;
+    }
+    if (!this.hasPermissions) {
+      await this.handleRequestPermissions();
+      if (!this.hasPermissions) {
+        return;
+      }
+    }
+    this.isBusy = true;
+    this.isPaused = false;
+    try {
+      await this.runner.reconcileCloudAlbums(
+        this.settings,
+        (p: SyncProgress) => {
+          this.progress = p;
+        },
+        (msg: string) => this.appendLog(msg)
+      );
+      this.showToast('云端相册归属核对完成');
+    } catch (err) {
+      this.appendLog(`❌ 同步云端相册归属失败：${toErrorMessage(err as Object)}`);
+      this.showToast('云端相册核对失败');
+    } finally {
+      this.isBusy = false;
     }
   }
 
@@ -469,7 +511,7 @@ struct Index {
             .fontSize(19)
             .fontWeight(FontWeight.Bold)
             .fontColor('#0F172A')
-          Text('HarmonyOS 原生图库双向同步 · v0.9.0')
+          Text('HarmonyOS 原生图库双向同步 · v0.10.0')
             .fontSize(11)
             .fontColor('#64748B')
         }
@@ -521,6 +563,9 @@ struct Index {
             },
             onOpenPreviewTab: () => {
               this.currentTab = 1;
+            },
+            onSyncCloudAlbums: () => {
+              this.handleSyncCloudAlbums();
             }
           })
         }

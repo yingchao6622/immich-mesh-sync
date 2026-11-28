@@ -9,6 +9,8 @@ import {
   CheckHashesResponse,
   ConfirmDeletesResponse,
   DeletedCandidateDto,
+  DeviceTimestampItemDto,
+  DeviceTimestampsResponse,
   DownloadedFileResult,
   FailedSyncItem,
   HashCheckItemDto,
@@ -189,6 +191,7 @@ interface DownloadTaskOutcome {
   overrideExt: string | null;
   hdrConverted: boolean;
   hdrFallbackUsed: boolean;
+  liveVideoPath: string | null;
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -634,18 +637,39 @@ export class SyncRunner {
 
           const smallSem: AsyncSemaphore = new AsyncSemaphore(smallConc);
           const largeSem: AsyncSemaphore = new AsyncSemaphore(largeConc);
+          const lvUploadDir: string = `${this.context.cacheDir}/upload_tmp`;
+          try {
+            if (!fileIo.accessSync(lvUploadDir)) {
+              fileIo.mkdirSync(lvUploadDir);
+            }
+          } catch (_) {
+            // ignore
+          }
+          let lvSeq: number = 0;
 
           const smallJobs: Promise<void>[] = smallFiles.map((item: LocalMediaItem) => {
             return smallSem.withPermit(async () => {
               await gate('并发上传中', uploadDone, uploadTotal);
+              let lvTmpPath: string | null = null;
               try {
+                if (item.isMovingPhoto && item.photoAsset !== null && item.mediaType !== 'VIDEO') {
+                  const candidatePath: string = `${lvUploadDir}/lv_${Date.now()}_${lvSeq++}.mp4`;
+                  const exported: boolean = await this.gallery.exportMovingPhotoVideoToFile(
+                    item.photoAsset,
+                    candidatePath
+                  );
+                  if (exported) {
+                    lvTmpPath = candidatePath;
+                  }
+                }
                 await this.withRetry(settings.maxRetries, `上传 ${item.displayName}`, onLog, async () => {
                   return await api.uploadStreaming(
                     this.context.cacheDir,
                     settings.deviceId.trim(),
                     item,
                     settings.syncAlbumsOnUpload,
-                    (delta: number) => speedTracker.add(delta)
+                    (delta: number) => speedTracker.add(delta),
+                    lvTmpPath
                   );
                 });
                 uploadedCount++;
@@ -657,6 +681,9 @@ export class SyncRunner {
                 failedList.push(new FailedSyncItem('上传', item.displayName, msg));
                 onLog(`❌ 上传失败（已跳过）：${item.displayName} - ${msg}`);
               } finally {
+                if (lvTmpPath !== null) {
+                  safeDeleteFile(lvTmpPath);
+                }
                 uploadDone++;
                 emitProgress('并发上传中', uploadDone, uploadTotal);
               }
@@ -667,14 +694,26 @@ export class SyncRunner {
             return largeSem.withPermit(async () => {
               await gate('上传大视频', uploadDone, uploadTotal);
               onLog(`🎬 上传大文件：${big.displayName}（${formatBytes(big.fileSize)}）`);
+              let lvTmpPath: string | null = null;
               try {
+                if (big.isMovingPhoto && big.photoAsset !== null && big.mediaType !== 'VIDEO') {
+                  const candidatePath: string = `${lvUploadDir}/lv_${Date.now()}_${lvSeq++}.mp4`;
+                  const exported: boolean = await this.gallery.exportMovingPhotoVideoToFile(
+                    big.photoAsset,
+                    candidatePath
+                  );
+                  if (exported) {
+                    lvTmpPath = candidatePath;
+                  }
+                }
                 await this.withRetry(settings.maxRetries, `上传 ${big.displayName}`, onLog, async () => {
                   return await api.uploadStreaming(
                     this.context.cacheDir,
                     settings.deviceId.trim(),
                     big,
                     settings.syncAlbumsOnUpload,
-                    (delta: number) => speedTracker.add(delta)
+                    (delta: number) => speedTracker.add(delta),
+                    lvTmpPath
                   );
                 });
                 uploadedCount++;
@@ -686,6 +725,9 @@ export class SyncRunner {
                 failedList.push(new FailedSyncItem('上传', big.displayName, msg));
                 onLog(`❌ 大文件上传失败（已跳过）：${big.displayName} - ${msg}`);
               } finally {
+                if (lvTmpPath !== null) {
+                  safeDeleteFile(lvTmpPath);
+                }
                 uploadDone++;
                 emitProgress('并发上传中', uploadDone, uploadTotal);
               }
@@ -919,6 +961,7 @@ export class SyncRunner {
               let batchInserted: number = 0;
               let batchHdrConverted: number = 0;
               let batchHdrFallback: number = 0;
+              let batchMovingPhotos: number = 0;
               let sumNetMs: number = 0;
               let sumVerifyMs: number = 0;
               let sumInsertMs: number = 0;
@@ -927,6 +970,7 @@ export class SyncRunner {
               // Launch downloads concurrently via rcp Keep-Alive pool, then write to PhotoAccessHelper strictly in ASC order!
               const downloadTasks: Promise<DownloadTaskOutcome>[] = batch.items.map((asset: PullAssetItemDto) => {
                 return dlSem.withPermit(async (): Promise<DownloadTaskOutcome> => {
+                  let liveVideoPath: string | null = null;
                   try {
                     await this.controller.checkPauseOrCancel();
                     const isVideo: boolean = asset.media_type.toUpperCase() === 'VIDEO' ||
@@ -953,6 +997,11 @@ export class SyncRunner {
                     let hdrConverted: boolean = false;
                     let hdrFallbackUsed: boolean = false;
 
+                    const explicitTz: number | null =
+                      (asset.explicit_tz_offset_seconds !== undefined && asset.explicit_tz_offset_seconds !== null)
+                        ? asset.explicit_tz_offset_seconds
+                        : null;
+
                     if (!isVideo) {
                       const prepared: PreparedImageResult = await this.gallery.ensureImageRealExtAndExif(
                         dl.filePath,
@@ -961,7 +1010,8 @@ export class SyncRunner {
                         asset.immich_asset_id,
                         settings.patchExifForNonExifImages,
                         asset.canonical_taken_at,
-                        asset.tz_offset_seconds
+                        asset.tz_offset_seconds,
+                        explicitTz
                       );
                       if (prepared.realExt !== effectiveExt) {
                         effectiveExt = prepared.realExt;
@@ -1007,7 +1057,8 @@ export class SyncRunner {
                             asset.immich_asset_id,
                             settings.patchExifForNonExifImages
                           );
-                        }
+                        },
+                        explicitTz
                       );
                       if (converted !== null) {
                         safeDeleteFile(dl.filePath);
@@ -1025,6 +1076,22 @@ export class SyncRunner {
                       }
                     }
 
+                    // If this image is a Live/Motion Photo, fetch the coordinator-remuxed faststart MP4
+                    const liveVidId: string = (asset.live_photo_video_id !== undefined && asset.live_photo_video_id !== null)
+                      ? asset.live_photo_video_id.trim()
+                      : '';
+                    if (!isVideo && liveVidId.length > 0) {
+                      const lvTarget: string = `${dlDir}/${asset.immich_asset_id}_live.mp4`;
+                      const lvOk: boolean = await api.downloadLiveVideoToFile(
+                        liveVidId,
+                        lvTarget,
+                        (delta: number) => speedTracker.add(delta)
+                      );
+                      if (lvOk) {
+                        liveVideoPath = lvTarget;
+                      }
+                    }
+
                     return {
                       asset: asset,
                       result: dl,
@@ -1032,9 +1099,13 @@ export class SyncRunner {
                       cancelled: false,
                       overrideExt: overrideExt,
                       hdrConverted: hdrConverted,
-                      hdrFallbackUsed: hdrFallbackUsed
+                      hdrFallbackUsed: hdrFallbackUsed,
+                      liveVideoPath: liveVideoPath
                     };
                   } catch (err) {
+                    if (liveVideoPath !== null) {
+                      safeDeleteFile(liveVideoPath);
+                    }
                     if (err instanceof SyncCancelledError) {
                       return {
                         asset: asset,
@@ -1043,7 +1114,8 @@ export class SyncRunner {
                         cancelled: true,
                         overrideExt: null,
                         hdrConverted: false,
-                        hdrFallbackUsed: false
+                        hdrFallbackUsed: false,
+                        liveVideoPath: null
                       };
                     }
                     return {
@@ -1053,7 +1125,8 @@ export class SyncRunner {
                       cancelled: false,
                       overrideExt: null,
                       hdrConverted: false,
-                      hdrFallbackUsed: false
+                      hdrFallbackUsed: false,
+                      liveVideoPath: null
                     };
                   }
                 });
@@ -1079,11 +1152,17 @@ export class SyncRunner {
                 await gate('流水线拉取中', pulledCount, pullTotal, flushAllBeforeStop);
                 const outcome: DownloadTaskOutcome = await downloadTasks[i];
                 if (outcome.cancelled) {
+                  if (outcome.liveVideoPath !== null) {
+                    safeDeleteFile(outcome.liveVideoPath);
+                  }
                   throw new SyncCancelledError();
                 }
                 const asset: PullAssetItemDto = outcome.asset;
                 const dl: DownloadedFileResult | null = outcome.result;
                 if (dl === null) {
+                  if (outcome.liveVideoPath !== null) {
+                    safeDeleteFile(outcome.liveVideoPath);
+                  }
                   const errMsg: string = outcome.errorMsg || '下载/校验失败';
                   failedList.push(new FailedSyncItem('拉取', asset.original_filename, errMsg));
                   onLog(`❌ 拉取跳过（已防坏图落盘）：${asset.original_filename} - ${errMsg}`);
@@ -1097,13 +1176,17 @@ export class SyncRunner {
                     dl.filePath,
                     settings.defaultUnassignedAlbum,
                     true,
-                    outcome.overrideExt
+                    outcome.overrideExt,
+                    outcome.liveVideoPath
                   );
                   sumInsertMs += (Date.now() - tInsStart);
                   sumNetMs += dl.downloadMs;
                   sumVerifyMs += dl.verifyMs;
                   batchBytes += dl.fileSize;
                   batchInserted++;
+                  if (inserted.movingPhotoCreated) {
+                    batchMovingPhotos++;
+                  }
                   if (outcome.hdrConverted) {
                     batchHdrConverted++;
                     if (outcome.hdrFallbackUsed) {
@@ -1147,6 +1230,9 @@ export class SyncRunner {
                   onLog(`❌ 写入系统图库失败：${asset.original_filename} - ${msg}`);
                 } finally {
                   safeDeleteFile(dl.filePath);
+                  if (outcome.liveVideoPath !== null) {
+                    safeDeleteFile(outcome.liveVideoPath);
+                  }
                 }
               }
 
@@ -1165,9 +1251,12 @@ export class SyncRunner {
               const hdrNote: string = batchHdrConverted > 0
                 ? ` · HEIC防黑屏转JPG ${batchHdrConverted}项(本地${localConv}/云端兜底${batchHdrFallback})`
                 : '';
+              const liveNote: string = batchMovingPhotos > 0
+                ? ` · 实况动态照片 ${batchMovingPhotos}项`
+                : '';
               onLog(
                 `✓ 已升序落盘 ${batchInserted} 项（累计 ${pulledCount}）· ` +
-                `均速 ${formatBytes(batchSpeedBps)}/s${hdrNote} · 单项均值: 下载 ${avgNet}ms / 校验 ${avgVerify}ms / 入库 ${avgInsert}ms / 归册 ${batchAlbumMs}ms`
+                `均速 ${formatBytes(batchSpeedBps)}/s${hdrNote}${liveNote} · 单项均值: 下载 ${avgNet}ms / 校验 ${avgVerify}ms / 入库 ${avgInsert}ms / 归册 ${batchAlbumMs}ms`
               );
 
               if (!batch.has_more) {
@@ -1200,6 +1289,164 @@ export class SyncRunner {
         onLog(`❌ 同步出错：${msg}`);
         emitProgress(`同步出错：${msg}`, state.current, state.total, SyncRunState.FAILED, true);
       }
+    } finally {
+      api.close();
+    }
+  }
+
+  /**
+   * Reconciles cloud Immich album assignments onto already-synced HarmonyOS local assets.
+   * Refreshes coordinator Immich index (best-effort), matches each synced asset's cloud album_name
+   * against existing HarmonyOS User Albums, skips assets already in that album, and batches addAssets().
+   */
+  async reconcileCloudAlbums(
+    settings: SyncSettings,
+    onProgress: (p: SyncProgress) => void,
+    onLog: (msg: string) => void
+  ): Promise<void> {
+    const api: CoordinatorApi = new CoordinatorApi(settings.serverUrl, settings.syncToken);
+    const prog: SyncProgress = new SyncProgress();
+    prog.runState = SyncRunState.RUNNING;
+
+    const emit = (phase: string, current: number, total: number, runState: SyncRunState = SyncRunState.RUNNING): void => {
+      prog.runState = runState;
+      prog.phase = phase;
+      prog.current = current;
+      prog.total = total;
+      onProgress(prog.clone());
+    };
+
+    try {
+      emit('刷新 Immich 云端相册索引...', 0, 0);
+      onLog('📁 开始同步云端相册归属（先刷新 Immich 最新相册映射）...');
+      try {
+        await api.bootstrapImmich();
+      } catch (bootErr) {
+        onLog(`ℹ️ 刷新最新 Immich 索引失败（将使用协调服务现有索引继续）：${toErrorMessage(bootErr as Object)}`);
+      }
+
+      emit('查询已同步资产的云端相册...', 0, 0);
+      const tsResp: DeviceTimestampsResponse = await api.getDeviceTimestamps(settings.deviceId.trim());
+      const items: DeviceTimestampItemDto[] = tsResp.items || [];
+      if (items.length === 0) {
+        const emptyMsg: string = 'ℹ️ 当前设备尚无已同步资产记录，请先执行一次双向同步';
+        onLog(emptyMsg);
+        emit(emptyMsg, 0, 0, SyncRunState.COMPLETED);
+        return;
+      }
+
+      emit('扫描本机图库与用户相册...', 0, items.length);
+      await this.gallery.refreshUserAlbumCache();
+      const localItems: LocalMediaItem[] = await this.gallery.scanAllMedia();
+      const localById: Map<string, LocalMediaItem> = new Map<string, LocalMediaItem>();
+      for (let i: number = 0; i < localItems.length; i++) {
+        localById.set(localItems[i].localId, localItems[i]);
+      }
+
+      const candidatesByAlbum: Map<string, LocalMediaItem[]> = new Map<string, LocalMediaItem[]>();
+      const seenPerAlbum: Map<string, Set<string>> = new Map<string, Set<string>>();
+      const missingAlbumNames: Set<string> = new Set<string>();
+      let noAlbumCount: number = 0;
+      let missingLocalCount: number = 0;
+      let missingUserAlbumAssets: number = 0;
+
+      for (let i: number = 0; i < items.length; i++) {
+        const it: DeviceTimestampItemDto = items[i];
+        const rawAlbum: string = (it.album_name !== undefined && it.album_name !== null)
+          ? it.album_name.trim()
+          : '';
+        if (rawAlbum.length === 0) {
+          noAlbumCount++;
+          continue;
+        }
+        const matchedAlbum: string | null = this.gallery.resolveMatchedUserAlbum(rawAlbum);
+        if (matchedAlbum === null) {
+          missingAlbumNames.add(rawAlbum);
+          missingUserAlbumAssets++;
+          continue;
+        }
+        const local: LocalMediaItem | undefined = localById.get(it.local_id);
+        if (local === undefined || local.photoAsset === null) {
+          missingLocalCount++;
+          continue;
+        }
+        let seenSet: Set<string> | undefined = seenPerAlbum.get(matchedAlbum);
+        if (seenSet === undefined) {
+          seenSet = new Set<string>();
+          seenPerAlbum.set(matchedAlbum, seenSet);
+        }
+        if (seenSet.has(local.uri)) {
+          continue;
+        }
+        seenSet.add(local.uri);
+        let list: LocalMediaItem[] | undefined = candidatesByAlbum.get(matchedAlbum);
+        if (list === undefined) {
+          list = [];
+          candidatesByAlbum.set(matchedAlbum, list);
+        }
+        list.push(local);
+      }
+
+      const albumList: string[] = [];
+      candidatesByAlbum.forEach((_vals: LocalMediaItem[], key: string) => {
+        albumList.push(key);
+      });
+
+      let newlyLinked: number = 0;
+      let alreadyLinked: number = 0;
+      let processedAlbums: number = 0;
+
+      for (let a: number = 0; a < albumList.length; a++) {
+        const albName: string = albumList[a];
+        const candidates: LocalMediaItem[] = candidatesByAlbum.get(albName) || [];
+        processedAlbums++;
+        emit(`正在核对相册「${albName}」(${processedAlbums}/${albumList.length})...`, processedAlbums, albumList.length);
+
+        const existingUris: Set<string> = await this.gallery.listUserAlbumAssetUris(albName);
+        const toAdd: photoAccessHelper.PhotoAsset[] = [];
+        for (let j: number = 0; j < candidates.length; j++) {
+          const item: LocalMediaItem = candidates[j];
+          if (existingUris.has(item.uri)) {
+            alreadyLinked++;
+          } else if (item.photoAsset !== null) {
+            toAdd.push(item.photoAsset);
+          }
+        }
+
+        const chunkSize: number = 100;
+        let albumAdded: number = 0;
+        for (let offset: number = 0; offset < toAdd.length; offset += chunkSize) {
+          const chunk: photoAccessHelper.PhotoAsset[] = toAdd.slice(offset, offset + chunkSize);
+          albumAdded += await this.gallery.addAssetsToUserAlbumBatch(albName, chunk);
+        }
+        newlyLinked += albumAdded;
+        if (albumAdded > 0) {
+          onLog(`📁 相册「${albName}」新增归入 ${albumAdded} 项`);
+        }
+      }
+
+      if (missingAlbumNames.size > 0) {
+        const missingArr: string[] = [];
+        missingAlbumNames.forEach((name: string) => {
+          missingArr.push(name);
+        });
+        onLog(
+          `⚠️ 本机尚未创建以下同名用户相册（涉及 ${missingUserAlbumAssets} 项）：${missingArr.join('、')}。` +
+          `鸿蒙系统禁止三方应用新建相册，请先在华为图库手动新建同名相册后再次点击「同步云端相册归属」。`
+        );
+      }
+
+      const summary: string =
+        `✅ 云端相册归属核对完成：新增归册 ${newlyLinked} 项 / 已在相册 ${alreadyLinked} 项` +
+        (missingUserAlbumAssets > 0 ? ` / 缺本机相册跳过 ${missingUserAlbumAssets} 项` : '') +
+        (missingLocalCount > 0 ? ` / 本机未找到 ${missingLocalCount} 项` : '') +
+        (noAlbumCount > 0 ? ` / 云端未分册 ${noAlbumCount} 项` : '');
+      onLog(summary);
+      emit(summary, albumList.length, albumList.length, SyncRunState.COMPLETED);
+    } catch (err) {
+      const msg: string = toErrorMessage(err as Object);
+      onLog(`❌ 同步云端相册归属失败：${msg}`);
+      emit(`同步云端相册归属失败：${msg}`, prog.current, prog.total, SyncRunState.FAILED);
     } finally {
       api.close();
     }

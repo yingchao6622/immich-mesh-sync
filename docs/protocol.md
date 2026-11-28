@@ -167,6 +167,7 @@ Fields:
 - `media_type` (text, `"IMAGE"` or `"VIDEO"`)
 - `album_name` (text, optional; adds asset to matching Immich album)
 - `file` (binary file stream)
+- `live_photo_video` (binary MP4 stream, optional; used by HarmonyOS `MOVING_PHOTO` uploads — server uploads the companion video to Immich first and links `livePhotoVideoId` on the still image)
 
 Server streams upload to a temp file while computing SHA-1, checks both raw SHA-1 and `payload_sha1` aliases for dedup, runs `exifnorm` to compute `canonical_taken_at` & `exif_status`, forwards to Immich `POST /api/assets`, and records `assets` + `hash_aliases` (including `IMAGE_PAYLOAD`) + `device_assets`.
 
@@ -178,19 +179,20 @@ Query params:
 - `albums_json` (optional JSON array of album names / `null` for unassigned)
 - `order` (`"ASC"` default for pull writes, `"DESC"` for newest-first preview browsing)
 
-Returns missing `ACTIVE` assets strictly ordered by `(canonical_taken_at, immich_asset_id)`.
+Returns missing `ACTIVE` assets strictly ordered by `(canonical_taken_at, immich_asset_id)`, automatically excluding standalone child `.mov` videos that are paired to an active parent Live Photo (`live_photo_video_id`). Each item includes `tz_offset_seconds` (resolved with coordinator default TZ for older clients), optional `explicit_tz_offset_seconds` (`null` when EXIF carried no timezone, or an integer such as `0` for explicit `UTC+00:00`), and optional `live_photo_video_id`.
 
-### Step F — `GET /api/v1/sync/download/{asset_id}` & `GET /api/v1/sync/thumbnail/{asset_id}`
+### Step F — `GET /api/v1/sync/download/{asset_id}`, `GET /api/v1/sync/live-video/{video_asset_id}` & `GET /api/v1/sync/thumbnail/{asset_id}`
 - `download/{asset_id}` streams the original file from Immich `GET /api/assets/{id}/original`.
   - Optional `?patch_exif=true`: when the asset is a JPEG or PNG with `exif_status == MISSING_EXIF`, losslessly injects EXIF `DateTimeOriginal` + `OffsetTimeOriginal` without re-encoding pixels (indicated by response header `X-Exif-Patched: true`).
   - Optional `?heic_compat=jpg` (opt-in full-resolution compatibility transcode): converts an undecodable HEIC/HEIF asset to a full-resolution Q95 JPEG using container-bundled `heif-convert` (bounded to 2 concurrent transcodes, preserves EXIF or injects `canonical_taken_at` when `patch_exif=true`, returns `X-Heic-Transcoded: true` and `501 Not Implemented` if `heif-convert` is not installed). Clients only invoke this fallback when their local 64×64 HEIC decode probe fails.
+- `live-video/{video_asset_id}` fetches a paired Live Photo companion video from Immich and runs the coordinator's pure-Rust zero-transcode ISOBMFF remuxer (`QuickTime .mov` → faststart ISO BMFF `mp42` `.mp4`, stripping Apple `meta`/`mebx`/`tmcd` tracks and normalizing QuickTime `mp4a` V1/V2 → ISO V0 `esds`), returning `video/mp4` with `X-Live-Video-Remuxed: true|passthrough|fallback`. HarmonyOS writes it as native `PhotoSubtype.MOVING_PHOTO` (`IMAGE_RESOURCE` + `VIDEO_RESOURCE`); Android synthesizes a standard Android Motion Photo 1.0 `*_MP.jpg` (`GCamera:MotionPhoto` + `Container:Directory` XMP + appended MP4).
 - `thumbnail/{asset_id}?size=thumbnail|preview` proxies Immich thumbnails with private 24h caching for preview grids & lightboxes.
 
 ### Step G — `GET /api/v1/sync/device-timestamps?device_id=...`
-Returns `{ items }` mapping a device's `PRESENT` local assets to their authoritative `canonical_taken_at`, used by the client timestamp-repair tool.
+Returns `{ items }` mapping a device's `PRESENT` local assets to their authoritative `canonical_taken_at` and latest cloud `album_name`, used by both the Android timestamp-repair tool and the Android/HarmonyOS on-demand cloud album reconciliation tool.
 
 ### Step H — `POST /api/v1/sync/ack-pulled`
-After writing a batch strictly in ascending order into the native gallery, phone acknowledges each created `local_id` and its `local_sha1` (critical if `patch_exif=true` or HEIC rescue modified the file hash) and advances the device's `last_pull_taken_at` / `last_pull_asset_id` cursor.
+After writing a batch strictly in ascending order into the native gallery, phone acknowledges each created `local_id` and its `local_sha1` (critical if `patch_exif=true`, HEIC rescue, or Motion Photo assembly modified the file hash) and advances the device's `last_pull_taken_at` / `last_pull_asset_id` cursor.
 
 ### Step I — `POST /api/v1/sync/ack-cleaned`
 Phone confirms removal of `pending_local_cleanup` local files (assets already moved to retention by another device).

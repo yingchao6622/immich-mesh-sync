@@ -87,6 +87,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/sync/pull-batch", get(handle_pull_batch))
         .route("/api/v1/sync/download/{asset_id}", get(handle_download))
+        .route(
+            "/api/v1/sync/live-video/{video_asset_id}",
+            get(handle_live_video),
+        )
         .route("/api/v1/sync/thumbnail/{asset_id}", get(handle_thumbnail))
         .route("/api/v1/sync/device-timestamps", get(handle_device_timestamps))
         .route(
@@ -326,6 +330,7 @@ async fn handle_upload(
     let mut raw_sha1 = String::new();
     let mut album_name: Option<String> = None;
     let mut temp_file_guard: Option<tempfile::NamedTempFile> = None;
+    let mut live_video_guard: Option<tempfile::NamedTempFile> = None;
 
     while let Some(mut field) = multipart
         .next_field()
@@ -384,16 +389,14 @@ async fn handle_upload(
                 modified_at = s.trim().parse().unwrap_or(0);
             }
             "file" => {
-                if original_filename.is_empty() {
-                    if let Some(fname) = field.file_name() {
+                if original_filename.is_empty()
+                    && let Some(fname) = field.file_name() {
                         original_filename = fname.to_string();
                     }
-                }
-                if mime_type.is_empty() {
-                    if let Some(ct) = field.content_type() {
+                if mime_type.is_empty()
+                    && let Some(ct) = field.content_type() {
                         mime_type = ct.to_string();
                     }
-                }
 
                 // Stream chunks directly to temp file while computing SHA-1 with O(1) memory
                 let named = tempfile::NamedTempFile::new_in(&temp_dir)?;
@@ -415,6 +418,28 @@ async fn handle_upload(
                 file_size = total;
                 raw_sha1 = hex::encode(hasher.finalize());
                 temp_file_guard = Some(named);
+            }
+            "live_photo_video" => {
+                let named = tempfile::NamedTempFile::new_in(&temp_dir)?;
+                let mut async_file = tokio::fs::File::from_std(named.reopen()?);
+                let mut lv_total: usize = 0;
+                while let Some(chunk) = field
+                    .chunk()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("live_photo_video chunk error: {e}")))?
+                {
+                    lv_total += chunk.len();
+                    if lv_total > 64 * 1024 * 1024 {
+                        return Err(AppError::BadRequest(
+                            "live_photo_video exceeds 64 MB limit".to_string(),
+                        ));
+                    }
+                    async_file.write_all(&chunk).await?;
+                }
+                async_file.flush().await?;
+                if lv_total > 0 {
+                    live_video_guard = Some(named);
+                }
             }
             _ => {}
         }
@@ -452,6 +477,7 @@ async fn handle_upload(
             raw_sha1,
             album_name,
             temp_file.path(),
+            live_video_guard.as_ref().map(|f| f.path()),
         )
         .await?;
 
@@ -518,10 +544,11 @@ async fn handle_download(
                 "file exceeds 80 MB HEIC transcode limit".to_string(),
             ));
         }
+        let default_tz = state.engine.config.default_tz_offset_seconds;
         let (taken_at, tz_offset) = asset_meta
             .as_ref()
-            .map(|m| (m.canonical_taken_at, m.tz_offset_seconds))
-            .unwrap_or((0, state.engine.config.default_tz_offset_seconds));
+            .map(|m| (m.canonical_taken_at, m.tz_offset_seconds.unwrap_or(default_tz)))
+            .unwrap_or((0, default_tz));
         let jpg_bytes = state
             .engine
             .transcode_heic_to_jpg_fullres(&bytes, query.patch_exif, taken_at, tz_offset)
@@ -537,44 +564,47 @@ async fn handle_download(
     }
 
     // On-demand lossless EXIF injection for non-EXIF JPEG (APP1) and PNG (eXIf chunk) images
-    if query.patch_exif {
-        if let Some(meta) = &asset_meta {
-            let lower_name = meta.original_filename.to_lowercase();
-            let is_jpeg = meta.mime_type.eq_ignore_ascii_case("image/jpeg")
-                || lower_name.ends_with(".jpg")
-                || lower_name.ends_with(".jpeg");
-            let is_png = meta.mime_type.eq_ignore_ascii_case("image/png")
-                || lower_name.ends_with(".png");
+    if query.patch_exif
+        && let Some(meta) = &asset_meta
+    {
+        let lower_name = meta.original_filename.to_lowercase();
+        let is_jpeg = meta.mime_type.eq_ignore_ascii_case("image/jpeg")
+            || lower_name.ends_with(".jpg")
+            || lower_name.ends_with(".jpeg");
+        let is_png = meta.mime_type.eq_ignore_ascii_case("image/png")
+            || lower_name.ends_with(".png");
 
-            if meta.media_type == MediaType::Image
-                && meta.exif_status == ExifStatus::MissingExif
-                && (is_jpeg || is_png)
-                && meta.file_size <= 50 * 1024 * 1024
-            {
-                let bytes = upstream
-                    .bytes()
-                    .await
-                    .map_err(|e| AppError::Immich(format!("read upstream bytes failed: {e}")))?;
-                let patched = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-                    inject_jpeg_exif_lossless(&bytes, meta.canonical_taken_at, meta.tz_offset_seconds)
-                } else if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
-                    inject_png_exif_lossless(&bytes, meta.canonical_taken_at, meta.tz_offset_seconds)
-                } else {
-                    None
-                };
-                if let Some(patched_bytes) = patched {
-                    let mut resp = (StatusCode::OK, patched_bytes).into_response();
-                    resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
-                    resp.headers_mut()
-                        .insert("x-exif-patched", HeaderValue::from_static("true"));
-                    return Ok(resp);
-                }
-                let mut resp = (StatusCode::OK, bytes).into_response();
+        if meta.media_type == MediaType::Image
+            && meta.exif_status == ExifStatus::MissingExif
+            && (is_jpeg || is_png)
+            && meta.file_size <= 50 * 1024 * 1024
+        {
+            let bytes = upstream
+                .bytes()
+                .await
+                .map_err(|e| AppError::Immich(format!("read upstream bytes failed: {e}")))?;
+            let tz_offset = meta
+                .tz_offset_seconds
+                .unwrap_or(state.engine.config.default_tz_offset_seconds);
+            let patched = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+                inject_jpeg_exif_lossless(&bytes, meta.canonical_taken_at, tz_offset)
+            } else if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+                inject_png_exif_lossless(&bytes, meta.canonical_taken_at, tz_offset)
+            } else {
+                None
+            };
+            if let Some(patched_bytes) = patched {
+                let mut resp = (StatusCode::OK, patched_bytes).into_response();
                 resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
                 resp.headers_mut()
-                    .insert("x-exif-patched", HeaderValue::from_static("false"));
+                    .insert("x-exif-patched", HeaderValue::from_static("true"));
                 return Ok(resp);
             }
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
+            resp.headers_mut()
+                .insert("x-exif-patched", HeaderValue::from_static("false"));
+            return Ok(resp);
         }
     }
 
@@ -585,6 +615,52 @@ async fn handle_download(
     resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
     resp.headers_mut()
         .insert("x-exif-patched", HeaderValue::from_static("false"));
+    Ok(resp)
+}
+
+/// Downloads a Live Photo companion video from Immich and losslessly remuxes QuickTime `.mov`
+/// into a clean, faststart ISO BMFF `.mp4` (zero transcoding, pure Rust ISOBMFF).
+async fn handle_live_video(
+    State(state): State<AppState>,
+    Path(video_asset_id): Path<String>,
+) -> AppResult<Response> {
+    let upstream = state.engine.immich.download_original(&video_asset_id).await?;
+    let bytes = upstream
+        .bytes()
+        .await
+        .map_err(|e| AppError::Immich(format!("read live video bytes failed: {e}")))?;
+    if bytes.is_empty() {
+        return Err(AppError::Immich(format!(
+            "live video {video_asset_id} returned empty body"
+        )));
+    }
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err(AppError::BadRequest(
+            "live video exceeds 64 MB limit".to_string(),
+        ));
+    }
+
+    let raw_vec = bytes.to_vec();
+    let (out_bytes, remux_header) = tokio::task::spawn_blocking(move || {
+        match crate::isobmff::remux_to_mp4(&raw_vec) {
+            Ok(crate::isobmff::RemuxOutcome::Remuxed(mp4)) => (mp4, "true"),
+            Ok(crate::isobmff::RemuxOutcome::Passthrough(mp4)) => (mp4, "passthrough"),
+            Err(err) => {
+                tracing::warn!("pure-Rust ISOBMFF remux skipped ({err}), returning original bytes");
+                (raw_vec, "fallback")
+            }
+        }
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("join error: {e}")))?;
+
+    let mut resp = (StatusCode::OK, out_bytes).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    resp.headers_mut().insert(
+        "x-live-video-remuxed",
+        HeaderValue::from_static(remux_header),
+    );
     Ok(resp)
 }
 

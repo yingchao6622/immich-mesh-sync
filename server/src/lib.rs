@@ -3,6 +3,7 @@ pub mod config;
 pub mod error;
 pub mod exifnorm;
 pub mod immich;
+pub mod isobmff;
 pub mod logbuf;
 pub mod models;
 pub mod store;

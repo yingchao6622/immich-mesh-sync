@@ -35,11 +35,9 @@ fn detect_heif_converter() -> Option<&'static str> {
             if let Ok(out) = std::process::Command::new(candidate)
                 .arg("--version")
                 .output()
-            {
-                if out.status.success() {
+                && out.status.success() {
                     return Some(candidate);
                 }
-            }
         }
         None
     })
@@ -447,18 +445,16 @@ impl SyncEngine {
                     if gs != GlobalStatus::DeletedPermanent {
                         return Ok(Some((aid, gs)));
                     }
-                    if let Some(ref psha) = payload_clone {
-                        if let Some(live) = store.lookup_active_or_archived_by_payload_sha1(psha)? {
+                    if let Some(ref psha) = payload_clone
+                        && let Some(live) = store.lookup_active_or_archived_by_payload_sha1(psha)? {
                             return Ok(Some(live));
                         }
-                    }
                     return Ok(Some((aid, gs)));
                 }
-                if let Some(ref psha) = payload_clone {
-                    if let Some(live) = store.lookup_active_or_archived_by_payload_sha1(psha)? {
+                if let Some(ref psha) = payload_clone
+                    && let Some(live) = store.lookup_active_or_archived_by_payload_sha1(psha)? {
                         return Ok(Some(live));
                     }
-                }
                 Ok(None)
             })
             .await
@@ -610,6 +606,7 @@ impl SyncEngine {
         raw_sha1: String,
         album_name: Option<String>,
         temp_file_path: &Path,
+        live_video_path: Option<&Path>,
     ) -> AppResult<UploadResponse> {
         let now = Utc::now().timestamp();
         let norm_sha1 = raw_sha1.to_lowercase();
@@ -629,16 +626,14 @@ impl SyncEngine {
             let sha = norm_sha1.clone();
             let psha = payload_sha1.clone();
             tokio::task::spawn_blocking(move || -> AppResult<Option<(String, GlobalStatus)>> {
-                if let Some((aid, gs)) = store.lookup_asset_by_sha1(&sha)? {
-                    if gs != GlobalStatus::DeletedPermanent {
+                if let Some((aid, gs)) = store.lookup_asset_by_sha1(&sha)?
+                    && gs != GlobalStatus::DeletedPermanent {
                         return Ok(Some((aid, gs)));
                     }
-                }
-                if let Some(ref p) = psha {
-                    if let Some(live) = store.lookup_active_or_archived_by_payload_sha1(p)? {
+                if let Some(ref p) = psha
+                    && let Some(live) = store.lookup_active_or_archived_by_payload_sha1(p)? {
                         return Ok(Some(live));
                     }
-                }
                 Ok(None)
             })
             .await
@@ -670,21 +665,26 @@ impl SyncEngine {
                 .await
                 .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
 
-            let (taken_at, tz_offset, exif_status) = existing
-                .map(|a| (a.canonical_taken_at, a.tz_offset_seconds, a.exif_status))
-                .unwrap_or((
-                    device_taken_at,
-                    self.config.default_tz_offset_seconds,
-                    ExifStatus::Ok,
-                ));
+            let (taken_at, explicit_tz, exif_status, live_vid) = existing
+                .map(|a| {
+                    (
+                        a.canonical_taken_at,
+                        a.tz_offset_seconds,
+                        a.exif_status,
+                        a.live_photo_video_id,
+                    )
+                })
+                .unwrap_or((device_taken_at, None, ExifStatus::Ok, None));
 
             return Ok(UploadResponse {
                 immich_asset_id: existing_id,
                 raw_sha1: norm_sha1,
                 canonical_taken_at: taken_at,
-                tz_offset_seconds: tz_offset,
+                tz_offset_seconds: explicit_tz.unwrap_or(self.config.default_tz_offset_seconds),
+                explicit_tz_offset_seconds: explicit_tz,
                 exif_status,
                 duplicate: true,
+                live_photo_video_id: live_vid,
             });
         }
 
@@ -705,6 +705,46 @@ impl SyncEngine {
             DateTime::<Utc>::from_timestamp(device_modified_at, 0).unwrap_or(created_dt);
 
         let device_asset_id = format!("{}-{}", device_id, local_id);
+
+        // If client attached a companion live/moving photo MP4 (e.g. HarmonyOS MOVING_PHOTO),
+        // upload the companion video to Immich first so the still image links to it via livePhotoVideoId.
+        let mut uploaded_live_video_id: Option<String> = None;
+        if media_type == MediaType::Image
+            && let Some(lv_path) = live_video_path
+        {
+            let stem = std::path::Path::new(&original_filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("live_photo");
+            let video_filename = format!("{stem}.mp4");
+            let video_device_asset_id = format!("{device_asset_id}:live");
+            match self
+                .immich
+                .upload_asset_file(
+                    lv_path,
+                    &video_filename,
+                    "video/mp4",
+                    &device_id,
+                    &video_device_asset_id,
+                    created_dt,
+                    modified_dt,
+                    None,
+                )
+                .await
+            {
+                Ok(vid_out) => {
+                    uploaded_live_video_id = Some(vid_out.id);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "companion live photo video upload failed for '{}': {} (continuing with still image)",
+                        original_filename,
+                        e
+                    );
+                }
+            }
+        }
+
         let outcome = self
             .immich
             .upload_asset_file(
@@ -715,13 +755,19 @@ impl SyncEngine {
                 &device_asset_id,
                 created_dt,
                 modified_dt,
+                uploaded_live_video_id.as_deref(),
             )
             .await?;
 
-        if let Some(ref album) = clean_album {
-            if let Err(e) = self.immich.ensure_album_and_add_asset(album, &outcome.id).await {
-                tracing::warn!("failed to add uploaded asset {} to Immich album '{}': {}", outcome.id, album, e);
-            }
+        if let Some(ref album) = clean_album
+            && let Err(e) = self.immich.ensure_album_and_add_asset(album, &outcome.id).await
+        {
+            tracing::warn!(
+                "failed to add uploaded asset {} to Immich album '{}': {}",
+                outcome.id,
+                album,
+                e
+            );
         }
 
         let asset_rec = AssetRecord {
@@ -735,7 +781,7 @@ impl SyncEngine {
             tz_offset_seconds: norm_time.tz_offset_seconds,
             exif_status: norm_time.exif_status,
             global_status: GlobalStatus::Active,
-            live_photo_video_id: None,
+            live_photo_video_id: uploaded_live_video_id.clone(),
             album_name: clean_album,
             updated_at: now,
         };
@@ -770,14 +816,19 @@ impl SyncEngine {
             immich_asset_id: outcome.id,
             raw_sha1: norm_sha1,
             canonical_taken_at: norm_time.canonical_taken_at,
-            tz_offset_seconds: norm_time.tz_offset_seconds,
+            tz_offset_seconds: norm_time
+                .tz_offset_seconds
+                .unwrap_or(self.config.default_tz_offset_seconds),
+            explicit_tz_offset_seconds: norm_time.tz_offset_seconds,
             exif_status: norm_time.exif_status,
             duplicate: outcome.duplicate,
+            live_photo_video_id: uploaded_live_video_id,
         })
     }
 
     pub async fn pull_batch(&self, query: PullBatchQuery) -> AppResult<PullBatchResponse> {
         let store = self.store.clone();
+        let default_tz = self.config.default_tz_offset_seconds;
         let limit = query.limit.unwrap_or(200).clamp(1, 1000);
         let albums_filter: Option<Vec<Option<String>>> = match query.albums_json {
             Some(ref raw) if !raw.trim().is_empty() => {
@@ -813,6 +864,7 @@ impl SyncEngine {
                 albums_filter.as_deref(),
                 descending,
                 limit,
+                default_tz,
             )?;
 
             let fallback_cursor = (
@@ -1166,13 +1218,12 @@ impl SyncEngine {
             ));
         }
 
-        if patch_exif && canonical_taken_at > 0 {
-            if let Some(patched) =
+        if patch_exif && canonical_taken_at > 0
+            && let Some(patched) =
                 inject_jpeg_exif_lossless(&jpg_bytes, canonical_taken_at, tz_offset_seconds)
             {
                 jpg_bytes = patched;
             }
-        }
 
         Ok(jpg_bytes)
     }

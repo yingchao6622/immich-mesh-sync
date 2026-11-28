@@ -151,7 +151,10 @@ data class UploadResponse(
     @SerialName("immich_asset_id") val immichAssetId: String,
     @SerialName("raw_sha1") val rawSha1: String,
     @SerialName("canonical_taken_at") val canonicalTakenAt: Long,
+    @SerialName("tz_offset_seconds") val tzOffsetSeconds: Int = 0,
+    @SerialName("explicit_tz_offset_seconds") val explicitTzOffsetSeconds: Int? = null,
     val duplicate: Boolean,
+    @SerialName("live_photo_video_id") val livePhotoVideoId: String? = null,
 )
 
 @Serializable
@@ -164,8 +167,10 @@ data class PullAssetItemDto(
     @SerialName("file_size") val fileSize: Long,
     @SerialName("canonical_taken_at") val canonicalTakenAt: Long,
     @SerialName("tz_offset_seconds") val tzOffsetSeconds: Int,
+    @SerialName("explicit_tz_offset_seconds") val explicitTzOffsetSeconds: Int? = null,
     @SerialName("exif_status") val exifStatus: String,
     @SerialName("album_name") val albumName: String? = null,
+    @SerialName("live_photo_video_id") val livePhotoVideoId: String? = null,
 )
 
 @Serializable
@@ -211,6 +216,7 @@ data class DeviceTimestampItemDto(
     @SerialName("media_type") val mediaType: String,
     @SerialName("mime_type") val mimeType: String,
     @SerialName("original_filename") val originalFilename: String,
+    @SerialName("album_name") val albumName: String? = null,
 )
 
 @Serializable
@@ -520,6 +526,48 @@ class CoordinatorApi(
                 }
             }
         }.getOrNull()
+    }
+
+    /**
+     * Downloads a coordinator-remuxed faststart ISO MP4 companion video for a Live/Motion Photo.
+     * Returns true if a valid non-empty video file was written to [targetFile].
+     */
+    fun downloadLiveVideoToFile(
+        videoAssetId: String,
+        targetFile: File,
+        onBytesTransferred: ((Long) -> Unit)? = null,
+    ): Boolean {
+        val url = "$base/api/v1/sync/live-video/$videoAssetId"
+        val httpReq = authBuilder(url).get().build()
+        return try {
+            client.newCall(httpReq).execute().use { resp ->
+                if (!resp.isSuccessful) return false
+                val body = resp.body ?: return false
+                var written = 0L
+                body.byteStream().use { input ->
+                    FileOutputStream(targetFile).use { out ->
+                        val buf = ByteArray(128 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            written += n
+                            onBytesTransferred?.invoke(n.toLong())
+                        }
+                        out.fd.sync()
+                    }
+                }
+                if (written <= 16L) {
+                    targetFile.delete()
+                    false
+                } else {
+                    true
+                }
+            }
+        } catch (_: Throwable) {
+            targetFile.delete()
+            false
+        }
     }
 
     fun ackPulled(req: AckPulledRequest): AckPulledResponse {

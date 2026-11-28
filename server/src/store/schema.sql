@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS assets (
     file_size           INTEGER NOT NULL,
     canonical_taken_at  INTEGER NOT NULL,
     tz_offset_seconds   INTEGER NOT NULL DEFAULT 28800,
+    tz_offset_explicit  INTEGER,
     exif_status         TEXT NOT NULL DEFAULT 'OK',
     global_status       TEXT NOT NULL DEFAULT 'ACTIVE',
     live_photo_video_id TEXT,
@@ -24,6 +25,9 @@ CREATE INDEX IF NOT EXISTS idx_assets_raw_sha1
 
 CREATE INDEX IF NOT EXISTS idx_assets_pull_order
     ON assets(global_status, canonical_taken_at ASC, immich_asset_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_assets_live_photo_video_id
+    ON assets(live_photo_video_id) WHERE live_photo_video_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS hash_aliases (
     sha1            TEXT PRIMARY KEY,

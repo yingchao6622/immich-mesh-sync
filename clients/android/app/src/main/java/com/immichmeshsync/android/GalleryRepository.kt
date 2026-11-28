@@ -52,7 +52,9 @@ data class PreparedPullFile(
     val heicRescued: Boolean = false,
     val heicRescueSource: String? = null, // "local" | "server"
     val extOrExifRepaired: Boolean = false,
+    val motionPhotoAssembled: Boolean = false,
     val extraTempFileToDelete: File? = null,
+    val extraTempFilesToDelete: List<File> = emptyList(),
 )
 
 private enum class SniffedImageFormat(
@@ -467,8 +469,12 @@ class GalleryRepository(private val context: Context) {
         return bmp
     }
 
-    private fun formatWallClockExif(canonicalTakenAt: Long, tzOffsetSeconds: Int): Pair<String, String> {
-        val effectiveTz = if (tzOffsetSeconds != 0) {
+    private fun formatWallClockExif(
+        canonicalTakenAt: Long,
+        tzOffsetSeconds: Int,
+        explicitTzOffsetSeconds: Int? = null,
+    ): Pair<String, String> {
+        val effectiveTz = explicitTzOffsetSeconds ?: if (tzOffsetSeconds != 0) {
             tzOffsetSeconds
         } else {
             TimeZone.getDefault().getOffset(canonicalTakenAt * 1000L) / 1000
@@ -505,6 +511,7 @@ class GalleryRepository(private val context: Context) {
         targetJpegFile: File,
         canonicalTakenAt: Long,
         tzOffsetSeconds: Int,
+        explicitTzOffsetSeconds: Int? = null,
     ): Boolean {
         return runCatching {
             val dst = ExifInterface(targetJpegFile.absolutePath)
@@ -539,7 +546,11 @@ class GalleryRepository(private val context: Context) {
                 }
             }
             if (!hasOriginalDate && canonicalTakenAt > 0L) {
-                val (dtStr, offsetStr) = formatWallClockExif(canonicalTakenAt, tzOffsetSeconds)
+                val (dtStr, offsetStr) = formatWallClockExif(
+                    canonicalTakenAt,
+                    tzOffsetSeconds,
+                    explicitTzOffsetSeconds,
+                )
                 dst.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dtStr)
                 dst.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, dtStr)
                 dst.setAttribute(ExifInterface.TAG_DATETIME, dtStr)
@@ -639,6 +650,7 @@ class GalleryRepository(private val context: Context) {
                             targetJpegFile = jpgFile,
                             canonicalTakenAt = item.canonicalTakenAt,
                             tzOffsetSeconds = item.tzOffsetSeconds,
+                            explicitTzOffsetSeconds = item.explicitTzOffsetSeconds,
                         )
                         true
                     }.getOrDefault(false)
@@ -691,6 +703,7 @@ class GalleryRepository(private val context: Context) {
                         targetJpegFile = jpgFile,
                         canonicalTakenAt = item.canonicalTakenAt,
                         tzOffsetSeconds = item.tzOffsetSeconds,
+                        explicitTzOffsetSeconds = item.explicitTzOffsetSeconds,
                     )
                     val newSha1 = computeFileSha1Hex(jpgFile)
                     val jpgFilename = replaceFileExtension(item.originalFilename, ".jpg")
@@ -752,7 +765,11 @@ class GalleryRepository(private val context: Context) {
             if (needsDatePatch) {
                 val saved = runCatching {
                     val exif = ExifInterface(downloadedFile.absolutePath)
-                    val (dtStr, offsetStr) = formatWallClockExif(item.canonicalTakenAt, item.tzOffsetSeconds)
+                    val (dtStr, offsetStr) = formatWallClockExif(
+                        item.canonicalTakenAt,
+                        item.tzOffsetSeconds,
+                        item.explicitTzOffsetSeconds,
+                    )
                     exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dtStr)
                     exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, dtStr)
                     exif.setAttribute(ExifInterface.TAG_DATETIME, dtStr)
@@ -780,6 +797,298 @@ class GalleryRepository(private val context: Context) {
             exifPatched = finalPatched,
             extOrExifRepaired = repaired,
         )
+    }
+
+    /**
+     * Synthesizes a standards-compliant Android Motion Photo 1.0 JPEG (`*_MP.jpg` with XMP
+     * `GCamera:MotionPhoto="1"` + `Container:Directory` + appended remuxed `.mp4`) when a pulled
+     * image carries a companion Live Photo video (`live_photo_video_id`).
+     *
+     * - For JPEG stills: zero pixel re-encoding (losslessly injects Motion Photo XMP APP1 and appends MP4).
+     * - For HEIC stills (e.g. iOS Live Photos): decodes via native ImageDecoder -> Q95 JPEG with full
+     *   EXIF preserved so Google Photos, Xiaomi, Samsung, OPPO, and Vivo galleries all play it natively.
+     * - On any unexpected error: returns [prepared] untouched so the still photo still syncs safely.
+     */
+    fun assembleAndroidMotionPhotoIfApplicable(
+        item: PullAssetItemDto,
+        prepared: PreparedPullFile,
+        liveMp4File: File,
+    ): PreparedPullFile {
+        if (item.mediaType.equals("VIDEO", ignoreCase = true)) return prepared
+        if (!liveMp4File.exists() || liveMp4File.length() <= 16L) return prepared
+
+        val sniffed = sniffImageFormat(prepared.file)
+        val extraTemps = ArrayList<File>()
+        prepared.extraTempFileToDelete?.let { extraTemps.add(it) }
+        extraTemps.addAll(prepared.extraTempFilesToDelete)
+
+        var baseJpegFile: File? = null
+        var tempConvertedJpg: File? = null
+
+        try {
+            when (sniffed) {
+                SniffedImageFormat.JPEG -> {
+                    baseJpegFile = prepared.file
+                }
+                SniffedImageFormat.HEIC -> {
+                    // Convert decodable iOS Live Photo HEIC -> Q95 JPEG with full EXIF preserved
+                    // for universal Android Motion Photo gallery playback.
+                    val bmp = runCatching {
+                        val src = ImageDecoder.createSource(prepared.file)
+                        ImageDecoder.decodeBitmap(src) { decoder, _, _ ->
+                            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        }
+                    }.getOrNull() ?: return prepared
+                    val conv = File(prepared.file.parentFile, "${item.immichAssetId}_mp_base.jpg")
+                    try {
+                        FileOutputStream(conv).use { out ->
+                            check(bmp.compress(Bitmap.CompressFormat.JPEG, 95, out)) { "JPEG compress failed" }
+                            out.fd.sync()
+                        }
+                    } finally {
+                        bmp.recycle()
+                    }
+                    copyOrPatchExifToJpeg(
+                        sourceOriginalFile = prepared.file,
+                        targetJpegFile = conv,
+                        canonicalTakenAt = item.canonicalTakenAt,
+                        tzOffsetSeconds = item.tzOffsetSeconds,
+                        explicitTzOffsetSeconds = item.explicitTzOffsetSeconds,
+                    )
+                    tempConvertedJpg = conv
+                    baseJpegFile = conv
+                }
+                else -> return prepared
+            }
+
+            val srcJpeg = baseJpegFile ?: return prepared
+            val jpegBytes = srcJpeg.readBytes()
+            val mp4Len = liveMp4File.length()
+            val motionFile = File(prepared.file.parentFile, "${item.immichAssetId}_motion.jpg")
+
+            val ok = writeAndroidMotionPhotoJpeg(jpegBytes, liveMp4File, mp4Len, motionFile)
+            if (!ok) {
+                motionFile.delete()
+                tempConvertedJpg?.delete()
+                return prepared
+            }
+            tempConvertedJpg?.delete()
+
+            val newSha1 = computeFileSha1Hex(motionFile)
+            val mpFilename = toMotionPhotoJpgFilename(prepared.filename)
+            extraTemps.add(motionFile)
+
+            return prepared.copy(
+                file = motionFile,
+                filename = mpFilename,
+                mimeType = "image/jpeg",
+                sha1Hex = newSha1,
+                exifPatched = true,
+                motionPhotoAssembled = true,
+                extraTempFileToDelete = motionFile,
+                extraTempFilesToDelete = extraTemps,
+            )
+        } catch (_: Throwable) {
+            tempConvertedJpg?.delete()
+            return prepared
+        }
+    }
+
+    private fun toMotionPhotoJpgFilename(filename: String): String {
+        val dot = filename.lastIndexOf('.')
+        val stem = if (dot > 0) filename.substring(0, dot) else filename
+        return if (stem.endsWith("MP", ignoreCase = true)) {
+            "$stem.jpg"
+        } else {
+            "${stem}_MP.jpg"
+        }
+    }
+
+    private fun buildMotionPhotoXmpApp1(mp4Length: Long): ByteArray {
+        val xmpXml = buildString {
+            append("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"ImmichMeshSync\">")
+            append("<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">")
+            append("<rdf:Description rdf:about=\"\"")
+            append(" xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\"")
+            append(" xmlns:Container=\"http://ns.google.com/photos/1.0/container/\"")
+            append(" xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\"")
+            append(" GCamera:MotionPhoto=\"1\"")
+            append(" GCamera:MotionPhotoVersion=\"1\"")
+            append(" GCamera:MotionPhotoPresentationTimestampUs=\"-1\">")
+            append("<Container:Directory><rdf:Seq>")
+            append("<rdf:li rdf:parseType=\"Resource\">")
+            append("<Container:Item Item:Mime=\"image/jpeg\" Item:Semantic=\"Primary\" Item:Length=\"0\" Item:Padding=\"0\"/>")
+            append("</rdf:li>")
+            append("<rdf:li rdf:parseType=\"Resource\">")
+            append("<Container:Item Item:Mime=\"video/mp4\" Item:Semantic=\"MotionPhoto\" Item:Length=\"$mp4Length\" Item:Padding=\"0\"/>")
+            append("</rdf:li>")
+            append("</rdf:Seq></Container:Directory>")
+            append("</rdf:Description></rdf:RDF></x:xmpmeta>")
+        }
+        val header = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.US_ASCII)
+        val xmlBytes = xmpXml.toByteArray(Charsets.UTF_8)
+        val segLen = 2 + header.size + xmlBytes.size
+        val out = ByteArray(2 + segLen)
+        out[0] = 0xFF.toByte()
+        out[1] = 0xE1.toByte()
+        out[2] = ((segLen ushr 8) and 0xFF).toByte()
+        out[3] = (segLen and 0xFF).toByte()
+        System.arraycopy(header, 0, out, 4, header.size)
+        System.arraycopy(xmlBytes, 0, out, 4 + header.size, xmlBytes.size)
+        return out
+    }
+
+    /**
+     * Walks JPEG segments cleanly to find the exact primary image EOI (`0xFF 0xD9`), strips any
+     * stale MotionPhoto/MicroVideo XMP APP1, inserts the canonical Motion Photo 1.0 XMP APP1 right
+     * after EXIF APP1 (preserving EXIF), and appends [mp4File] immediately after `0xFF 0xD9`.
+     */
+    private fun writeAndroidMotionPhotoJpeg(
+        jpeg: ByteArray,
+        mp4File: File,
+        mp4Len: Long,
+        outFile: File,
+    ): Boolean {
+        if (jpeg.size < 4 || (jpeg[0].toInt() and 0xFF) != 0xFF || (jpeg[1].toInt() and 0xFF) != 0xD8) {
+            return false
+        }
+        val xmpPrefix = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.US_ASCII)
+        val xmpApp1 = buildMotionPhotoXmpApp1(mp4Len)
+
+        var xmpWritten = false
+        var foundEoi = false
+
+        FileOutputStream(outFile).use { out ->
+            out.write(0xFF)
+            out.write(0xD8)
+
+            var pos = 2
+            while (pos < jpeg.size) {
+                if ((jpeg[pos].toInt() and 0xFF) != 0xFF) {
+                    return false
+                }
+                while (pos < jpeg.size && (jpeg[pos].toInt() and 0xFF) == 0xFF) {
+                    pos++
+                }
+                if (pos >= jpeg.size) break
+                val marker = jpeg[pos].toInt() and 0xFF
+                pos++
+
+                if (marker == 0xD9) {
+                    if (!xmpWritten) {
+                        out.write(xmpApp1)
+                        xmpWritten = true
+                    }
+                    out.write(0xFF)
+                    out.write(0xD9)
+                    foundEoi = true
+                    break
+                }
+                if (marker in 0xD0..0xD7 || marker == 0x01 || marker == 0x00) {
+                    out.write(0xFF)
+                    out.write(marker)
+                    continue
+                }
+                if (pos + 2 > jpeg.size) return false
+                val segLen = ((jpeg[pos].toInt() and 0xFF) shl 8) or (jpeg[pos + 1].toInt() and 0xFF)
+                if (segLen < 2 || pos + segLen > jpeg.size) return false
+
+                if (marker == 0xDA) {
+                    // Start of Scan: ensure XMP APP1 is written before SOS
+                    if (!xmpWritten) {
+                        out.write(xmpApp1)
+                        xmpWritten = true
+                    }
+                    // Write SOS header
+                    out.write(0xFF)
+                    out.write(0xDA)
+                    out.write(jpeg, pos, segLen)
+                    pos += segLen
+
+                    // Walk entropy-coded scan bytes until next non-stuffed, non-RST marker
+                    val scanStart = pos
+                    while (pos < jpeg.size) {
+                        if ((jpeg[pos].toInt() and 0xFF) == 0xFF) {
+                            var nextPos = pos + 1
+                            while (nextPos < jpeg.size && (jpeg[nextPos].toInt() and 0xFF) == 0xFF) {
+                                nextPos++
+                            }
+                            if (nextPos >= jpeg.size) {
+                                pos = jpeg.size
+                                break
+                            }
+                            val nextMarker = jpeg[nextPos].toInt() and 0xFF
+                            if (nextMarker == 0x00 || nextMarker in 0xD0..0xD7) {
+                                // Byte-stuffed 0xFF or restart marker -> stay inside entropy scan
+                                pos = nextPos + 1
+                                continue
+                            }
+                            // Reached a real marker (EOI 0xD9 or another scan segment in progressive JPEG)
+                            out.write(jpeg, scanStart, pos - scanStart)
+                            break
+                        }
+                        pos++
+                    }
+                    if (pos >= jpeg.size) {
+                        out.write(jpeg, scanStart, jpeg.size - scanStart)
+                        break
+                    }
+                    continue
+                }
+
+                // Skip any stale MotionPhoto/MicroVideo XMP APP1 so we write a single clean directory
+                var isStaleMotionXmp = false
+                if (marker == 0xE1 && segLen > 2 + xmpPrefix.size) {
+                    var matchesPrefix = true
+                    for (k in xmpPrefix.indices) {
+                        if (jpeg[pos + 2 + k] != xmpPrefix[k]) {
+                            matchesPrefix = false
+                            break
+                        }
+                    }
+                    if (matchesPrefix) {
+                        val bodyText = String(jpeg, pos + 2 + xmpPrefix.size, segLen - 2 - xmpPrefix.size, Charsets.UTF_8)
+                        if (bodyText.contains("MotionPhoto") || bodyText.contains("MicroVideo")) {
+                            isStaleMotionXmp = true
+                        }
+                    }
+                }
+
+                if (!isStaleMotionXmp) {
+                    out.write(0xFF)
+                    out.write(marker)
+                    out.write(jpeg, pos, segLen)
+
+                    // Insert our Motion Photo XMP right after EXIF APP1 (so EXIF remains first)
+                    if (!xmpWritten && marker == 0xE1 && segLen >= 8 &&
+                        jpeg[pos + 2] == 'E'.code.toByte() &&
+                        jpeg[pos + 3] == 'x'.code.toByte() &&
+                        jpeg[pos + 4] == 'i'.code.toByte() &&
+                        jpeg[pos + 5] == 'f'.code.toByte()
+                    ) {
+                        out.write(xmpApp1)
+                        xmpWritten = true
+                    }
+                }
+                pos += segLen
+            }
+
+            if (!foundEoi) {
+                return false
+            }
+
+            // Append the remuxed faststart MP4 bytes immediately after JPEG EOI
+            FileInputStream(mp4File).use { mp4In ->
+                val buf = ByteArray(128 * 1024)
+                while (true) {
+                    val n = mp4In.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                }
+            }
+            out.fd.sync()
+        }
+        return true
     }
 
     /**
@@ -986,6 +1295,80 @@ class GalleryRepository(private val context: Context) {
 
         val finalModSec = (file.lastModified() / 1000L).takeIf { it > 0L } ?: canonicalTakenAtSec
         return finalModSec
+    }
+
+    /**
+     * Reconciles a single already-synced local MediaStore asset's folder (`RELATIVE_PATH`)
+     * to match its updated cloud Immich album without changing MediaStore `_id` (`local_id`).
+     *
+     * Returns `"moved"`, `"unchanged"`, `"missing"`, or `"skipped"` (e.g. owned by another app
+     * under Android Scoped Storage where MediaProvider forbids moving `RELATIVE_PATH`).
+     */
+    fun reconcileLocalAlbum(
+        localId: String,
+        desiredAlbum: String,
+        isVideo: Boolean,
+        canonicalTakenAtSec: Long,
+        defaultAlbumName: String = "Camera",
+    ): String {
+        val cleanDesired = desiredAlbum.trim()
+        if (cleanDesired.isEmpty()) return "unchanged"
+        val (collection, rowId) = parseLocalId(localId) ?: return "missing"
+        val uri = ContentUris.withAppendedId(collection, rowId)
+
+        var currentRelPath: String? = null
+        val proj = arrayOf(MediaStore.MediaColumns.RELATIVE_PATH)
+        resolver.query(uri, proj, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                currentRelPath = c.getString(0) ?: ""
+            }
+        }
+        val curRaw = currentRelPath ?: return "missing"
+        val curNorm = curRaw.trim('/')
+
+        val (rootDir, targetAlbum) = resolveTargetAlbumDir(cleanDesired, defaultAlbumName)
+        val scopedRoot = if (isVideo && rootDir == Environment.DIRECTORY_PICTURES) {
+            Environment.DIRECTORY_MOVIES
+        } else {
+            rootDir
+        }
+        val primaryNorm = "$rootDir/$targetAlbum"
+        val scopedNorm = "$scopedRoot/$targetAlbum"
+        if (curNorm.equals(primaryNorm, ignoreCase = true) ||
+            curNorm.equals(scopedNorm, ignoreCase = true)
+        ) {
+            return "unchanged"
+        }
+
+        val targetRelPath = "$scopedNorm/"
+        val movedRows = runCatching {
+            val cv = ContentValues().apply {
+                put(MediaStore.MediaColumns.RELATIVE_PATH, targetRelPath)
+            }
+            resolver.update(uri, cv, null, null)
+        }.getOrDefault(0)
+
+        if (movedRows <= 0) {
+            return "skipped"
+        }
+
+        // Preserve original capture mtime & DATE_TAKEN after MediaStore folder move (best-effort)
+        if (canonicalTakenAtSec > 0L) {
+            val takenMs = canonicalTakenAtSec * 1000L
+            runCatching {
+                queryPathAndModSec(uri)?.first?.let { newPath ->
+                    val movedFile = File(newPath)
+                    if (movedFile.exists()) {
+                        movedFile.setLastModified(takenMs)
+                    }
+                }
+                val cvDate = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DATE_TAKEN, takenMs)
+                }
+                resolver.update(uri, cvDate, null, null)
+            }
+        }
+        return "moved"
     }
 
     /**

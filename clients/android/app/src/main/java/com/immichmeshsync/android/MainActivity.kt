@@ -408,6 +408,22 @@ private fun ImmichMeshSyncApp(
         }
     }
 
+    fun triggerSyncCloudAlbums() {
+        if (isBusy) return
+        toolBusy = true
+        if (settings.keepScreenOn) onKeepScreenOn(true)
+        scope.launch {
+            try {
+                runner.reconcileSyncedAlbums(settings = settings, onLog = ::appendLog)
+            } catch (t: Throwable) {
+                appendLog("❌ 同步云端相册归属失败：${t.message}")
+            } finally {
+                toolBusy = false
+                onKeepScreenOn(false)
+            }
+        }
+    }
+
     fun finishAckCleaned(cleanedIds: List<String>) {
         if (cleanedIds.isEmpty()) {
             appendLog("⏭️ 未删除任何本机文件")
@@ -567,6 +583,7 @@ private fun ImmichMeshSyncApp(
                     onRequestPermission = ::requestGalleryPermissions,
                     onRequestAllFilesPermission = ::requestAllFilesPermission,
                     onRepairTimestamps = ::triggerRepairTimestamps,
+                    onSyncCloudAlbums = ::triggerSyncCloudAlbums,
                     onOpenLogs = { currentTab = AppTab.LOGS },
                     onOpenPreview = { currentTab = AppTab.PREVIEW },
                 )
@@ -679,6 +696,7 @@ private fun SyncDashboardTab(
     onRequestPermission: () -> Unit,
     onRequestAllFilesPermission: () -> Unit,
     onRepairTimestamps: () -> Unit,
+    onSyncCloudAlbums: () -> Unit,
     onOpenLogs: () -> Unit,
     onOpenPreview: () -> Unit,
 ) {
@@ -971,6 +989,15 @@ private fun SyncDashboardTab(
                         Spacer(Modifier.width(4.dp))
                         Text("校准已拉取时间", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                }
+                OutlinedButton(
+                    onClick = onSyncCloudAlbums,
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("同步云端相册归属（按 Immich 更新）")
                 }
                 if (!hasAllFilesAccess) {
                     Text(

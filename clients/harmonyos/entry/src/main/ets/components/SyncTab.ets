@@ -48,6 +48,7 @@ export struct SyncTab {
   onPauseOrResume: () => void = () => {};
   onStopSync: () => void = () => {};
   onOpenPreviewTab: () => void = () => {};
+  onSyncCloudAlbums: () => void = () => {};
 
   private stateBadgeColor(state: SyncRunState): string {
     switch (state) {
@@ -284,6 +285,15 @@ export struct SyncTab {
               .onClick(() => this.onBootstrapImmich())
           }
           .width('100%')
+
+          Button('同步云端相册归属（按 Immich 更新）')
+            .width('100%')
+            .height(38)
+            .type(ButtonType.Capsule)
+            .backgroundColor('#F5F3FF')
+            .fontColor('#6D28D9')
+            .enabled(!this.isBusy)
+            .onClick(() => this.onSyncCloudAlbums())
         }
         .width('100%')
         .padding(16)

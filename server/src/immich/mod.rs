@@ -28,7 +28,7 @@ pub struct ImmichAssetSummary {
     pub original_filename: String,
     pub file_size: i64,
     pub taken_at: i64,
-    pub tz_offset_seconds: i32,
+    pub tz_offset_seconds: Option<i32>,
     pub exif_status: ExifStatus,
     pub global_status: GlobalStatus,
     pub live_photo_video_id: Option<String>,
@@ -89,11 +89,10 @@ impl ImmichClient {
     }
 
     pub async fn detect_server_info(&self) -> AppResult<ImmichServerInfo> {
-        if let Ok(guard) = self.server_info.read() {
-            if let Some(info) = guard.clone() {
+        if let Ok(guard) = self.server_info.read()
+            && let Some(info) = guard.clone() {
                 return Ok(info);
             }
-        }
 
         let url = format!("{}/api/server/version", self.base_url);
         let resp = self
@@ -381,8 +380,8 @@ impl ImmichClient {
             }
 
             let mut found_id = None;
-            if resp.status().is_success() {
-                if let Ok(albums) = resp.json::<Vec<AlbumDto>>().await {
+            if resp.status().is_success()
+                && let Ok(albums) = resp.json::<Vec<AlbumDto>>().await {
                     if let Ok(mut cache) = self.album_cache.write() {
                         for a in &albums {
                             cache.insert(a.album_name.clone(), a.id.clone());
@@ -393,7 +392,6 @@ impl ImmichClient {
                         .find(|a| a.album_name == trimmed)
                         .map(|a| a.id);
                 }
-            }
 
             if let Some(id) = found_id {
                 id
@@ -547,16 +545,14 @@ impl ImmichClient {
         if let Some(ids) = self
             .fetch_album_asset_ids_via_timeline(album_id, album_name)
             .await
-        {
-            if !ids.is_empty() {
+            && !ids.is_empty() {
                 return ids;
             }
-        }
 
         // 2. Fallback path: GET /api/albums/{id} embedded `assets` (Immich v1/v2)
         let detail_url = format!("{}/api/albums/{}", self.base_url, album_id);
-        if let Ok(r) = self.http.get(&detail_url).send().await {
-            if r.status().is_success() {
+        if let Ok(r) = self.http.get(&detail_url).send().await
+            && r.status().is_success() {
                 #[derive(Deserialize)]
                 struct AlbumAssetRef {
                     id: String,
@@ -566,23 +562,19 @@ impl ImmichClient {
                     #[serde(default)]
                     assets: Vec<AlbumAssetRef>,
                 }
-                if let Ok(detail) = r.json::<AlbumDetail>().await {
-                    if !detail.assets.is_empty() {
+                if let Ok(detail) = r.json::<AlbumDetail>().await
+                    && !detail.assets.is_empty() {
                         return detail.assets.into_iter().map(|a| a.id).collect();
                     }
-                }
             }
-        }
 
         // 3. Final fallback: POST /api/search/metadata filtered by albumIds
         if let Some(ids) = self
             .fetch_album_asset_ids_via_search(album_id, album_name)
             .await
-        {
-            if !ids.is_empty() {
+            && !ids.is_empty() {
                 return ids;
             }
-        }
 
         Vec::new()
     }
@@ -849,14 +841,13 @@ impl ImmichClient {
                 .map_err(|e| AppError::Immich(format!("parse bulk-upload-check failed: {e}")))?;
 
             for r in parsed.results {
-                if r.action == "reject" {
-                    if let Some(asset_id) = r.asset_id {
+                if r.action == "reject"
+                    && let Some(asset_id) = r.asset_id {
                         matched.push(BulkCheckMatch {
                             local_id: r.id,
                             immich_asset_id: asset_id,
                         });
                     }
-                }
             }
         }
 
@@ -873,6 +864,7 @@ impl ImmichClient {
         device_asset_id: &str,
         file_created_at: DateTime<Utc>,
         file_modified_at: DateTime<Utc>,
+        live_photo_video_id: Option<&str>,
     ) -> AppResult<ImmichUploadOutcome> {
         let file = File::open(file_path).await?;
         let file_len = file.metadata().await?.len();
@@ -893,20 +885,24 @@ impl ImmichClient {
             .map(|i| i.is_v3)
             .unwrap_or(false);
 
-        let form = if is_v3 {
+        let mut form = if is_v3 {
             multipart::Form::new()
                 .text("filename", filename.to_string())
                 .text("fileCreatedAt", file_created_at.to_rfc3339())
                 .text("fileModifiedAt", file_modified_at.to_rfc3339())
-                .part("assetData", file_part)
         } else {
             multipart::Form::new()
                 .text("deviceAssetId", device_asset_id.to_string())
                 .text("deviceId", device_id.to_string())
                 .text("fileCreatedAt", file_created_at.to_rfc3339())
                 .text("fileModifiedAt", file_modified_at.to_rfc3339())
-                .part("assetData", file_part)
         };
+        if let Some(lp_vid) = live_photo_video_id
+            && !lp_vid.trim().is_empty()
+        {
+            form = form.text("livePhotoVideoId", lp_vid.trim().to_string());
+        }
+        let form = form.part("assetData", file_part);
 
         let url = format!("{}/api/assets", self.base_url);
         let resp = self
@@ -974,6 +970,8 @@ impl ImmichClient {
             file_size_in_byte: Option<i64>,
             #[serde(default)]
             date_time_original: Option<String>,
+            #[serde(default)]
+            time_zone: Option<String>,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -1014,15 +1012,21 @@ impl ImmichClient {
             .exif_info
             .as_ref()
             .and_then(|e| e.date_time_original.as_deref());
+        let exif_tz_str = dto
+            .exif_info
+            .as_ref()
+            .and_then(|e| e.time_zone.as_deref());
         let has_exif_dt = exif_dto
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .is_some();
-        let taken_at = exif_dto
+        let taken_at_str = exif_dto
             .or(dto.file_created_at.as_deref())
-            .or(dto.local_date_time.as_deref())
+            .or(dto.local_date_time.as_deref());
+        let taken_at = taken_at_str
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.timestamp())
             .unwrap_or_else(|| Utc::now().timestamp());
+        let tz_offset_seconds = parse_immich_tz_offset(exif_tz_str, taken_at_str);
         let exif_status = if media_type == MediaType::Image && !has_exif_dt {
             ExifStatus::MissingExif
         } else {
@@ -1059,7 +1063,7 @@ impl ImmichClient {
                 .and_then(|e| e.file_size_in_byte)
                 .unwrap_or(0),
             taken_at,
-            tz_offset_seconds: 28800,
+            tz_offset_seconds,
             exif_status,
             global_status,
             live_photo_video_id: dto.live_photo_video_id,
@@ -1127,15 +1131,14 @@ impl ImmichClient {
             Err(e) => return Err(e),
         };
 
-        if let Ok(album_map) = self.fetch_asset_album_map().await {
-            if !album_map.is_empty() {
+        if let Ok(album_map) = self.fetch_asset_album_map().await
+            && !album_map.is_empty() {
                 for a in &mut assets {
                     if let Some(name) = album_map.get(&a.id) {
                         a.album_name = Some(name.clone());
                     }
                 }
             }
-        }
 
         Ok(assets)
     }
@@ -1150,6 +1153,8 @@ impl ImmichClient {
             file_size_in_byte: Option<i64>,
             #[serde(default)]
             date_time_original: Option<String>,
+            #[serde(default)]
+            time_zone: Option<String>,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -1253,21 +1258,24 @@ impl ImmichClient {
                         .exif_info
                         .as_ref()
                         .and_then(|e| e.date_time_original.as_deref());
+                    let exif_tz_str = dto
+                        .exif_info
+                        .as_ref()
+                        .and_then(|e| e.time_zone.as_deref());
                     let exif_parsed = exif_dt_str.and_then(|s| DateTime::parse_from_rfc3339(s).ok());
-                    let fallback_parsed = dto
+                    let fallback_str = dto
                         .file_created_at
                         .as_deref()
-                        .or(dto.local_date_time.as_deref())
-                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+                        .or(dto.local_date_time.as_deref());
+                    let fallback_parsed =
+                        fallback_str.and_then(|s| DateTime::parse_from_rfc3339(s).ok());
 
                     let taken_at = exif_parsed
                         .or(fallback_parsed)
                         .map(|d| d.timestamp())
                         .unwrap_or(0);
-                    let tz_offset_seconds = exif_parsed
-                        .or(fallback_parsed)
-                        .map(|d| d.offset().local_minus_utc())
-                        .unwrap_or(28800);
+                    let tz_offset_seconds =
+                        parse_immich_tz_offset(exif_tz_str, exif_dt_str.or(fallback_str));
                     let exif_status = if media_type == MediaType::Image && exif_parsed.is_none() {
                         ExifStatus::MissingExif
                     } else {
@@ -1420,7 +1428,7 @@ impl ImmichClient {
                         .map(|d| d.timestamp())
                         .unwrap_or(0);
                     let is_img = col.is_image.get(idx).copied().unwrap_or(true);
-                    let tz_secs = col.local_offset_hours.get(idx).copied().unwrap_or(8) * 3600;
+                    let tz_secs = col.local_offset_hours.get(idx).copied().map(|h| h * 3600);
                     let lp = col.live_photo_video_id.get(idx).cloned().flatten();
 
                     out.push(ImmichAssetSummary {
@@ -1455,6 +1463,26 @@ impl ImmichClient {
 
         Ok(out)
     }
+}
+
+/// Resolve an explicit timezone offset from Immich's `exifInfo.timeZone` or a non-`Z` RFC3339 timestamp.
+/// Distinguishes explicit `UTC+00:00` (`Some(0)`) from missing/normalized-to-`Z` timezone (`None`).
+fn parse_immich_tz_offset(time_zone: Option<&str>, rfc3339_str: Option<&str>) -> Option<i32> {
+    if let Some(tz) = time_zone
+        && let Some(secs) = crate::exifnorm::parse_tz_offset(tz)
+    {
+        return Some(secs);
+    }
+    if let Some(raw) = rfc3339_str {
+        let trimmed = raw.trim();
+        if !trimmed.ends_with('Z')
+            && !trimmed.ends_with('z')
+            && let Ok(dt) = DateTime::parse_from_rfc3339(trimmed)
+        {
+            return Some(dt.offset().local_minus_utc());
+        }
+    }
+    None
 }
 
 fn infer_mime_type(filename: &str, media_type: MediaType) -> String {
@@ -1521,10 +1549,9 @@ pub fn normalize_immich_checksum(raw: &str) -> String {
         return trimmed.to_lowercase();
     }
     use base64::Engine;
-    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
-        if bytes.len() == 20 {
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed)
+        && bytes.len() == 20 {
             return hex::encode(bytes);
         }
-    }
     trimmed.to_lowercase()
 }

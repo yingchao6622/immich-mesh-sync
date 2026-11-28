@@ -215,8 +215,8 @@ async fn mock_update_assets(
     st.last_update_payload = Some(body.clone());
     if let Some(ids) = body["ids"].as_array() {
         for id in ids {
-            if let Some(id_str) = id.as_str() {
-                if let Some(asset) = st.assets.get_mut(id_str) {
+            if let Some(id_str) = id.as_str()
+                && let Some(asset) = st.assets.get_mut(id_str) {
                     if let Some(vis) = body["visibility"].as_str() {
                         asset.visibility = vis.to_string();
                         asset.is_archived = vis == "archive";
@@ -226,7 +226,6 @@ async fn mock_update_assets(
                         asset.visibility = if arch { "archive" } else { "timeline" }.to_string();
                     }
                 }
-            }
         }
     }
     StatusCode::NO_CONTENT
@@ -343,15 +342,14 @@ async fn mock_remove_album_assets(
     Json(body): Json<Value>,
 ) -> StatusCode {
     let mut st = s.lock().unwrap();
-    if let Some((_, set)) = st.albums.get_mut(&album_id) {
-        if let Some(ids) = body["ids"].as_array() {
+    if let Some((_, set)) = st.albums.get_mut(&album_id)
+        && let Some(ids) = body["ids"].as_array() {
             for id in ids {
                 if let Some(id_str) = id.as_str() {
                     set.remove(id_str);
                 }
             }
         }
-    }
     StatusCode::OK
 }
 
@@ -784,7 +782,7 @@ async fn test_delete_circuit_breaker_and_gzip_manifest() {
             original_filename: format!("IMG_{i:04}.jpg"),
             file_size: 1024,
             canonical_taken_at: 1700000000 + i as i64,
-            tz_offset_seconds: 28800,
+            tz_offset_seconds: Some(28800),
             exif_status: ExifStatus::Ok,
             global_status: GlobalStatus::Active,
             live_photo_video_id: None,
@@ -979,7 +977,7 @@ async fn test_100k_manifest_diff_performance() {
             original_filename: format!("IMG_{i:06}.jpg"),
             file_size: 4_000_000,
             canonical_taken_at: 1600000000 + i as i64,
-            tz_offset_seconds: 28800,
+            tz_offset_seconds: Some(28800),
             exif_status: ExifStatus::Ok,
             global_status: GlobalStatus::Active,
             live_photo_video_id: None,
@@ -1843,7 +1841,7 @@ async fn test_payload_sha1_dedup_ghost_pruning_and_web_admin() {
             original_filename: "DUP.jpg".to_string(),
             file_size: 1234,
             canonical_taken_at: 1700000000,
-            tz_offset_seconds: 28800,
+            tz_offset_seconds: Some(28800),
             exif_status: ExifStatus::Ok,
             global_status: GlobalStatus::Active,
             live_photo_video_id: None,
@@ -2239,5 +2237,215 @@ async fn test_admin_v09_retention_trash_device_delete_autobootstrap_and_logs() {
         assert_eq!(dl_resp.status(), StatusCode::NOT_IMPLEMENTED);
     }
 }
+
+#[tokio::test]
+async fn test_live_photo_filtering_remux_and_moving_photo_upload() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(3, 4, 2)));
+    let mock_url = start_mock_immich(mock_state.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(mock_url, &tmp);
+
+    // Seed a parent iOS Live Photo still + its companion QuickTime .mov child in SQLite & Mock Immich
+    let now = 1_760_000_000i64;
+    let build_box = |fourcc: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    };
+    let build_full_box = |fourcc: &[u8; 4], ver: u8, flags: [u8; 3], body: &[u8]| -> Vec<u8> {
+        let mut p = Vec::with_capacity(4 + body.len());
+        p.push(ver);
+        p.extend_from_slice(&flags);
+        p.extend_from_slice(body);
+        build_box(fourcc, &p)
+    };
+
+    // Minimal valid QuickTime .mov (ftyp=qt  , mdat before moov, vide track)
+    let ftyp = build_box(b"ftyp", b"qt  \x20\x05\x03\x00qt  ");
+    let frame = b"FAKE_HEVC_LIVE_VIDEO_FRAME";
+    let mdat_off = (ftyp.len() + 8) as u32;
+    let mdat = build_box(b"mdat", frame);
+    let mut hvc1_p = vec![0u8; 78];
+    hvc1_p[7] = 1;
+    hvc1_p.extend_from_slice(&build_box(b"hvcC", &[1, 2, 3, 4]));
+    let stsd = build_full_box(b"stsd", 0, [0, 0, 0], &[&1u32.to_be_bytes()[..], &build_box(b"hvc1", &hvc1_p)].concat());
+    let stts = build_full_box(b"stts", 0, [0, 0, 0], &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 20]);
+    let stsc = build_full_box(b"stsc", 0, [0, 0, 0], &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    let stsz = build_full_box(b"stsz", 0, [0, 0, 0], &[&0u32.to_be_bytes()[..], &1u32.to_be_bytes()[..], &(frame.len() as u32).to_be_bytes()[..]].concat());
+    let stco = build_full_box(b"stco", 0, [0, 0, 0], &[&1u32.to_be_bytes()[..], &mdat_off.to_be_bytes()[..]].concat());
+    let stbl = build_box(b"stbl", &[stsd, stts, stsc, stsz, stco].concat());
+    let dinf = build_box(b"dinf", &build_full_box(b"dref", 0, [0, 0, 0], &[0, 0, 0, 1, 0, 0, 0, 12, b'u', b'r', b'l', b' ', 0, 0, 0, 1]));
+    let minf = build_box(b"minf", &[build_full_box(b"vmhd", 0, [0, 0, 1], &[0u8; 8]), dinf, stbl].concat());
+    let hdlr = build_full_box(b"hdlr", 0, [0, 0, 0], &[b"mhlr".as_slice(), b"vide".as_slice(), &[0u8; 12], b"Video\0"].concat());
+    let mdia = build_box(b"mdia", &[build_full_box(b"mdhd", 0, [0, 0, 0], &[0u8; 20]), hdlr, minf].concat());
+    let trak = build_box(b"trak", &[build_full_box(b"tkhd", 0, [0, 0, 3], &[0u8; 80]), mdia].concat());
+    let moov = build_box(b"moov", &[build_full_box(b"mvhd", 0, [0, 0, 0], &[0u8; 96]), trak].concat());
+    let sample_mov = [ftyp, mdat, moov].concat();
+
+    {
+        let mut ms = mock_state.lock().unwrap();
+        ms.assets.insert(
+            "lp-vid-1".to_string(),
+            MockImmichAsset {
+                id: "lp-vid-1".to_string(),
+                sha1_hex: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                bytes: sample_mov,
+                mime_type: "video/quicktime".to_string(),
+                filename: "IMG_LIVE.MOV".to_string(),
+                created_at_rfc3339: "2025-10-09T08:00:00Z".to_string(),
+                visibility: "timeline".to_string(),
+                is_archived: false,
+                is_trashed: false,
+            },
+        );
+    }
+
+    engine
+        .store
+        .upsert_asset(&AssetRecord {
+            immich_asset_id: "lp-img-1".to_string(),
+            raw_sha1: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            media_type: MediaType::Image,
+            mime_type: "image/jpeg".to_string(),
+            original_filename: "IMG_LIVE.JPG".to_string(),
+            file_size: 4096,
+            canonical_taken_at: now,
+            tz_offset_seconds: Some(28800),
+            exif_status: ExifStatus::Ok,
+            global_status: GlobalStatus::Active,
+            live_photo_video_id: Some("lp-vid-1".to_string()),
+            album_name: Some("Camera".to_string()),
+            updated_at: now,
+        })
+        .unwrap();
+    engine
+        .store
+        .upsert_asset(&AssetRecord {
+            immich_asset_id: "lp-vid-1".to_string(),
+            raw_sha1: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            media_type: MediaType::Video,
+            mime_type: "video/quicktime".to_string(),
+            original_filename: "IMG_LIVE.MOV".to_string(),
+            file_size: 2048,
+            canonical_taken_at: now,
+            tz_offset_seconds: Some(28800),
+            exif_status: ExifStatus::Ok,
+            global_status: GlobalStatus::Active,
+            live_photo_video_id: None,
+            album_name: Some("Camera".to_string()),
+            updated_at: now,
+        })
+        .unwrap();
+
+    // 1. Register client and verify manifest/pull_batch EXCLUDES standalone child lp-vid-1
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/devices/register",
+        json!({"device_id": "lp-phone", "platform": "harmonyos", "device_name": "Mate"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, m_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/manifest",
+        json!({"device_id": "lp-phone", "items": []}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(m_val["pull_summary"]["missing_count"], 1);
+
+    let pull_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sync/pull-batch?device_id=lp-phone&limit=50")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pull_resp.status(), StatusCode::OK);
+    let pulled: PullBatchResponse =
+        serde_json::from_slice(&pull_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pulled.items.len(), 1);
+    assert_eq!(pulled.items[0].immich_asset_id, "lp-img-1");
+    assert_eq!(pulled.items[0].live_photo_video_id.as_deref(), Some("lp-vid-1"));
+
+    // 2. Verify GET /api/v1/sync/live-video/lp-vid-1 remuxes .mov -> faststart mp42 .mp4
+    let lv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/sync/live-video/lp-vid-1")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lv_resp.status(), StatusCode::OK);
+    assert_eq!(lv_resp.headers().get(header::CONTENT_TYPE).unwrap(), "video/mp4");
+    assert_eq!(lv_resp.headers().get("x-live-video-remuxed").unwrap(), "true");
+    let mp4_bytes = lv_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&mp4_bytes[4..12], b"ftypmp42");
+
+    // 3. Verify POST /api/v1/sync/upload with companion `live_photo_video` uploads both & links ID
+    let boundary = "----LiveBoundary777";
+    let mut mp = Vec::new();
+    for (k, v) in [
+        ("device_id", "lp-phone"),
+        ("local_id", "hm:moving:1"),
+        ("original_filename", "HM_MOVING.jpg"),
+        ("media_type", "IMAGE"),
+        ("taken_at", "1760000100"),
+        ("modified_at", "1760000100"),
+    ] {
+        mp.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                .as_bytes(),
+        );
+    }
+    mp.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"live_photo_video\"; filename=\"HM_MOVING.mp4\"\r\nContent-Type: video/mp4\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mp.extend_from_slice(&mp4_bytes);
+    mp.extend_from_slice(b"\r\n");
+    mp.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"HM_MOVING.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mp.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9]);
+    mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/upload")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+                .body(Body::from(mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let up: UploadResponse =
+        serde_json::from_slice(&up_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(up.live_photo_video_id.is_some(), "still upload must record linked live_photo_video_id");
+}
+
 
 
