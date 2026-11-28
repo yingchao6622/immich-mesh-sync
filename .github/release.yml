@@ -1,0 +1,48 @@
+# Immich-style GitHub Release Changelog configuration
+changelog:
+  exclude:
+    labels:
+      - changelog:skip
+      - ignore-for-release
+  categories:
+    - title: 🚨 Breaking Changes
+      labels:
+        - changelog:breaking-change
+        - breaking-change
+
+    - title: 🔒 Security
+      labels:
+        - changelog:security
+        - security
+
+    - title: 🚀 Features
+      labels:
+        - changelog:feature
+        - enhancement
+        - feat
+
+    - title: 🌟 Enhancements
+      labels:
+        - changelog:enhancement
+        - perf
+
+    - title: 🐛 Bug fixes
+      labels:
+        - changelog:bugfix
+        - bug
+        - fix
+
+    - title: 🧰 Maintenance
+      labels:
+        - changelog:chore
+        - dependencies
+        - ci
+
+    - title: 📚 Documentation
+      labels:
+        - changelog:documentation
+        - documentation
+
+    - title: 📦 Other Changes
+      labels:
+        - "*"
