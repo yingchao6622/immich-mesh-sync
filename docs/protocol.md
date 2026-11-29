@@ -7,6 +7,7 @@ Authorization: Bearer <SYNC_TOKEN>
 ```
 
 `GET /` serves the embedded Web Admin Dashboard (HTML/JS); all dashboard API calls authenticate with the same `Authorization: Bearer <SYNC_TOKEN>` header.
+`GET /healthz` provides a lightweight unauthenticated liveness probe (`{ "status": "ok", "version": "..." }`) used by Docker `HEALTHCHECK` (`coordinator --healthcheck`).
 
 Request bodies support optional `Content-Encoding: gzip` (recommended for `/api/v1/sync/manifest` when uploading ~100k items; gzip compresses 100k items to ~1.5–2.5 MB, max body limit 64 MB).
 
@@ -14,19 +15,22 @@ Request bodies support optional `Content-Encoding: gzip` (recommended for `/api/
 
 ## 1. Health & Admin
 
+### `GET /healthz` *(No Auth)*
+Verifies Coordinator HTTP server and SQLite database liveness (`SELECT 1`) without exposing private configuration or library counts.
+
 ### `GET /api/v1/health`
 Verifies coordinator health, SQLite availability, Immich reachability, detected Immich version, `visibility` API support, retention album readiness, and tracked asset count.
 
 ### `GET /api/v1/admin/overview`
-Returns coordinator version, Immich connectivity, `heic_transcode_available`, asset counts (`active_count`, `archived_retention_count`, `deleted_permanent_count`, `indexable_image_count`, `payload_indexed_count`), registered device summaries, current background payload-index status, and `auto_bootstrap` scheduler status.
+Returns coordinator version, Immich connectivity, `heic_transcode_available`, asset counts (`active_count`, `archived_retention_count`, `deleted_permanent_count`, `indexable_image_count`, `payload_indexed_count`, `live_photo_pair_count`), registered device summaries, current background payload-index status, and `auto_bootstrap` scheduler status.
 
 ### `POST /api/v1/admin/bootstrap-immich`
 Authoritative full-library sync from Immich (uses paginated `POST /api/search/metadata` with `/api/timeline/buckets` fallback, plus album mapping). Updates active/archived assets and automatically marks vanished assets (e.g., merged duplicates or emptied trash) as `DELETED_PERMANENT`, returning `{ imported_or_updated, active_count, archived_count, pruned_count }`.
 
 ### `POST /api/v1/admin/auto-bootstrap`
 Configures the periodic background Auto-Bootstrap scheduler (persisted in SQLite `coordinator_meta`, initialized from `AUTO_BOOTSTRAP_INTERVAL_MINS`).
-- Request: `{ "interval_minutes": 0 | 60 | 360 | 1440 }` (`0` disables; non-zero clamped to `5..=10080`).
-- Response: `{ interval_minutes, running, last_run_at, next_run_at, last_result, last_error }`.
+- Request: `{ "interval_mins": 0 | 60 | 360 | 1440 }` (`0` disables; non-zero clamped to `5..=10080`).
+- Response: `{ interval_mins, running, last_run_at, last_summary }`.
 
 ### `POST /api/v1/admin/index-payload-hashes`
 Starts an incremental background worker that downloads unindexed active JPEG/PNG assets from Immich and records their metadata-stripped `IMAGE_PAYLOAD` SHA-1 aliases.
@@ -40,19 +44,19 @@ Requests a cooperative stop of the running payload indexer. In-flight files fini
 Returns `{ running, total_candidates, processed, indexed, skipped, failed, last_started_at, last_finished_at, message, concurrency, cancelled }`.
 
 ### `GET /api/v1/admin/retention?limit=48&offset=0`
-Returns paginated assets currently in `ARCHIVED_RETENTION` (`{ total, items }`).
+Returns paginated assets currently in `ARCHIVED_RETENTION` (`{ total, items }`, including `is_live_photo`).
 
 ### `POST /api/v1/admin/retention/restore`
 Request: `{ "asset_ids": ["uuid-..."] }`. Unarchives the specified assets in Immich (restoring back to timeline), removes them from the retention album, and transitions their coordinator status back to `ACTIVE`.
 
 ### `POST /api/v1/admin/retention/trash`
-Request: `{ "asset_ids": ["uuid-..."] }`. Soft-deletes the specified `ARCHIVED_RETENTION` assets to **Immich Trash** (`DELETE /api/assets` with `force: false`, reversible for 30 days in Immich Web), removes them from the retention album, and transitions their coordinator status to `DELETED_PERMANENT`. Returns `{ trashed_count, failed_count }`.
+Request: `{ "asset_ids": ["uuid-..."] }`. Soft-deletes the specified `ARCHIVED_RETENTION` assets to **Immich Trash** (`DELETE /api/assets` with `force: false`, reversible for 30 days in Immich Web), removes them from the retention album, and transitions their coordinator status to `DELETED_PERMANENT`. Returns `{ trashed_count }`.
 
 ### `DELETE /api/v1/admin/devices/{device_id}`
-Removes an obsolete device record and its `device_assets` mappings from coordinator SQLite without touching global `assets` or Immich media. Returns `{ device_id, removed_mappings }`.
+Removes an obsolete device record and its `device_assets` mappings from coordinator SQLite without touching global `assets` or Immich media. Returns `{ device_id, removed_device_assets }`.
 
-### `GET /api/v1/admin/logs?limit=150`
-Returns the latest in-memory ring-buffer coordinator server logs (`{ entries: [{ id, timestamp, level, target, message }] }`, max 300 buffered entries).
+### `GET /api/v1/admin/logs?limit=200`
+Returns the latest in-memory ring-buffer coordinator server logs (`{ entries: [{ ts, level, message }] }`, max 300 buffered entries).
 
 ---
 

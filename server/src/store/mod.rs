@@ -1086,6 +1086,12 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn ping(&self) -> AppResult<()> {
+        let conn = self.lock()?;
+        let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
+        Ok(())
+    }
+
     pub fn list_retention_assets(
         &self,
         limit: usize,
@@ -1100,7 +1106,8 @@ impl Store {
         let mut stmt = conn.prepare(
             r#"
             SELECT immich_asset_id, original_filename, media_type, mime_type,
-                   file_size, canonical_taken_at, album_name, updated_at
+                   file_size, canonical_taken_at, album_name, updated_at,
+                   (live_photo_video_id IS NOT NULL) AS is_live_photo
             FROM assets
             WHERE global_status = 'ARCHIVED_RETENTION'
             ORDER BY updated_at DESC, canonical_taken_at DESC
@@ -1119,6 +1126,7 @@ impl Store {
                     canonical_taken_at: r.get(5)?,
                     album_name: r.get(6)?,
                     updated_at: r.get(7)?,
+                    is_live_photo: r.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

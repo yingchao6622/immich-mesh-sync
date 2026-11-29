@@ -108,6 +108,7 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/", get(handle_web_index))
+        .route("/healthz", get(handle_healthz))
         .merge(protected)
         .layer(RequestDecompressionLayer::new())
         .layer(TraceLayer::new_for_http())
@@ -116,6 +117,14 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn handle_web_index() -> Html<&'static str> {
     Html(ADMIN_WEB_HTML)
+}
+
+async fn handle_healthz(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
+    state.engine.store.ping()?;
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+    })))
 }
 
 async fn bearer_auth_middleware(

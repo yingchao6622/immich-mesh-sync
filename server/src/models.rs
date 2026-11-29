@@ -562,6 +562,8 @@ pub struct RetentionAssetItem {
     pub canonical_taken_at: i64,
     pub album_name: Option<String>,
     pub updated_at: i64,
+    #[serde(default)]
+    pub is_live_photo: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

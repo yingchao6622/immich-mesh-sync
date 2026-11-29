@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 📖 项目路线图 / Project Roadmap
+    url: https://github.com/yingchao6622/immich-mesh-sync/blob/main/ROADMAP.md
+    about: 提交功能建议前可先查看已规划的近期与中期迭代方向

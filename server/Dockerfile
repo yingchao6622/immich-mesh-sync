@@ -62,4 +62,7 @@ ENV DATA_DIR=/data
 EXPOSE 8090
 VOLUME ["/data"]
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/usr/local/bin/coordinator", "--healthcheck"]
+
 ENTRYPOINT ["/usr/local/bin/coordinator"]

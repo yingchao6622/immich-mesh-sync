@@ -463,7 +463,18 @@ async fn test_end_to_end_full_mirror_lifecycle() {
     let tmp = tempfile::tempdir().unwrap();
     let (app, _) = build_test_app(immich_url, &tmp);
 
-    // 0. Health check detects modern v2.1.0 visibility API
+    // 0a. Liveness probe /healthz succeeds without Bearer auth
+    let req_hz = Request::builder()
+        .uri("/healthz")
+        .body(Body::empty())
+        .unwrap();
+    let resp_hz = app.clone().oneshot(req_hz).await.unwrap();
+    assert_eq!(resp_hz.status(), StatusCode::OK);
+    let hz_bytes = resp_hz.into_body().collect().await.unwrap().to_bytes();
+    let hz_json: Value = serde_json::from_slice(&hz_bytes).unwrap();
+    assert_eq!(hz_json["status"], "ok");
+
+    // 0b. Health check detects modern v2.1.0 visibility API
     let req = Request::builder()
         .uri("/api/v1/health")
         .header(header::AUTHORIZATION, "Bearer secret-sync-token")

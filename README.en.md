@@ -203,6 +203,8 @@ cargo clippy --all-targets
 - [Android Client Guide (`clients/android/README.md`)](clients/android/README.md)
 - [HarmonyOS 5/6/7 Client Guide (`clients/harmonyos/README.md`)](clients/harmonyos/README.md)
 - [iOS Client Guide (`clients/ios/README.md`)](clients/ios/README.md)
+- [Contributing Guide (`CONTRIBUTING.md`)](CONTRIBUTING.md)
+- [Security Policy (`SECURITY.md`)](SECURITY.md)
 
 ---
 

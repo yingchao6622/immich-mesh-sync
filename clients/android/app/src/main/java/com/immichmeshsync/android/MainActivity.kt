@@ -85,15 +85,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -102,14 +108,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CompletableDeferred
@@ -506,6 +511,13 @@ private fun ImmichMeshSyncApp(
         }
     }
 
+    val appCtx = LocalContext.current
+    val appVersion = remember(appCtx) {
+        runCatching {
+            appCtx.packageManager.getPackageInfo(appCtx.packageName, 0).versionName ?: ""
+        }.getOrDefault("")
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -517,7 +529,15 @@ private fun ImmichMeshSyncApp(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "${settings.deviceName} · ${progress.runState.label}",
+                            text = buildString {
+                                append(settings.deviceName)
+                                append(" · ")
+                                append(progress.runState.label)
+                                if (appVersion.isNotBlank()) {
+                                    append(" · v")
+                                    append(appVersion)
+                                }
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1209,13 +1229,29 @@ private fun SettingsTab(
                     enabled = !isBusy,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = settings.syncToken,
-                    onValueChange = { onSettingsChange(settings.copy(syncToken = it)) },
+                val tokenState = rememberTextFieldState(initialText = settings.syncToken)
+                LaunchedEffect(settings.syncToken) {
+                    val cur = tokenState.text.toString()
+                    if (cur != settings.syncToken) {
+                        tokenState.setTextAndPlaceCursorAtEnd(settings.syncToken)
+                    }
+                }
+                LaunchedEffect(tokenState) {
+                    snapshotFlow { tokenState.text.toString() }.collect { updated ->
+                        if (updated != settings.syncToken) {
+                            onSettingsChange(settings.copy(syncToken = updated))
+                        }
+                    }
+                }
+                OutlinedSecureTextField(
+                    state = tokenState,
                     label = { Text("SYNC_TOKEN") },
-                    singleLine = true,
                     enabled = !isBusy,
-                    visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                    textObfuscationMode = if (showToken) {
+                        TextObfuscationMode.Visible
+                    } else {
+                        TextObfuscationMode.Hidden
+                    },
                     trailingIcon = {
                         IconButton(onClick = { showToken = !showToken }) {
                             Icon(
@@ -1337,7 +1373,7 @@ private fun SettingsTab(
                     value = settings.defaultUnassignedAlbum,
                     onValueChange = { onSettingsChange(settings.copy(defaultUnassignedAlbum = it)) },
                     label = { Text("未归类云端照片默认相册名") },
-                    supportingText = { Text("已归属云端相册的照片/视频统一写入 DCIM/<云端相册名>，未归属任何相册的放入 DCIM/<此名称>") },
+                    supportingText = { Text("相机相册写入 DCIM/<相册名>，社交/截图相册写入 Pictures/<相册名>；未归属相册的照片放入 DCIM/<此名称>") },
                     singleLine = true,
                     enabled = !isBusy,
                     modifier = Modifier.fillMaxWidth(),
@@ -1350,7 +1386,7 @@ private fun SettingsTab(
                     onCheckedChange = { onSettingsChange(settings.copy(syncAlbumsOnUpload = it)) },
                 )
                 SwitchSettingRow(
-                    title = "无 EXIF 的 JPG 无损补写拍摄时间头",
+                    title = "无 EXIF 的 JPG / PNG 无损补写拍摄时间头",
                     subtitle = "解决微信/截图拉回系统相册后日期错乱，配合双哈希防循环",
                     checked = settings.patchExifForNonExifJpeg,
                     enabled = !isBusy,
@@ -1411,6 +1447,19 @@ private fun IntSliderSetting(
     enabled: Boolean,
     onChange: (Int) -> Unit,
 ) {
+    val sliderState = remember(range) {
+        SliderState(
+            value = value.toFloat().coerceIn(range.first.toFloat(), range.last.toFloat()),
+            steps = (range.last - range.first - 1).coerceAtLeast(0),
+            trackRange = range.first.toFloat()..range.last.toFloat(),
+        )
+    }
+    LaunchedEffect(value) {
+        val target = value.toFloat().coerceIn(range.first.toFloat(), range.last.toFloat())
+        if (sliderState.value.roundToInt() != value) {
+            sliderState.value = target
+        }
+    }
     Column {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1425,10 +1474,11 @@ private fun IntSliderSetting(
             )
         }
         Slider(
-            value = value.toFloat(),
-            onValueChange = { onChange(it.roundToInt().coerceIn(range.first, range.last)) },
-            valueRange = range.first.toFloat()..range.last.toFloat(),
-            steps = (range.last - range.first - 1).coerceAtLeast(0),
+            state = sliderState,
+            onValueChange = {
+                sliderState.value = it
+                onChange(it.roundToInt().coerceIn(range.first, range.last))
+            },
             enabled = enabled,
         )
     }

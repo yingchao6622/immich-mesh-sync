@@ -184,7 +184,10 @@
     </div>
     <p class="muted" style="margin: 0 0 14px;">请输入部署时配置的 <span class="mono">SYNC_TOKEN</span> 登录控制台。</p>
     <form id="loginForm" style="display:flex; flex-direction:column; gap:12px;">
-      <input id="tokenInput" class="input" type="password" placeholder="输入 SYNC_TOKEN" autocomplete="current-password" required />
+      <div style="display:flex; gap:8px;">
+        <input id="tokenInput" class="input" type="password" placeholder="输入 SYNC_TOKEN" autocomplete="current-password" required />
+        <button id="toggleTokenBtn" type="button" class="btn" style="flex-shrink:0;" title="显示或隐藏 Token">显示</button>
+      </div>
       <div id="loginError" class="muted" style="color: var(--red); display:none;"></div>
       <button type="submit" class="btn primary" style="width:100%; padding:10px;">登录控制台</button>
     </form>
@@ -317,6 +320,11 @@
           <div class="muted">展示协调服务内存环形缓冲中最近的运行记录（最新在前）。</div>
         </div>
         <div class="actions-row">
+          <select id="logFilterSelect" class="select" title="按日志级别过滤">
+            <option value="ALL" selected>全部级别</option>
+            <option value="WARN_ERR">仅警告与错误</option>
+          </select>
+          <button id="copyLogsBtn" class="btn">复制日志</button>
           <button id="refreshLogsBtn" class="btn">刷新日志</button>
         </div>
       </div>
@@ -338,9 +346,11 @@
           <div id="lightboxMeta" class="muted" style="font-size:12px;"></div>
         </div>
         <div class="actions-row">
+          <button id="lightboxPrevBtn" class="btn" title="快捷键 ←">← 上一项</button>
+          <button id="lightboxNextBtn" class="btn" title="快捷键 →">下一项 →</button>
           <button id="lightboxRestoreBtn" class="btn primary">恢复此资产</button>
           <button id="lightboxTrashBtn" class="btn danger">移入回收站</button>
-          <button id="lightboxCloseBtn" class="btn">关闭</button>
+          <button id="lightboxCloseBtn" class="btn" title="快捷键 Esc">关闭</button>
         </div>
       </div>
     </div>
@@ -555,23 +565,33 @@
       }
     }
 
+    let cachedLogs = [];
+
+    function renderLogs() {
+      const box = $("logsBox");
+      const filterMode = $("logFilterSelect").value;
+      const filtered = filterMode === "WARN_ERR"
+        ? cachedLogs.filter((e) => e.level === "WARN" || e.level === "ERROR")
+        : cachedLogs;
+      if (!filtered.length) {
+        box.innerHTML = '<div class="muted">暂无匹配的运行日志</div>';
+        return;
+      }
+      box.innerHTML = filtered.map((e) => `
+        <div class="log-row">
+          <span class="log-ts">${fmtTime(e.ts)}</span>
+          <span class="log-lvl ${escapeHtml(e.level)}">${escapeHtml(e.level)}</span>
+          <span class="log-msg">${escapeHtml(e.message)}</span>
+        </div>
+      `).join("");
+    }
+
     async function loadLogs() {
       try {
         const resp = await apiFetch("/api/v1/admin/logs?limit=200");
         const data = await resp.json();
-        const box = $("logsBox");
-        const entries = data.entries || [];
-        if (!entries.length) {
-          box.innerHTML = '<div class="muted">暂无运行日志</div>';
-          return;
-        }
-        box.innerHTML = entries.map((e) => `
-          <div class="log-row">
-            <span class="log-ts">${fmtTime(e.ts)}</span>
-            <span class="log-lvl ${escapeHtml(e.level)}">${escapeHtml(e.level)}</span>
-            <span class="log-msg">${escapeHtml(e.message)}</span>
-          </div>
-        `).join("");
+        cachedLogs = data.entries || [];
+        renderLogs();
       } catch (err) {
         $("logsBox").innerHTML = `<div class="muted">加载日志失败：${escapeHtml(err.message)}</div>`;
       }
@@ -614,11 +634,14 @@
         const card = document.createElement("div");
         card.className = "ret-item";
         card.dataset.id = item.immich_asset_id;
+        const badgeHtml = item.media_type === "VIDEO"
+          ? '<span class="ret-badge">视频</span>'
+          : (item.is_live_photo ? '<span class="ret-badge">实况</span>' : '');
         card.innerHTML = `
           <div class="ret-thumb-box">
             <div class="ret-thumb-placeholder">加载中...</div>
             <input type="checkbox" class="ret-check" />
-            ${item.media_type === "VIDEO" ? '<span class="ret-badge">视频</span>' : ''}
+            ${badgeHtml}
           </div>
           <div class="ret-meta">
             <div class="ret-name" title="${escapeHtml(item.original_filename)}">${escapeHtml(item.original_filename)}</div>
@@ -657,13 +680,27 @@
 
     async function openLightbox(item) {
       currentLightboxItem = item;
-      $("lightboxName").textContent = item.original_filename;
-      $("lightboxMeta").textContent = `拍摄时间：${fmtTime(item.canonical_taken_at)} · ${fmtBytes(item.file_size)} · ${item.media_type}`;
+      const idx = retentionItems.findIndex((x) => x.immich_asset_id === item.immich_asset_id);
+      const posText = idx >= 0 ? ` (${idx + 1}/${retentionItems.length})` : "";
+      const typeLabel = item.is_live_photo ? "LIVE PHOTO" : item.media_type;
+      $("lightboxName").textContent = `${item.original_filename}${posText}`;
+      $("lightboxMeta").textContent = `拍摄时间：${fmtTime(item.canonical_taken_at)} · ${fmtBytes(item.file_size)} · ${typeLabel}${item.album_name ? ` · 相册：${item.album_name}` : ""}`;
+      $("lightboxPrevBtn").disabled = idx <= 0;
+      $("lightboxNextBtn").disabled = idx < 0 || idx >= retentionItems.length - 1;
       $("lightboxImg").src = "";
       $("lightboxBackdrop").style.display = "flex";
       const url = await fetchThumbBlobUrl(item.immich_asset_id, "preview");
       if (url && currentLightboxItem && currentLightboxItem.immich_asset_id === item.immich_asset_id) {
         $("lightboxImg").src = url;
+      }
+    }
+
+    function stepLightbox(delta) {
+      if (!currentLightboxItem || $("lightboxBackdrop").style.display !== "flex") return;
+      const idx = retentionItems.findIndex((x) => x.immich_asset_id === currentLightboxItem.immich_asset_id);
+      const nextIdx = idx + delta;
+      if (idx >= 0 && nextIdx >= 0 && nextIdx < retentionItems.length) {
+        openLightbox(retentionItems[nextIdx]);
       }
     }
 
@@ -714,6 +751,13 @@
       }
     }
 
+    $("toggleTokenBtn").addEventListener("click", () => {
+      const inp = $("tokenInput");
+      const hidden = inp.type === "password";
+      inp.type = hidden ? "text" : "password";
+      $("toggleTokenBtn").textContent = hidden ? "隐藏" : "显示";
+    });
+
     $("loginForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       authToken = $("tokenInput").value.trim();
@@ -731,6 +775,24 @@
       } catch (e) { showToast(e.message, true); }
     });
     $("refreshLogsBtn").addEventListener("click", () => loadLogs());
+    $("logFilterSelect").addEventListener("change", () => renderLogs());
+    $("copyLogsBtn").addEventListener("click", async () => {
+      const filterMode = $("logFilterSelect").value;
+      const filtered = filterMode === "WARN_ERR"
+        ? cachedLogs.filter((e) => e.level === "WARN" || e.level === "ERROR")
+        : cachedLogs;
+      if (!filtered.length) {
+        showToast("当前没有可复制的日志", true);
+        return;
+      }
+      const text = filtered.map((e) => `${fmtTime(e.ts)} [${e.level}] ${e.message}`).join("\n");
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(`✅ 已复制 ${filtered.length} 条日志到剪贴板`);
+      } catch {
+        showToast("浏览器未授权剪贴板（请手动框选复制）", true);
+      }
+    });
 
     $("autoBootstrapSelect").addEventListener("change", async () => {
       const interval_mins = Number($("autoBootstrapSelect").value) || 0;
@@ -815,9 +877,17 @@
     $("retRestoreBtn").addEventListener("click", () => restoreIds(Array.from(selectedIds)));
     $("retTrashBtn").addEventListener("click", () => trashIds(Array.from(selectedIds)));
     $("retLoadMoreBtn").addEventListener("click", () => loadRetention(false));
+    $("lightboxPrevBtn").addEventListener("click", () => stepLightbox(-1));
+    $("lightboxNextBtn").addEventListener("click", () => stepLightbox(1));
     $("lightboxCloseBtn").addEventListener("click", () => { $("lightboxBackdrop").style.display = "none"; });
     $("lightboxBackdrop").addEventListener("click", (e) => {
       if (e.target === $("lightboxBackdrop")) $("lightboxBackdrop").style.display = "none";
+    });
+    document.addEventListener("keydown", (e) => {
+      if ($("lightboxBackdrop").style.display !== "flex") return;
+      if (e.key === "Escape") $("lightboxBackdrop").style.display = "none";
+      else if (e.key === "ArrowLeft") stepLightbox(-1);
+      else if (e.key === "ArrowRight") stepLightbox(1);
     });
     $("lightboxRestoreBtn").addEventListener("click", () => {
       if (currentLightboxItem) restoreIds([currentLightboxItem.immich_asset_id]);

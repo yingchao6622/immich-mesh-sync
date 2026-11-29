@@ -1,0 +1,54 @@
+name: 🐛 Bug Report / 问题反馈
+description: 反馈同步异常、客户端闪退、EXIF/实况照片兼容问题或服务端报错
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: checkboxes
+    id: precheck
+    attributes:
+      label: 提交前确认 / Pre-flight Check
+      options:
+        - label: 我已确认升级到最新发布的 Coordinator 镜像与客户端版本，且日志/截图中不含个人 `SYNC_TOKEN` 或 `IMMICH_API_KEY`
+          required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: 涉及模块 / Affected Component
+      multiple: true
+      options:
+        - Coordinator Server (Docker / Rust)
+        - Web Admin Dashboard
+        - Android Client
+        - HarmonyOS 5/6/7 Client
+        - iOS Client
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: 版本信息 / Versions
+      description: 协调服务版本、Immich 服务端版本及手机系统型号
+      placeholder: "Coordinator v0.10.0 / Immich v3.4.2 / HarmonyOS 6.0 (Mate 70) or Android 16"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤 / Description & Steps to Reproduce
+      description: 请描述具体操作步骤、预期表现与实际现象
+      placeholder: |
+        1. 点击「预览」扫描图库...
+        2. 勾选相册并开始同步...
+        3. 实际出现了...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志 / Logs
+      description: 请粘贴客户端「日志」页或 Web 控制台「服务端运行日志」中的报错片段（注意脱敏）
+      render: text
