@@ -41,6 +41,7 @@ struct RemoteThumbTile {
   @Prop sizeMode: string = 'thumbnail';
   @Prop cornerRadius: number = 0;
   @Prop showVideoBadge: boolean = false;
+  @Prop showLiveBadge: boolean = false;
   thumbCache: ThumbnailCache | null = null;
 
   @State pixelMap: image.PixelMap | null = null;
@@ -104,6 +105,14 @@ struct RemoteThumbTile {
 
       if (this.showVideoBadge) {
         Text('▶ 视频')
+          .fontSize(10)
+          .fontColor(Color.White)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .backgroundColor('#99000000')
+          .borderRadius(6)
+          .margin(6)
+      } else if (this.showLiveBadge) {
+        Text('◉ 实况')
           .fontSize(10)
           .fontColor(Color.White)
           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
@@ -175,6 +184,14 @@ struct LocalThumbTile {
 
       if (this.item !== null && this.item.mediaType === 'VIDEO') {
         Text('▶ 视频')
+          .fontSize(10)
+          .fontColor(Color.White)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .backgroundColor('#99000000')
+          .borderRadius(6)
+          .margin(6)
+      } else if (this.item !== null && this.item.isMovingPhoto) {
+        Text('◉ 实况')
           .fontSize(10)
           .fontColor(Color.White)
           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
@@ -970,6 +987,10 @@ export struct PreviewTab {
               sizeMode: 'thumbnail',
               cornerRadius: 4,
               showVideoBadge: item.media_type.toUpperCase() === 'VIDEO',
+              showLiveBadge: item.media_type.toUpperCase() !== 'VIDEO' &&
+                item.live_photo_video_id !== null &&
+                item.live_photo_video_id !== undefined &&
+                item.live_photo_video_id.length > 0,
               thumbCache: this.thumbCache
             })
               .width('100%')

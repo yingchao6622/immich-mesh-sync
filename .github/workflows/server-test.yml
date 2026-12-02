@@ -1,0 +1,55 @@
+name: Server Rust CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "server/**"
+      - ".github/workflows/server-test.yml"
+  pull_request:
+    paths:
+      - "server/**"
+      - ".github/workflows/server-test.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clippy-and-test:
+    name: Clippy & Full Test Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain & clippy
+        run: |
+          rustup toolchain install stable --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            server/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('server/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run cargo clippy (0 warnings enforced)
+        working-directory: server
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run full unit & integration test suite
+        working-directory: server
+        run: cargo test -- --nocapture

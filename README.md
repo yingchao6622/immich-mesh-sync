@@ -2,6 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/yingchao6622/immich-mesh-sync?color=2563eb)](https://github.com/yingchao6622/immich-mesh-sync/releases)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+[![Server Rust CI](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/server-test.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/server-test.yml)
 [![Docker Multi-Arch](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/docker-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/docker-build.yml)
 [![Android APK](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/android-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/android-build.yml)
 [![HarmonyOS HAP](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/harmonyos-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/harmonyos-build.yml)

@@ -1039,6 +1039,21 @@ private fun CloudAlbumDetailScreen(
                                     .padding(4.dp)
                                     .size(22.dp),
                             )
+                        } else if (!item.livePhotoVideoId.isNullOrBlank()) {
+                            Surface(
+                                color = Color.Black.copy(alpha = 0.65f),
+                                shape = RoundedCornerShape(4.dp),
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(4.dp),
+                            ) {
+                                Text(
+                                    text = "实况",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -1698,8 +1713,13 @@ private fun AssetLightboxDialog(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
+                            val mediaLabel = if (!target.item.livePhotoVideoId.isNullOrBlank()) {
+                                "LIVE PHOTO"
+                            } else {
+                                target.item.mediaType
+                            }
                             Text(
-                                text = "拍摄时间：${formatPreviewDateTime(target.item.canonicalTakenAt)}  ·  ${target.item.mediaType}  ·  EXIF: ${target.item.exifStatus}",
+                                text = "拍摄时间：${formatPreviewDateTime(target.item.canonicalTakenAt)}  ·  $mediaLabel  ·  EXIF: ${target.item.exifStatus}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

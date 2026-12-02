@@ -224,11 +224,18 @@ private fun ImmichMeshSyncApp(
         }
     }
 
+    val mainCtx = LocalContext.current
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
-        val allOk = granted.values.all { it }
-        appendLog(if (allOk) "✅ 媒体权限已授予" else "⚠️ 请授予照片与视频访问权限后再同步")
+        val mediaOk = if (Build.VERSION.SDK_INT >= 33) {
+            granted[Manifest.permission.READ_MEDIA_IMAGES] == true &&
+                granted[Manifest.permission.READ_MEDIA_VIDEO] == true
+        } else {
+            granted[Manifest.permission.READ_EXTERNAL_STORAGE] == true
+        }
+        appendLog(if (mediaOk) "✅ 媒体权限已授予" else "⚠️ 请授予照片与视频访问权限后再同步")
     }
 
     fun requestGalleryPermissions() {
@@ -236,11 +243,29 @@ private fun ImmichMeshSyncApp(
             arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.POST_NOTIFICATIONS,
             )
         } else {
             arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
         permissionLauncher.launch(perms)
+    }
+
+    LaunchedEffect(isSyncRunning, progress.phase, progress.current, progress.total) {
+        if (isSyncRunning) {
+            val detail = if (progress.speedBytesPerSec > 0.0) {
+                "${formatBytes(progress.speedBytesPerSec.toLong())}/s"
+            } else {
+                ""
+            }
+            SyncForegroundService.update(
+                context = mainCtx,
+                phase = progress.phase,
+                current = progress.current,
+                total = progress.total,
+                detail = detail,
+            )
+        }
     }
 
     fun triggerScanPreview(jumpToPreview: Boolean) {
@@ -274,6 +299,9 @@ private fun ImmichMeshSyncApp(
         currentTab = AppTab.SYNC
         activeJob = scope.launch {
             if (settings.keepScreenOn) onKeepScreenOn(true)
+            if (SyncForegroundService.start(mainCtx, "正在准备同步...")) {
+                appendLog("🔋 已启用 Android 前台同步服务保活（切后台期间持续同步）")
+            }
             try {
                 runner.executeSync(
                     settings = settings,
@@ -299,6 +327,7 @@ private fun ImmichMeshSyncApp(
                 // Clear stale plan after completion so next preview reflects latest state
                 syncPlan = null
             } finally {
+                SyncForegroundService.stop(mainCtx)
                 isSyncRunning = false
                 activeJob = null
                 onKeepScreenOn(false)
