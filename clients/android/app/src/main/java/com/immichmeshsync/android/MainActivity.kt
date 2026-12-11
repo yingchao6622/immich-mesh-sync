@@ -1233,6 +1233,7 @@ private fun SettingsTab(
     isBusy: Boolean,
     onSettingsChange: (SyncSettings) -> Unit,
 ) {
+    val context = LocalContext.current
     var showToken by remember { mutableStateOf(false) }
 
     Column(
@@ -1248,7 +1249,38 @@ private fun SettingsTab(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("服务器与设备", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("服务器与设备", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+                            val parsed = parsePairingPayload(clipText)
+                            if (parsed != null) {
+                                onSettingsChange(
+                                    settings.copy(
+                                        serverUrl = parsed.first.ifBlank { settings.serverUrl },
+                                        syncToken = parsed.second.ifBlank { settings.syncToken },
+                                    ),
+                                )
+                                Toast.makeText(context, "已从剪贴板一键填入配对配置", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    "剪贴板未检测到配对串（请在 Web 控制台点击「复制手机配对串」）",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                        },
+                        enabled = !isBusy,
+                    ) {
+                        Text("从剪贴板填入")
+                    }
+                }
                 OutlinedTextField(
                     value = settings.serverUrl,
                     onValueChange = { onSettingsChange(settings.copy(serverUrl = it)) },
@@ -1532,4 +1564,26 @@ private fun SwitchSettingRow(
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
     }
+}
+
+private fun parsePairingPayload(raw: String): Pair<String, String>? {
+    val text = raw.trim()
+    if (text.isEmpty()) return null
+    if (text.startsWith("immich-mesh-sync://", ignoreCase = true)) {
+        val uri = runCatching { Uri.parse(text) }.getOrNull() ?: return null
+        val url = uri.getQueryParameter("url")?.trim().orEmpty()
+        val token = uri.getQueryParameter("token")?.trim().orEmpty()
+        if (url.isNotEmpty() || token.isNotEmpty()) {
+            return url to token
+        }
+    }
+    if (text.startsWith("{") && text.endsWith("}")) {
+        val obj = runCatching { org.json.JSONObject(text) }.getOrNull() ?: return null
+        val url = obj.optString("url", "").ifBlank { obj.optString("serverUrl", "") }.trim()
+        val token = obj.optString("token", "").ifBlank { obj.optString("syncToken", "") }.trim()
+        if (url.isNotEmpty() || token.isNotEmpty()) {
+            return url to token
+        }
+    }
+    return null
 }

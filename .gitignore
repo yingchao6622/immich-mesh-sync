@@ -1,7 +1,6 @@
 # Rust
 /server/target/
 **/target/
-Cargo.lock
 
 # Local data & env
 *.db

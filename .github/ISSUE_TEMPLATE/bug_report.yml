@@ -30,7 +30,7 @@ body:
     attributes:
       label: 版本信息 / Versions
       description: 协调服务版本、Immich 服务端版本及手机系统型号
-      placeholder: "Coordinator v0.10.0 / Immich v3.4.2 / HarmonyOS 6.0 (Mate 70) or Android 16"
+      placeholder: "Coordinator v0.11.0 / Immich v3.4.2 / HarmonyOS 6.0 (Mate 70) or Android 16"
     validations:
       required: true
 

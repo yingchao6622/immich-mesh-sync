@@ -68,6 +68,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/retention/trash",
             post(handle_admin_retention_trash),
         )
+        .route("/api/v1/admin/backup", get(handle_admin_backup))
         .route("/api/v1/devices/register", post(handle_register_device))
         .route(
             "/api/v1/sync/manifest",
@@ -127,6 +128,17 @@ async fn handle_healthz(State(state): State<AppState>) -> AppResult<Json<serde_j
     })))
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn bearer_auth_middleware(
     State(state): State<AppState>,
     req: Request,
@@ -138,7 +150,15 @@ async fn bearer_auth_middleware(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
 
-    if provided != Some(expected.as_str()) {
+    let authorized = provided
+        .map(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()))
+        .unwrap_or(false);
+    if !authorized {
+        tracing::warn!(
+            "unauthorized API request rejected: {} {}",
+            req.method(),
+            req.uri().path()
+        );
         return Err(AppError::Unauthorized);
     }
     Ok(next.run(req).await)
@@ -243,6 +263,59 @@ async fn handle_admin_retention_trash(
 ) -> AppResult<Json<TrashRetentionResponse>> {
     let res = state.engine.trash_retention_assets(req.asset_ids).await?;
     Ok(Json(res))
+}
+
+async fn handle_admin_backup(State(state): State<AppState>) -> AppResult<Response> {
+    static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let seq = BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let filename = format!("coordinator-backup-{stamp}.db");
+    let tmp_path = state
+        .engine
+        .config
+        .temp_dir()
+        .join(format!("backup-{stamp}-{}-{seq}.db", std::process::id()));
+    let store = state.engine.store.clone();
+    let dest_for_task = tmp_path.clone();
+
+    let backup_res =
+        tokio::task::spawn_blocking(move || store.backup_to_file(&dest_for_task)).await;
+    match backup_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e);
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(AppError::Internal(format!("backup join error: {e}")));
+        }
+    }
+
+    let bytes = tokio::fs::read(&tmp_path).await;
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    let bytes = bytes.map_err(|e| AppError::Internal(format!("failed to read backup file: {e}")))?;
+
+    tracing::info!(
+        "admin downloaded SQLite online backup: {} ({} bytes)",
+        filename,
+        bytes.len()
+    );
+
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.sqlite3"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+    }
+    Ok(resp)
 }
 
 async fn handle_admin_delete_device(

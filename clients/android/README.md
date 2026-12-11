@@ -5,10 +5,10 @@ Native **Android 10+ (`minSdk 29`)** client for **immich-mesh-sync** built with 
 ## Features
 
 - **Material You 4-Tab Interface (`MainActivity.kt` & `PreviewGallery.kt`)**:
-  - **同步 (Sync)**: Media & All Files Access permission checks, real-time progress bar + throughput speed, Uploaded / Linked / Pulled / Archived counters, Pause / Resume / Safe Stop controls, Coordinator health check, Immich cloud bootstrap, one-tap **Sync Cloud Albums** (`reconcileSyncedAlbums`), and one-tap **Timestamp Repair** (`repairPulledTimestamps`).
-  - **预览 (Visual Preview)**: 100% read-only dry-run scan → 2-column album cover cards for both cloud pull albums and local upload albums (with per-album checkboxes), **「本机已删 · 待留存」** circuit-breaker preview, **「云端已删 · 待清理本机副本」** safe cross-device cleanup (`MediaStore.createDeleteRequest` native system confirmation), 3-column infinite-scrolling thumbnail grids, and full-screen lightbox.
+  - **同步 (Sync)**: Media & All Files Access permission checks, `dataSync` Foreground Service keep-alive (`SyncForegroundService.kt`) with throttled notification progress, real-time progress bar + throughput speed, Uploaded / Linked / Pulled / Archived counters, Pause / Resume / Safe Stop controls, Coordinator health check, Immich cloud bootstrap, one-tap **Sync Cloud Albums** (`reconcileSyncedAlbums`), and one-tap **Timestamp Repair** (`repairPulledTimestamps`).
+  - **预览 (Visual Preview)**: 100% read-only dry-run scan → 2-column album cover cards for both cloud pull albums and local upload albums (with per-album checkboxes), **「本机已删 · 待留存」** preview, **「云端已删 · 待清理本机副本」** safe cross-device cleanup (`MediaStore.createDeleteRequest` native system confirmation), 3-column infinite-scrolling thumbnail grids with `实况` badges, and full-screen lightbox.
   - **日志 (Logs)**: Live timestamped sync console with copy & clear actions.
-  - **设置 (Settings)**: Coordinator URL, `SYNC_TOKEN`, device name, dual-lane upload / download / hash concurrency sliders, lossless EXIF patching toggle (`?patch_exif=true`), upload album sync toggle, and keep-screen-on toggle.
+  - **设置 (Settings)**: Coordinator URL, `SYNC_TOKEN` (with one-tap clipboard pairing fill), device name, dual-lane upload / download / hash concurrency sliders, lossless EXIF patching toggle (`?patch_exif=true`), upload album sync toggle, and keep-screen-on toggle.
 - **High-Throughput MediaStore & Metadata Engine (`GalleryRepository.kt` & `SyncRunner.kt`)**:
   - Paginated lightweight `MediaStore` scanner for 100k+ photo & video libraries with Gzip-compressed manifest submission.
   - Multi-threaded streaming `raw_sha1` + metadata-stripped JPEG/PNG `payload_sha1` deduplication (prevents re-uploading EXIF-stripped copies) and separate small-file / large-4K-video upload lanes.

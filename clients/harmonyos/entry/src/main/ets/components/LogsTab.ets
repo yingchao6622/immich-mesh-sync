@@ -1,3 +1,5 @@
+import { pasteboard } from '@kit.BasicServicesKit';
+import { promptAction } from '@kit.ArkUI';
 import { LogEntry } from '../models/SyncModels';
 
 @Component
@@ -5,14 +7,54 @@ export struct LogsTab {
   @Prop logs: LogEntry[] = [];
   onClearLogs: () => void = () => {};
 
+  private copyAllLogs(): void {
+    if (this.logs.length === 0) {
+      try {
+        promptAction.showToast({ message: '当前暂无可复制的日志', duration: 1800 });
+      } catch (_err) {
+      }
+      return;
+    }
+    const text: string = this.logs
+      .map((entry: LogEntry): string => `[${entry.timeText}] ${entry.message}`)
+      .join('\n');
+    try {
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        try {
+          promptAction.showToast({ message: `已复制 ${this.logs.length} 条日志`, duration: 1800 });
+        } catch (_err) {
+        }
+      }).catch(() => {
+        try {
+          promptAction.showToast({ message: '复制日志失败', duration: 1800 });
+        } catch (_err) {
+        }
+      });
+    } catch (_err) {
+      try {
+        promptAction.showToast({ message: '复制日志失败', duration: 1800 });
+      } catch (_toastErr) {
+      }
+    }
+  }
+
   build() {
     Column() {
-      Row() {
+      Row({ space: 8 }) {
         Text(`运行日志（${this.logs.length} 条）`)
           .fontSize(16)
           .fontWeight(FontWeight.Bold)
           .fontColor('#0F172A')
         Blank()
+        Button('复制')
+          .height(32)
+          .fontSize(13)
+          .type(ButtonType.Capsule)
+          .backgroundColor('#EFF6FF')
+          .fontColor('#2563EB')
+          .enabled(this.logs.length > 0)
+          .onClick(() => this.copyAllLogs())
         Button('清空')
           .height(32)
           .fontSize(13)

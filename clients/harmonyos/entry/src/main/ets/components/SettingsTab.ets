@@ -1,4 +1,60 @@
+import { pasteboard } from '@kit.BasicServicesKit';
+import { promptAction } from '@kit.ArkUI';
 import { SyncSettings } from '../models/SyncModels';
+
+interface ParsedPairing {
+  url: string;
+  token: string;
+}
+
+function parsePairingPayload(raw: string): ParsedPairing | null {
+  const text: string = raw.trim();
+  if (text.length === 0) {
+    return null;
+  }
+  if (text.toLowerCase().startsWith('immich-mesh-sync://')) {
+    const qIdx: number = text.indexOf('?');
+    if (qIdx >= 0) {
+      const query: string = text.substring(qIdx + 1);
+      const pairs: string[] = query.split('&');
+      let parsedUrl: string = '';
+      let parsedToken: string = '';
+      for (let i: number = 0; i < pairs.length; i++) {
+        const kv: string = pairs[i];
+        const eqIdx: number = kv.indexOf('=');
+        if (eqIdx <= 0) {
+          continue;
+        }
+        const k: string = kv.substring(0, eqIdx).trim();
+        let v: string = kv.substring(eqIdx + 1);
+        try {
+          v = decodeURIComponent(v.replace(/\+/g, ' '));
+        } catch (_e) {
+        }
+        if (k === 'url') {
+          parsedUrl = v.trim();
+        } else if (k === 'token') {
+          parsedToken = v.trim();
+        }
+      }
+      if (parsedUrl.length > 0 || parsedToken.length > 0) {
+        return { url: parsedUrl, token: parsedToken };
+      }
+    }
+  }
+  if (text.startsWith('{') && text.endsWith('}')) {
+    try {
+      const obj: Record<string, string> = JSON.parse(text) as Record<string, string>;
+      const u: string = (obj['url'] ?? obj['serverUrl'] ?? '').trim();
+      const t: string = (obj['token'] ?? obj['syncToken'] ?? '').trim();
+      if (u.length > 0 || t.length > 0) {
+        return { url: u, token: t };
+      }
+    } catch (_e) {
+    }
+  }
+  return null;
+}
 
 @Component
 struct SettingSliderRow {
@@ -119,6 +175,37 @@ export struct SettingsTab {
     this.defaultUnassignedAlbum = s.defaultUnassignedAlbum;
   }
 
+  private showToast(msg: string): void {
+    try {
+      promptAction.showToast({ message: msg, duration: 2200 });
+    } catch (_e) {
+    }
+  }
+
+  private applyPairingFromPasteboard(): void {
+    try {
+      pasteboard.getSystemPasteboard().getData().then((data: pasteboard.PasteData) => {
+        const plainText: string = data.getPrimaryText() ?? '';
+        const parsed: ParsedPairing | null = parsePairingPayload(plainText);
+        if (parsed !== null) {
+          if (parsed.url.length > 0) {
+            this.serverUrl = parsed.url;
+          }
+          if (parsed.token.length > 0) {
+            this.syncToken = parsed.token;
+          }
+          this.showToast('已从剪贴板一键填入配对配置，点击底部「保存设置」即可生效');
+        } else {
+          this.showToast('剪贴板未检测到配对串（请在 Web 控制台点击「复制手机配对串」）');
+        }
+      }).catch(() => {
+        this.showToast('读取剪贴板失败');
+      });
+    } catch (_e) {
+      this.showToast('读取剪贴板失败');
+    }
+  }
+
   private commitSave(): void {
     const next: SyncSettings = this.initialSettings.clone();
     next.serverUrl = this.serverUrl.trim();
@@ -144,10 +231,28 @@ export struct SettingsTab {
       Column({ space: 14 }) {
         // Server Connection Section
         Column({ space: 12 }) {
-          Text('协调服务连接')
-            .fontSize(16)
-            .fontWeight(FontWeight.Bold)
-            .fontColor('#0F172A')
+          Row() {
+            Text('协调服务连接')
+              .fontSize(16)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#0F172A')
+            Blank()
+            PasteButton({ text: PasteDescription.PASTE })
+              .height(30)
+              .fontSize(12)
+              .backgroundColor('#EFF6FF')
+              .fontColor('#2563EB')
+              .enabled(!this.isBusy)
+              .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+                if (result === PasteButtonOnClickResult.SUCCESS) {
+                  this.applyPairingFromPasteboard();
+                } else {
+                  this.showToast('剪贴板授权未通过');
+                }
+              })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
 
           Column({ space: 4 }) {
             Text('协调服务地址 (Coordinator URL)')
@@ -170,6 +275,7 @@ export struct SettingsTab {
               .fontColor('#475569')
             TextInput({ text: this.syncToken, placeholder: '输入服务端 SYNC_TOKEN' })
               .type(InputType.Password)
+              .showPasswordIcon(true)
               .height(42)
               .backgroundColor('#F8FAFC')
               .borderRadius(10)

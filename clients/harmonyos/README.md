@@ -4,11 +4,11 @@ Native **HarmonyOS 5 / 6 / 7（纯血鸿蒙）** Stage Model client built with p
 
 ## Features
 
-- **4-Tab Native ArkUI Interface** (`v0.10.0` full parity):
+- **4-Tab Native ArkUI Interface**:
   - **同步 (Sync)**: Permission check banner, live progress bar + throughput speed, Uploaded / Linked / Pulled / Archived counters, Pause / Resume / Safe Stop controls, Coordinator health check, Immich cloud index bootstrap, and one-tap **Sync Cloud Albums** (`reconcileCloudAlbums`).
-  - **预览 (Visual Preview)**: 100% read-only dry-run scan → 2-column visual album cover cards (cloud pull albums + local upload albums with per-album checkboxes), **「本机已删 · 待留存」** preview, **「云端已删 · 待清理本机副本」** safe cross-device trash confirmation (`MediaAssetChangeRequest.deleteAssets`), 3-column infinite-scrolling thumbnail grids (`order=DESC`), and full-screen high-res lightbox.
-  - **日志 (Logs)**: Timestamped live sync event console with per-batch telemetry.
-  - **设置 (Settings)**: Coordinator URL, Sync Token, Device Name, concurrency sliders, lossless JPEG/PNG EXIF injection toggle (`?patch_exif=true`), HDR/special HEIC compatibility toggle, keep-screen-on toggle, and album sync options.
+  - **预览 (Visual Preview)**: 100% read-only dry-run scan → 2-column visual album cover cards (cloud pull albums + local upload albums with per-album checkboxes), **「本机已删 · 待留存」** preview, **「云端已删 · 待清理本机副本」** safe cross-device trash confirmation (`MediaAssetChangeRequest.deleteAssets`), 3-column infinite-scrolling thumbnail grids (`order=DESC`) with `◉ 实况` Live Photo badges, and full-screen high-res lightbox.
+  - **日志 (Logs)**: Timestamped live sync event console with one-tap copy & clear actions.
+  - **设置 (Settings)**: Coordinator URL, Sync Token (with password visibility toggle & native `PasteButton` one-tap pairing fill), Device Name, concurrency sliders, lossless JPEG/PNG EXIF injection toggle (`?patch_exif=true`), HDR/special HEIC compatibility toggle, keep-screen-on toggle, and album sync options.
 - **Native HarmonyOS SDK Kits Integration**:
   - Scans `USER` + `SOURCE` (API 23+/26+) albums via `@kit.MediaLibraryKit` (`PhotoAccessHelper`) and computes parallel `raw_sha1` + metadata-stripped JPEG/PNG `payload_sha1` via `@kit.ArkTS` `TaskPool` + `@kit.CryptoArchitectureKit`.
   - High-throughput HTTP/1.1 Keep-Alive connection pooling via `@kit.RemoteCommunicationKit` (`rcp`) with strict `Content-Length`, SHA-1, magic-byte format sniffing, and JPEG/PNG framing verification.

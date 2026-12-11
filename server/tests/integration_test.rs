@@ -2459,5 +2459,80 @@ async fn test_live_photo_filtering_remux_and_moving_photo_upload() {
     assert!(up.live_photo_video_id.is_some(), "still upload must record linked live_photo_video_id");
 }
 
+#[tokio::test]
+async fn test_admin_sqlite_backup_and_auth_rejection() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(3, 4, 2)));
+    let immich_url = start_mock_immich(mock_state.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _) = build_test_app(immich_url, &tmp);
+
+    // 1. Register a device so the database has verifiable rows.
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/devices/register",
+        json!({"device_id": "backup-dev-1", "platform": "android", "device_name": "Backup Phone"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Wrong token and missing token must both be rejected with 401.
+    for bad_auth in [None, Some("Bearer wrong-token"), Some("Bearer secret-sync-toke")] {
+        let mut req_builder = Request::builder().method("GET").uri("/api/v1/admin/backup");
+        if let Some(h) = bad_auth {
+            req_builder = req_builder.header(header::AUTHORIZATION, h);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req_builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // 3. Valid token downloads a consistent standalone SQLite 3 database snapshot.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/admin/backup")
+                .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.sqlite3")
+    );
+    let cd = resp
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cd.contains("coordinator-backup-") && cd.contains(".db"));
+
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(bytes.starts_with(b"SQLite format 3\0"));
+
+    // 4. Write downloaded snapshot to disk and verify it opens cleanly and contains our device.
+    let verify_path = tmp.path().join("verified-snapshot.db");
+    std::fs::write(&verify_path, &bytes).unwrap();
+    let conn = rusqlite::Connection::open(&verify_path).unwrap();
+    let dev_name: String = conn
+        .query_row(
+            "SELECT device_name FROM devices WHERE device_id = 'backup-dev-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(dev_name, "Backup Phone");
+}
+
 
 

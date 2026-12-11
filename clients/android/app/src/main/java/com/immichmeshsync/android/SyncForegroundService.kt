@@ -120,7 +120,7 @@ class SyncForegroundService : Service() {
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Immich Mesh Sync 同步中")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.drawable.ic_sync_notification)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pi)

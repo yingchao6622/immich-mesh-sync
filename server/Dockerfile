@@ -19,7 +19,7 @@ RUN set -eux; \
       echo "" > /tmp/rust_target; \
     fi
 
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 RUN set -eux; \
     JOBS="${CARGO_BUILD_JOBS:-default}"; \
     unset CARGO_BUILD_JOBS; \
@@ -29,9 +29,9 @@ RUN set -eux; \
       CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
       AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-      cargo build --release --target "$RUST_TARGET" -j "$JOBS" || true; \
+      cargo build --release --locked --target "$RUST_TARGET" -j "$JOBS" || true; \
     else \
-      cargo build --release -j "$JOBS" || true; \
+      cargo build --release --locked -j "$JOBS" || true; \
     fi; \
     rm -rf src
 
@@ -45,10 +45,10 @@ RUN set -eux; \
       CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
       AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-      cargo build --release --target "$RUST_TARGET" -j "$JOBS"; \
+      cargo build --release --locked --target "$RUST_TARGET" -j "$JOBS"; \
       cp "target/$RUST_TARGET/release/coordinator" /usr/local/bin/coordinator; \
     else \
-      cargo build --release -j "$JOBS"; \
+      cargo build --release --locked -j "$JOBS"; \
       cp target/release/coordinator /usr/local/bin/coordinator; \
     fi
 

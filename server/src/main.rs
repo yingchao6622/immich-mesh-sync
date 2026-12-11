@@ -119,12 +119,12 @@ async fn async_main() {
     );
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(engine))
         .await
         .expect("server exited with error");
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(engine: Arc<SyncEngine>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -143,5 +143,6 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    info!("shutdown signal received, draining connections...");
+    info!("shutdown signal received, stopping background tasks and draining connections...");
+    let _ = engine.stop_payload_hash_indexing();
 }

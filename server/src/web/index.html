@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Immich Mesh Sync — 协调服务控制台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%231E3A8A'/%3E%3Cstop offset='100%25' stop-color='%230F172A'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='192' height='192' rx='42' fill='url(%23bg)'/%3E%3Cg fill='none' stroke='%2338BDF8' stroke-width='12' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M56 84 A44 44 0 0 1 136 72'/%3E%3Cpolyline points='122,52 140,74 114,82'/%3E%3Cpath d='M136 108 A44 44 0 0 1 56 120'/%3E%3Cpolyline points='70,140 52,118 78,110'/%3E%3C/g%3E%3Ccircle cx='96' cy='96' r='14' fill='%23F8FAFC'/%3E%3C/svg%3E" />
   <style>
     :root {
       --bg: #0b1020;
@@ -197,7 +198,17 @@
   <div id="appView" class="container hidden">
     <header class="topbar">
       <div class="brand">
-        <div class="brand-dot">M</div>
+        <div class="brand-dot" style="background:linear-gradient(135deg,#1E3A8A,#0F172A);padding:4px;">
+          <svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 192 192" aria-hidden="true">
+            <g fill="none" stroke="#38BDF8" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M56 84 A44 44 0 0 1 136 72"/>
+              <polyline points="122,52 140,74 114,82"/>
+              <path d="M136 108 A44 44 0 0 1 56 120"/>
+              <polyline points="70,140 52,118 78,110"/>
+            </g>
+            <circle cx="96" cy="96" r="14" fill="#F8FAFC"/>
+          </svg>
+        </div>
         <div>
           <h1>Immich Mesh Sync <span id="verTag" class="mono" style="font-weight:500;color:var(--muted);"></span></h1>
           <small id="immichUrlText">正在连接协调服务...</small>
@@ -206,6 +217,7 @@
       <div class="actions-row">
         <span id="immichBadge" class="pill">检测中...</span>
         <span id="heicBadge" class="pill hidden"></span>
+        <button id="copyPairingBtn" class="btn" title="复制包含当前服务地址与 SYNC_TOKEN 的配对串，在手机端设置页一键粘贴即可填入">复制手机配对串</button>
         <button id="refreshBtn" class="btn">刷新</button>
         <button id="logoutBtn" class="btn">退出</button>
       </div>
@@ -256,6 +268,7 @@
           <option value="4">4 路（高速）</option>
         </select>
         <button id="stopPayloadBtn" class="btn danger hidden">停止索引</button>
+        <button id="downloadBackupBtn" class="btn" title="通过 SQLite VACUUM INTO 生成在线一致性单文件快照备份">下载数据库备份</button>
       </div>
       <div id="autoBootstrapHint" class="muted" style="font-size:12px; margin-top:8px;"></div>
       <div id="payloadProgressWrap" class="progress-wrap">
@@ -852,6 +865,55 @@
         showToast(st.message);
       } catch (err) {
         showToast(`停止索引失败：${err.message}`, true);
+      }
+    });
+
+    $("copyPairingBtn").addEventListener("click", async () => {
+      const pairUrl = `immich-mesh-sync://pair?url=${encodeURIComponent(window.location.origin)}&token=${encodeURIComponent(authToken)}`;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(pairUrl);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = pairUrl;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        showToast("已复制手机配对串：到 Android / 鸿蒙「设置」页点一键粘贴即可填入");
+      } catch (err) {
+        showToast(`复制失败：${err.message}`, true);
+      }
+    });
+
+    $("downloadBackupBtn").addEventListener("click", async () => {
+      const btn = $("downloadBackupBtn");
+      const oldText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "正在生成快照...";
+      try {
+        const resp = await apiFetch("/api/v1/admin/backup");
+        const cd = resp.headers.get("Content-Disposition") || "";
+        const m = cd.match(/filename="([^"]+)"/);
+        const filename = m ? m[1] : `coordinator-backup-${Date.now()}.db`;
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        showToast(`已开始下载数据库快照：${filename}（${fmtBytes(blob.size)}）`);
+      } catch (err) {
+        showToast(`下载备份失败：${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldText;
       }
     });
 

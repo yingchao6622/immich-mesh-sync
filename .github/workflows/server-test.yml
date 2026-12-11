@@ -42,14 +42,14 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             server/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('server/Cargo.toml') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('server/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
       - name: Run cargo clippy (0 warnings enforced)
         working-directory: server
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run full unit & integration test suite
         working-directory: server
-        run: cargo test -- --nocapture
+        run: cargo test --locked -- --nocapture

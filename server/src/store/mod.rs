@@ -1132,4 +1132,21 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         Ok((total, rows))
     }
+
+    /// Creates a consistent, compacted, single-file SQLite backup snapshot while the database
+    /// remains online in WAL mode.
+    pub fn backup_to_file(&self, dest: &Path) -> AppResult<()> {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        let dest_str = dest
+            .to_str()
+            .ok_or_else(|| AppError::Internal("invalid backup destination path".to_string()))?;
+        let conn = self.lock()?;
+        conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        Ok(())
+    }
 }
