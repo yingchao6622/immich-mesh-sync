@@ -1,6 +1,6 @@
 {
   "name": "entry",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "Immich Mesh Sync HarmonyOS entry HAP module",
   "main": "",
   "author": "immich-mesh-sync",
