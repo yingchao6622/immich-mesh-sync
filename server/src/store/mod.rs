@@ -65,6 +65,27 @@ impl Store {
             "CREATE INDEX IF NOT EXISTS idx_assets_live_photo_video_id ON assets(live_photo_video_id) WHERE live_photo_video_id IS NOT NULL",
             [],
         )?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS time_fix_history (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id          TEXT NOT NULL,
+                immich_asset_id   TEXT NOT NULL,
+                original_filename TEXT NOT NULL,
+                old_taken_at      INTEGER NOT NULL,
+                old_tz_offset     INTEGER NOT NULL,
+                old_tz_explicit   INTEGER,
+                old_exif_status   TEXT NOT NULL,
+                new_taken_at      INTEGER NOT NULL,
+                new_tz_offset     INTEGER NOT NULL,
+                rule_note         TEXT NOT NULL,
+                reverted_at       INTEGER,
+                created_at        INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_time_fix_history_batch
+                ON time_fix_history(batch_id);
+            "#,
+        )?;
         Ok(())
     }
 
@@ -1149,4 +1170,245 @@ impl Store {
         conn.execute("VACUUM INTO ?1", params![dest_str])?;
         Ok(())
     }
+
+    pub fn list_active_assets_for_time_scan(&self) -> AppResult<Vec<TimeScanAssetRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT immich_asset_id, original_filename, media_type, album_name,
+                   live_photo_video_id, exif_status, canonical_taken_at,
+                   tz_offset_seconds, tz_offset_explicit
+            FROM assets
+            WHERE global_status = 'ACTIVE'
+              AND immich_asset_id NOT IN (
+                  SELECT live_photo_video_id FROM assets WHERE live_photo_video_id IS NOT NULL
+              )
+            ORDER BY canonical_taken_at DESC, immich_asset_id ASC
+            "#,
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let mt: String = r.get(2)?;
+                let es: String = r.get(5)?;
+                Ok(TimeScanAssetRow {
+                    immich_asset_id: r.get(0)?,
+                    original_filename: r.get(1)?,
+                    media_type: MediaType::from_db(&mt),
+                    album_name: r.get(3)?,
+                    live_photo_video_id: r.get(4)?,
+                    exif_status: ExifStatus::from_db(&es),
+                    canonical_taken_at: r.get(6)?,
+                    tz_offset_seconds: r.get(7)?,
+                    tz_offset_explicit: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_asset_for_time_fix(&self, asset_id: &str) -> AppResult<Option<TimeScanAssetRow>> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                r#"
+                SELECT immich_asset_id, original_filename, media_type, album_name,
+                       live_photo_video_id, exif_status, canonical_taken_at,
+                       tz_offset_seconds, tz_offset_explicit
+                FROM assets
+                WHERE immich_asset_id = ?1
+                "#,
+                params![asset_id],
+                |r| {
+                    let mt: String = r.get(2)?;
+                    let es: String = r.get(5)?;
+                    Ok(TimeScanAssetRow {
+                        immich_asset_id: r.get(0)?,
+                        original_filename: r.get(1)?,
+                        media_type: MediaType::from_db(&mt),
+                        album_name: r.get(3)?,
+                        live_photo_video_id: r.get(4)?,
+                        exif_status: ExifStatus::from_db(&es),
+                        canonical_taken_at: r.get(6)?,
+                        tz_offset_seconds: r.get(7)?,
+                        tz_offset_explicit: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn update_asset_taken_at(
+        &self,
+        asset_id: &str,
+        new_taken_at: i64,
+        new_tz_offset: i32,
+        new_tz_explicit: Option<i32>,
+        new_exif_status: ExifStatus,
+    ) -> AppResult<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            r#"
+            UPDATE assets
+            SET canonical_taken_at = ?2,
+                tz_offset_seconds = ?3,
+                tz_offset_explicit = ?4,
+                exif_status = ?5,
+                updated_at = ?6
+            WHERE immich_asset_id = ?1
+            "#,
+            params![
+                asset_id,
+                new_taken_at,
+                new_tz_offset,
+                new_tz_explicit,
+                new_exif_status.as_str(),
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_time_fix_history(
+        &self,
+        batch_id: &str,
+        immich_asset_id: &str,
+        original_filename: &str,
+        old_taken_at: i64,
+        old_tz_offset: i32,
+        old_tz_explicit: Option<i32>,
+        old_exif_status: ExifStatus,
+        new_taken_at: i64,
+        new_tz_offset: i32,
+        rule_note: &str,
+    ) -> AppResult<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            r#"
+            INSERT INTO time_fix_history (
+                batch_id, immich_asset_id, original_filename,
+                old_taken_at, old_tz_offset, old_tz_explicit, old_exif_status,
+                new_taken_at, new_tz_offset, rule_note, reverted_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11)
+            "#,
+            params![
+                batch_id,
+                immich_asset_id,
+                original_filename,
+                old_taken_at,
+                old_tz_offset,
+                old_tz_explicit,
+                old_exif_status.as_str(),
+                new_taken_at,
+                new_tz_offset,
+                rule_note,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_time_fix_batches(
+        &self,
+        limit: usize,
+    ) -> AppResult<Vec<crate::models::TimeFixBatchSummary>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT batch_id,
+                   COUNT(*) AS item_count,
+                   MIN(rule_note) AS rule_note,
+                   MIN(original_filename) AS sample_filename,
+                   MIN(created_at) AS created_at,
+                   MAX(reverted_at) AS reverted_at
+            FROM time_fix_history
+            GROUP BY batch_id
+            ORDER BY created_at DESC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(crate::models::TimeFixBatchSummary {
+                    batch_id: r.get(0)?,
+                    item_count: r.get::<_, i64>(1)? as usize,
+                    rule_note: r.get(2)?,
+                    sample_filename: r.get(3)?,
+                    created_at: r.get(4)?,
+                    reverted_at: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_time_fix_batch_items(&self, batch_id: &str) -> AppResult<Vec<TimeFixHistoryRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT immich_asset_id, original_filename,
+                   old_taken_at, old_tz_offset, old_tz_explicit, old_exif_status,
+                   new_taken_at, new_tz_offset, reverted_at
+            FROM time_fix_history
+            WHERE batch_id = ?1
+            ORDER BY id ASC
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![batch_id], |r| {
+                let es: String = r.get(5)?;
+                Ok(TimeFixHistoryRow {
+                    immich_asset_id: r.get(0)?,
+                    original_filename: r.get(1)?,
+                    old_taken_at: r.get(2)?,
+                    old_tz_offset: r.get(3)?,
+                    old_tz_explicit: r.get(4)?,
+                    old_exif_status: ExifStatus::from_db(&es),
+                    new_taken_at: r.get(6)?,
+                    new_tz_offset: r.get(7)?,
+                    reverted_at: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn mark_time_fix_batch_reverted(&self, batch_id: &str) -> AppResult<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE time_fix_history SET reverted_at = ?2 WHERE batch_id = ?1 AND reverted_at IS NULL",
+            params![batch_id, now],
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TimeScanAssetRow {
+    pub immich_asset_id: String,
+    pub original_filename: String,
+    pub media_type: MediaType,
+    pub album_name: Option<String>,
+    pub live_photo_video_id: Option<String>,
+    pub exif_status: ExifStatus,
+    pub canonical_taken_at: i64,
+    pub tz_offset_seconds: i32,
+    pub tz_offset_explicit: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TimeFixHistoryRow {
+    pub immich_asset_id: String,
+    pub original_filename: String,
+    pub old_taken_at: i64,
+    pub old_tz_offset: i32,
+    pub old_tz_explicit: Option<i32>,
+    pub old_exif_status: ExifStatus,
+    pub new_taken_at: i64,
+    pub new_tz_offset: i32,
+    pub reverted_at: Option<i64>,
 }

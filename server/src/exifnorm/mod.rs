@@ -202,16 +202,32 @@ pub fn parse_tz_offset(s: &str) -> Option<i32> {
     Some(sign * (hours * 3600 + mins * 60))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilenameTimeMatch {
+    pub timestamp: i64,
+    pub rule: &'static str,
+}
+
 pub fn parse_filename_timestamp(
     filename: &str,
     default_tz_offset_seconds: i32,
     now: i64,
 ) -> Option<i64> {
+    parse_filename_timestamp_with_rule(filename, default_tz_offset_seconds, now).map(|m| m.timestamp)
+}
+
+pub fn parse_filename_timestamp_with_rule(
+    filename: &str,
+    default_tz_offset_seconds: i32,
+    now: i64,
+) -> Option<FilenameTimeMatch> {
     static RE_DATETIME: OnceLock<Regex> = OnceLock::new();
+    static RE_COMPACT_14: OnceLock<Regex> = OnceLock::new();
     static RE_EPOCH_MS: OnceLock<Regex> = OnceLock::new();
+    static RE_EPOCH_SEC: OnceLock<Regex> = OnceLock::new();
 
     let re_dt = RE_DATETIME.get_or_init(|| {
-        Regex::new(r"(?P<y>(?:199\d|20[0-3]\d))[-_]?((?P<m>0[1-9]|1[0-2]))[-_]?((?P<d>0[1-9]|[12]\d|3[01]))[-_ T](?P<H>[01]\d|2[0-3])[-_:]?(?P<M>[0-5]\d)[-_:]?(?P<S>[0-5]\d)")
+        Regex::new(r"(?P<y>(?:199\d|20[0-3]\d))[-_.]?(?P<m>0[1-9]|1[0-2])[-_.]?(?P<d>0[1-9]|[12]\d|3[01])[-_ T](?P<H>[01]\d|2[0-3])[-_.:]?(?P<M>[0-5]\d)[-_.:]?(?P<S>[0-5]\d)")
             .expect("valid datetime regex")
     });
 
@@ -222,24 +238,94 @@ pub fn parse_filename_timestamp(
         );
         if let Ok(naive) = NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S")
             && let Some(offset) = FixedOffset::east_opt(default_tz_offset_seconds)
-                && let Some(dt) = offset.from_local_datetime(&naive).single() {
-                    let epoch = dt.timestamp();
-                    if is_plausible_epoch(epoch, now) {
-                        return Some(epoch);
-                    }
-                }
+            && let Some(dt) = offset.from_local_datetime(&naive).single()
+        {
+            let epoch = dt.timestamp();
+            if is_plausible_epoch(epoch, now) {
+                let lower = filename.to_ascii_lowercase();
+                let rule = if lower.contains("screenshot") {
+                    "截图文件名时间"
+                } else if lower.starts_with("pxl_") {
+                    "Pixel 文件名时间"
+                } else if lower.starts_with("vid_") || lower.starts_with("mov_") {
+                    "视频文件名时间"
+                } else {
+                    "文件名日期时间"
+                };
+                return Some(FilenameTimeMatch {
+                    timestamp: epoch,
+                    rule,
+                });
+            }
+        }
+    }
+
+    // Compact 14-digit YYYYMMDDHHMMSS (e.g. QQ图片20230501123045.jpg, DJI_20230501123045_0001_D.JPG)
+    let re_c14 = RE_COMPACT_14.get_or_init(|| {
+        Regex::new(r"(?:^|[^0-9])(?P<y>(?:199\d|20[0-3]\d))(?P<m>0[1-9]|1[0-2])(?P<d>0[1-9]|[12]\d|3[01])(?P<H>[01]\d|2[0-3])(?P<M>[0-5]\d)(?P<S>[0-5]\d)(?:[^0-9]|$)")
+            .expect("valid compact 14 regex")
+    });
+    if let Some(caps) = re_c14.captures(filename) {
+        let s = format!(
+            "{}-{}-{} {}:{}:{}",
+            &caps["y"], &caps["m"], &caps["d"], &caps["H"], &caps["M"], &caps["S"]
+        );
+        if let Ok(naive) = NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S")
+            && let Some(offset) = FixedOffset::east_opt(default_tz_offset_seconds)
+            && let Some(dt) = offset.from_local_datetime(&naive).single()
+        {
+            let epoch = dt.timestamp();
+            if is_plausible_epoch(epoch, now) {
+                let lower = filename.to_ascii_lowercase();
+                let rule = if lower.contains("qq") {
+                    "QQ 文件名时间"
+                } else {
+                    "14位紧凑日期文件名"
+                };
+                return Some(FilenameTimeMatch {
+                    timestamp: epoch,
+                    rule,
+                });
+            }
+        }
     }
 
     let re_ms = RE_EPOCH_MS.get_or_init(|| {
         Regex::new(r"(?:^|[^0-9])(1[0-9]{12})(?:[^0-9]|$)").expect("valid epoch ms regex")
     });
     if let Some(caps) = re_ms.captures(filename)
-        && let Ok(ms) = caps[1].parse::<i64>() {
-            let secs = ms / 1000;
-            if is_plausible_epoch(secs, now) {
-                return Some(secs);
-            }
+        && let Ok(ms) = caps[1].parse::<i64>()
+    {
+        let secs = ms / 1000;
+        if is_plausible_epoch(secs, now) {
+            let lower = filename.to_ascii_lowercase();
+            let rule = if lower.contains("mmexport")
+                || lower.contains("wx_camera")
+                || lower.contains("micromsg")
+            {
+                "微信毫秒时间戳"
+            } else {
+                "13位毫秒时间戳"
+            };
+            return Some(FilenameTimeMatch {
+                timestamp: secs,
+                rule,
+            });
         }
+    }
+
+    let re_sec = RE_EPOCH_SEC.get_or_init(|| {
+        Regex::new(r"(?:^|[^0-9])(1[0-9]{9})(?:[^0-9]|$)").expect("valid epoch sec regex")
+    });
+    if let Some(caps) = re_sec.captures(filename)
+        && let Ok(secs) = caps[1].parse::<i64>()
+        && is_plausible_epoch(secs, now)
+    {
+        return Some(FilenameTimeMatch {
+            timestamp: secs,
+            rule: "10位秒级时间戳",
+        });
+    }
 
     None
 }
@@ -251,6 +337,14 @@ pub fn format_tz_offset(tz_offset_seconds: i32) -> String {
     let hours = abs / 3600;
     let mins = (abs % 3600) / 60;
     format!("{sign}{hours:02}:{mins:02}")
+}
+
+/// Format a UTC epoch timestamp as an RFC3339 datetime string with explicit timezone offset,
+/// e.g. `2024-05-01T12:34:56+08:00`, suitable for Immich `PUT /api/assets/{id}`.
+pub fn format_rfc3339_with_offset(epoch_secs: i64, tz_offset_seconds: i32) -> Option<String> {
+    let offset = FixedOffset::east_opt(tz_offset_seconds)?;
+    let dt = DateTime::<Utc>::from_timestamp(epoch_secs, 0)?.with_timezone(&offset);
+    Some(dt.to_rfc3339())
 }
 
 /// Losslessly inject an APP1 EXIF segment containing DateTimeOriginal, DateTimeDigitized,

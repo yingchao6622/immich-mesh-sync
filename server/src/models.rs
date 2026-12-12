@@ -608,3 +608,105 @@ pub struct ServerLogsResponse {
     pub entries: Vec<crate::logbuf::ServerLogEntry>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TimeFixScanQuery {
+    /// Filter category: `filename_mismatch` (default), `suspicious`, `missing_exif`, `video_tz`, or `all`
+    pub category: Option<String>,
+    /// Minimum absolute delta in seconds for `filename_mismatch` (default: 3600)
+    pub min_delta_secs: Option<i64>,
+    pub album: Option<String>,
+    pub media_type: Option<String>,
+    pub q: Option<String>,
+    pub date_from: Option<i64>,
+    pub date_to: Option<i64>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct TimeFixScanSummary {
+    pub total_active: usize,
+    pub filename_mismatch: usize,
+    pub suspicious_date: usize,
+    pub missing_exif: usize,
+    pub video_tz_shifted: usize,
+    pub default_tz_offset_seconds: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeFixCandidate {
+    pub immich_asset_id: String,
+    pub original_filename: String,
+    pub media_type: MediaType,
+    pub album_name: Option<String>,
+    pub is_live_photo: bool,
+    pub live_photo_video_id: Option<String>,
+    pub exif_status: ExifStatus,
+    pub current_taken_at: i64,
+    pub current_tz_offset: i32,
+    pub suggested_taken_at: Option<i64>,
+    pub suggested_rule: Option<String>,
+    pub delta_seconds: Option<i64>,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TimeFixScanResponse {
+    pub summary: TimeFixScanSummary,
+    pub albums: Vec<String>,
+    pub total_matched: usize,
+    pub items: Vec<TimeFixCandidate>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TimeFixApplyItem {
+    pub immich_asset_id: String,
+    pub new_taken_at: i64,
+    pub new_tz_offset: Option<i32>,
+    pub rule_note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TimeFixApplyRequest {
+    pub items: Vec<TimeFixApplyItem>,
+    pub batch_note: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TimeFixApplyResponse {
+    pub batch_id: String,
+    pub updated_count: usize,
+    pub companion_updated_count: usize,
+    pub failed_count: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeFixBatchSummary {
+    pub batch_id: String,
+    pub item_count: usize,
+    pub rule_note: String,
+    pub sample_filename: String,
+    pub created_at: i64,
+    pub reverted_at: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TimeFixHistoryResponse {
+    pub batches: Vec<TimeFixBatchSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TimeFixUndoRequest {
+    pub batch_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TimeFixUndoResponse {
+    pub batch_id: String,
+    pub reverted_count: usize,
+    pub failed_count: usize,
+    pub errors: Vec<String>,
+}
+
+

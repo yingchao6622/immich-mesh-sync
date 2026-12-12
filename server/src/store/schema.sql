@@ -69,3 +69,23 @@ CREATE TABLE IF NOT EXISTS coordinator_meta (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS time_fix_history (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id          TEXT NOT NULL,
+    immich_asset_id   TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    old_taken_at      INTEGER NOT NULL,
+    old_tz_offset     INTEGER NOT NULL,
+    old_tz_explicit   INTEGER,
+    old_exif_status   TEXT NOT NULL,
+    new_taken_at      INTEGER NOT NULL,
+    new_tz_offset     INTEGER NOT NULL,
+    rule_note         TEXT NOT NULL,
+    reverted_at       INTEGER,
+    created_at        INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_time_fix_history_batch
+    ON time_fix_history(batch_id);
+
+

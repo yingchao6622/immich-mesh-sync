@@ -170,6 +170,98 @@
     .log-lvl.WARN { color: #fbbf24; }
     .log-lvl.ERROR { color: #f87171; }
     .log-msg { word-break: break-word; white-space: pre-wrap; }
+    .nav-tabs {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px;
+      padding: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    }
+    .nav-tab {
+      display: inline-flex; align-items: center; gap: 8px;
+      border: 1px solid transparent; background: transparent; color: var(--muted);
+      padding: 9px 16px; border-radius: 10px; font-size: 13px; font-weight: 700;
+      cursor: pointer; transition: 0.15s ease;
+    }
+    .nav-tab:hover { color: var(--text); background: var(--surface-2); }
+    .nav-tab.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .nav-badge {
+      font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px;
+      background: rgba(148,163,184,0.2); color: inherit; font-variant-numeric: tabular-nums;
+    }
+    .nav-tab.active .nav-badge { background: rgba(255,255,255,0.22); color: #fff; }
+    .tf-summary-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 10px; margin-bottom: 14px;
+    }
+    .tf-stat-card {
+      text-align: left; padding: 13px 15px; border-radius: 12px; cursor: pointer;
+      background: var(--surface); border: 1px solid var(--border); color: var(--text);
+      transition: 0.15s ease;
+    }
+    .tf-stat-card:hover { border-color: var(--primary); }
+    .tf-stat-card.active {
+      border-color: var(--primary); background: rgba(79,140,255,0.12);
+      box-shadow: 0 0 0 2px rgba(79,140,255,0.22);
+    }
+    .tf-stat-title { font-size: 12px; font-weight: 600; color: var(--muted); }
+    .tf-stat-num { font-size: 24px; font-weight: 800; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .tf-stat-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .tf-filters {
+      display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px;
+    }
+    .tf-filters .input { width: auto; min-width: 170px; padding: 7px 10px; font-size: 13px; }
+    .tf-batch-bar {
+      position: sticky; top: 8px; z-index: 20;
+      display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+      padding: 10px 14px; margin-bottom: 12px; border-radius: 12px;
+      background: var(--surface-2); border: 1px solid var(--border);
+      box-shadow: 0 6px 20px rgba(0,0,0,0.18);
+    }
+    .tf-tool-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .tf-mini-input {
+      padding: 6px 8px; border-radius: 8px; font-size: 12px;
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    }
+    .tf-list { display: flex; flex-direction: column; gap: 8px; }
+    .tf-row {
+      display: grid; grid-template-columns: 24px 60px minmax(190px, 1.2fr) minmax(260px, 1.5fr);
+      gap: 12px; align-items: center; padding: 10px 12px; border-radius: 12px;
+      background: var(--surface-2); border: 1px solid var(--border); transition: 0.15s ease;
+    }
+    .tf-row.selected { border-color: var(--primary); background: rgba(79,140,255,0.08); }
+    @media (max-width: 820px) {
+      .tf-row { grid-template-columns: 24px 56px 1fr; }
+      .tf-diff { grid-column: 1 / -1; }
+    }
+    .tf-thumb {
+      width: 60px; height: 60px; border-radius: 10px; overflow: hidden;
+      background: #090d1a; cursor: pointer; position: relative; flex-shrink: 0;
+    }
+    .tf-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .tf-info { min-width: 0; }
+    .tf-fname {
+      font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .tf-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+    .tf-tag {
+      font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 6px;
+      background: rgba(148,163,184,0.16); color: var(--muted);
+    }
+    .tf-tag.warn { background: rgba(245,158,11,0.18); color: var(--amber); }
+    .tf-tag.err { background: rgba(239,68,68,0.18); color: var(--red); }
+    .tf-tag.ok { background: rgba(34,197,94,0.16); color: var(--green); }
+    .tf-tag.info { background: rgba(56,189,248,0.16); color: #38bdf8; }
+    .tf-diff { display: flex; flex-direction: column; gap: 5px; }
+    .tf-diff-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .tf-old-time { font-size: 12px; color: var(--muted); text-decoration: line-through; }
+    .tf-dt-input {
+      padding: 5px 8px; border-radius: 8px; font-size: 12px; font-family: ui-monospace, Menlo, monospace;
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    }
+    .tf-dt-input.modified { border-color: var(--green); box-shadow: 0 0 0 1px rgba(34,197,94,0.35); }
+    .tf-history-item {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 10px; padding: 12px 14px; border-radius: 12px;
+      background: var(--surface-2); border: 1px solid var(--border); margin-bottom: 8px;
+    }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -223,128 +315,255 @@
       </div>
     </header>
 
-    <section class="grid-4">
-      <div class="kpi">
-        <div class="kpi-label">活跃云端资产（ACTIVE）</div>
-        <div id="kpiActive" class="kpi-value">-</div>
-        <div id="kpiActiveSub" class="kpi-sub">跨设备全量镜像事实源</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">留存待复核（ARCHIVED）</div>
-        <div id="kpiRetention" class="kpi-value" style="color: var(--amber);">-</div>
-        <div id="kpiRetentionAlbum" class="kpi-sub">留存相册：-</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">已清理幽灵 / 永久删除</div>
-        <div id="kpiDeleted" class="kpi-value" style="color: var(--muted);">-</div>
-        <div class="kpi-sub">Immich 合并重复或清空后自动清理</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">去 EXIF 图像流索引覆盖</div>
-        <div id="kpiPayload" class="kpi-value" style="color: var(--green);">-</div>
-        <div id="kpiPayloadSub" class="kpi-sub">JPEG / PNG 无 EXIF 防重复</div>
-      </div>
-    </section>
+    <nav class="nav-tabs" aria-label="主导航">
+      <button id="tabOverview" class="nav-tab active" data-tab="overview">概览与维护</button>
+      <button id="tabRetention" class="nav-tab" data-tab="retention">
+        留存待复核 <span id="navRetBadge" class="nav-badge">0</span>
+      </button>
+      <button id="tabTimeFix" class="nav-tab" data-tab="timefix">
+        时间与 EXIF 修复 <span id="navTfBadge" class="nav-badge">-</span>
+      </button>
+    </nav>
 
-    <section class="card">
-      <div class="section-head">
-        <div>
-          <h2>服务端核心维护任务</h2>
-          <div class="muted">在 Immich Web 合并重复项后，先点「引导导入 Immich」清理幽灵记录（或开启定时自动对账），再点「构建图像流去重索引」即可彻底防止旧安卓无 EXIF 照片重复上传。</div>
+    <div id="panelOverview">
+      <section class="grid-4">
+        <div class="kpi">
+          <div class="kpi-label">活跃云端资产（ACTIVE）</div>
+          <div id="kpiActive" class="kpi-value">-</div>
+          <div id="kpiActiveSub" class="kpi-sub">跨设备全量镜像事实源</div>
         </div>
-      </div>
-      <div class="actions-row">
-        <button id="bootstrapBtn" class="btn primary">引导导入 Immich（含清理幽灵）</button>
-        <select id="autoBootstrapSelect" class="select" title="后台定时自动同步 Immich 变更与幽灵清理">
-          <option value="0">定时自动对账：关闭</option>
-          <option value="60">定时自动对账：每 1 小时</option>
-          <option value="360">定时自动对账：每 6 小时</option>
-          <option value="1440">定时自动对账：每 24 小时</option>
-        </select>
-        <button id="indexPayloadBtn" class="btn success">构建 / 增量更新图像流去重索引</button>
-        <select id="payloadConcurrency" class="select" title="索引并发数：越低对 NAS 的 CPU / 磁盘 / 网络负载越小">
-          <option value="1" selected>1 路（低负载静音，推荐 NAS）</option>
-          <option value="2">2 路（均衡）</option>
-          <option value="4">4 路（高速）</option>
-        </select>
-        <button id="stopPayloadBtn" class="btn danger hidden">停止索引</button>
-        <button id="downloadBackupBtn" class="btn" title="通过 SQLite VACUUM INTO 生成在线一致性单文件快照备份">下载数据库备份</button>
-      </div>
-      <div id="autoBootstrapHint" class="muted" style="font-size:12px; margin-top:8px;"></div>
-      <div id="payloadProgressWrap" class="progress-wrap">
-        <div style="display:flex; justify-content:space-between; font-size:12px; color:var(--muted); margin-bottom:6px;">
-          <span id="payloadMsg">尚未运行</span>
-          <span id="payloadPct" class="mono"></span>
+        <div class="kpi">
+          <div class="kpi-label">留存待复核（ARCHIVED）</div>
+          <div id="kpiRetention" class="kpi-value" style="color: var(--amber);">-</div>
+          <div id="kpiRetentionAlbum" class="kpi-sub">留存相册：-</div>
         </div>
-        <div class="progress-bar"><div id="payloadFill" class="progress-fill"></div></div>
-      </div>
-    </section>
+        <div class="kpi">
+          <div class="kpi-label">已清理幽灵 / 永久删除</div>
+          <div id="kpiDeleted" class="kpi-value" style="color: var(--muted);">-</div>
+          <div class="kpi-sub">Immich 合并重复或清空后自动清理</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">去 EXIF 图像流索引覆盖</div>
+          <div id="kpiPayload" class="kpi-value" style="color: var(--green);">-</div>
+          <div id="kpiPayloadSub" class="kpi-sub">JPEG / PNG 无 EXIF 防重复</div>
+        </div>
+      </section>
 
-    <section class="card">
-      <div class="section-head">
-        <div>
-          <h2>已接入设备（<span id="deviceCount">0</span>）</h2>
-          <div class="muted">移除设备仅清理协调器中的该设备记录，绝不会删除 Immich 云端或手机本地照片。</div>
-        </div>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>设备名称</th>
-              <th>平台</th>
-              <th>Device ID</th>
-              <th>已关联本机资产</th>
-              <th>最近同步时间</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody id="devicesTbody">
-            <tr><td colspan="6" class="muted">加载中...</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="section-head">
-        <div>
-          <h2>留存待复核相册（<span id="retTotal">0</span> 项）</h2>
-          <div class="muted">手机端删除的照片不会直接物理删除，均在此安全留存；可勾选恢复回活跃库，或移入 Immich 回收站（软删，Immich 回收站仍保留 30 天）。</div>
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <h2>服务端核心维护任务</h2>
+            <div class="muted">在 Immich Web 合并重复项后，先点「引导导入 Immich」清理幽灵记录（或开启定时自动对账），再点「构建图像流去重索引」即可彻底防止旧安卓无 EXIF 照片重复上传。</div>
+          </div>
         </div>
         <div class="actions-row">
-          <button id="retSelectAllBtn" class="btn">全选当前页</button>
-          <button id="retClearSelBtn" class="btn">取消选择</button>
-          <button id="retRestoreBtn" class="btn primary" disabled>恢复选中项（0）</button>
-          <button id="retTrashBtn" class="btn danger" disabled>移入回收站（0）</button>
-        </div>
-      </div>
-      <div id="retEmpty" class="muted hidden" style="padding: 18px 0;">当前没有处于留存待复核状态的资产。</div>
-      <div id="retGrid" class="ret-grid"></div>
-      <div style="text-align:center; margin-top:14px;">
-        <button id="retLoadMoreBtn" class="btn hidden">加载更多</button>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="section-head">
-        <div>
-          <h2>服务端运行日志</h2>
-          <div class="muted">展示协调服务内存环形缓冲中最近的运行记录（最新在前）。</div>
-        </div>
-        <div class="actions-row">
-          <select id="logFilterSelect" class="select" title="按日志级别过滤">
-            <option value="ALL" selected>全部级别</option>
-            <option value="WARN_ERR">仅警告与错误</option>
+          <button id="bootstrapBtn" class="btn primary">引导导入 Immich（含清理幽灵）</button>
+          <select id="autoBootstrapSelect" class="select" title="后台定时自动同步 Immich 变更与幽灵清理">
+            <option value="0">定时自动对账：关闭</option>
+            <option value="60">定时自动对账：每 1 小时</option>
+            <option value="360">定时自动对账：每 6 小时</option>
+            <option value="1440">定时自动对账：每 24 小时</option>
           </select>
-          <button id="copyLogsBtn" class="btn">复制日志</button>
-          <button id="refreshLogsBtn" class="btn">刷新日志</button>
+          <button id="indexPayloadBtn" class="btn success">构建 / 增量更新图像流去重索引</button>
+          <select id="payloadConcurrency" class="select" title="索引并发数：越低对 NAS 的 CPU / 磁盘 / 网络负载越小">
+            <option value="1" selected>1 路（低负载静音，推荐 NAS）</option>
+            <option value="2">2 路（均衡）</option>
+            <option value="4">4 路（高速）</option>
+          </select>
+          <button id="stopPayloadBtn" class="btn danger hidden">停止索引</button>
+          <button id="downloadBackupBtn" class="btn" title="通过 SQLite VACUUM INTO 生成在线一致性单文件快照备份">下载数据库备份</button>
         </div>
+        <div id="autoBootstrapHint" class="muted" style="font-size:12px; margin-top:8px;"></div>
+        <div id="payloadProgressWrap" class="progress-wrap">
+          <div style="display:flex; justify-content:space-between; font-size:12px; color:var(--muted); margin-bottom:6px;">
+            <span id="payloadMsg">尚未运行</span>
+            <span id="payloadPct" class="mono"></span>
+          </div>
+          <div class="progress-bar"><div id="payloadFill" class="progress-fill"></div></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <h2>已接入设备（<span id="deviceCount">0</span>）</h2>
+            <div class="muted">移除设备仅清理协调器中的该设备记录，绝不会删除 Immich 云端或手机本地照片。</div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>设备名称</th>
+                <th>平台</th>
+                <th>Device ID</th>
+                <th>已关联本机资产</th>
+                <th>最近同步时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="devicesTbody">
+              <tr><td colspan="6" class="muted">加载中...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <h2>服务端运行日志</h2>
+            <div class="muted">展示协调服务内存环形缓冲中最近的运行记录（最新在前）。</div>
+          </div>
+          <div class="actions-row">
+            <select id="logFilterSelect" class="select" title="按日志级别过滤">
+              <option value="ALL" selected>全部级别</option>
+              <option value="WARN_ERR">仅警告与错误</option>
+            </select>
+            <button id="copyLogsBtn" class="btn">复制日志</button>
+            <button id="refreshLogsBtn" class="btn">刷新日志</button>
+          </div>
+        </div>
+        <div id="logsBox" class="log-box">
+          <div class="muted">加载中...</div>
+        </div>
+      </section>
+    </div>
+
+    <div id="panelRetention" class="hidden">
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <h2>留存待复核相册（<span id="retTotal">0</span> 项）</h2>
+            <div class="muted">手机端删除的照片不会直接物理删除，均在此安全留存；可勾选恢复回活跃库，或移入 Immich 回收站（软删，Immich 回收站仍保留 30 天）。</div>
+          </div>
+          <div class="actions-row">
+            <button id="retSelectAllBtn" class="btn">全选当前页</button>
+            <button id="retClearSelBtn" class="btn">取消选择</button>
+            <button id="retRestoreBtn" class="btn primary" disabled>恢复选中项（0）</button>
+            <button id="retTrashBtn" class="btn danger" disabled>移入回收站（0）</button>
+          </div>
+        </div>
+        <div id="retEmpty" class="muted hidden" style="padding: 18px 0;">当前没有处于留存待复核状态的资产。</div>
+        <div id="retGrid" class="ret-grid"></div>
+        <div style="text-align:center; margin-top:14px;">
+          <button id="retLoadMoreBtn" class="btn hidden">加载更多</button>
+        </div>
+      </section>
+    </div>
+
+    <div id="panelTimeFix" class="hidden">
+      <div class="tf-summary-grid">
+        <button class="tf-stat-card active" data-cat="filename_mismatch">
+          <div class="tf-stat-title">文件名时间不符</div>
+          <div id="tfCntMismatch" class="tf-stat-num" style="color: var(--amber);">-</div>
+          <div class="tf-stat-sub">微信/QQ/截图/IMG 文件名与库时间偏差</div>
+        </button>
+        <button class="tf-stat-card" data-cat="suspicious">
+          <div class="tf-stat-title">可疑 / 未来时间</div>
+          <div id="tfCntSuspicious" class="tf-stat-num" style="color: var(--red);">-</div>
+          <div class="tf-stat-sub">早于 1990 年或晚于当前 24h</div>
+        </button>
+        <button class="tf-stat-card" data-cat="missing_exif">
+          <div class="tf-stat-title">缺失 EXIF</div>
+          <div id="tfCntMissing" class="tf-stat-num" style="color: #38bdf8;">-</div>
+          <div class="tf-stat-sub">无相机 EXIF 拍摄时间标签</div>
+        </button>
+        <button class="tf-stat-card" data-cat="video_tz">
+          <div class="tf-stat-title">视频 8h 时区异常</div>
+          <div id="tfCntVideoTz" class="tf-stat-num" style="color: #a78bfa;">-</div>
+          <div class="tf-stat-sub">疑似 UTC 与东八区偏移 8 小时</div>
+        </button>
+        <button class="tf-stat-card" data-cat="all">
+          <div class="tf-stat-title">全部活跃资产</div>
+          <div id="tfCntAll" class="tf-stat-num">-</div>
+          <div class="tf-stat-sub">按相册/日期筛选批量平移或改时</div>
+        </button>
       </div>
-      <div id="logsBox" class="log-box">
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <h2>时间与 EXIF 修复工作台（匹配 <span id="tfMatchedTotal">0</span> 项）</h2>
+            <div class="muted">通过 Immich 官方 API 安全更新拍摄时间（原图字节与 SHA-1 零修改，自动同步实况伴生视频，且支持按批次一键撤销）。</div>
+          </div>
+          <div class="actions-row">
+            <button id="tfHistoryBtn" class="btn">修复历史与撤销</button>
+            <button id="tfRescanBtn" class="btn primary">重新巡检</button>
+          </div>
+        </div>
+
+        <div class="tf-filters">
+          <select id="tfMinDelta" class="select" title="文件名时间不符的最小偏差阈值">
+            <option value="3600" selected>偏差 &ge; 1 小时</option>
+            <option value="86400">偏差 &ge; 1 天</option>
+            <option value="2592000">偏差 &ge; 30 天</option>
+            <option value="31536000">偏差 &ge; 1 年</option>
+            <option value="60">偏差 &ge; 1 分钟</option>
+          </select>
+          <select id="tfAlbumFilter" class="select" title="按相册过滤">
+            <option value="">全部相册</option>
+          </select>
+          <select id="tfMediaFilter" class="select" title="按媒体类型过滤">
+            <option value="ALL">全部类型</option>
+            <option value="IMAGE">仅图片</option>
+            <option value="VIDEO">仅视频</option>
+          </select>
+          <input id="tfSearchInput" class="input" type="search" placeholder="搜索文件名或相册..." />
+          <input id="tfDateFrom" class="tf-mini-input" type="date" title="起始日期（按当前库时间）" />
+          <span class="muted" style="font-size:12px;">至</span>
+          <input id="tfDateTo" class="tf-mini-input" type="date" title="结束日期（按当前库时间）" />
+        </div>
+
+        <div class="tf-batch-bar">
+          <div class="tf-tool-group">
+            <button id="tfSelectAllBtn" class="btn sm">全选当前页</button>
+            <button id="tfClearSelBtn" class="btn sm">取消选择</button>
+            <span id="tfSelCount" class="pill">已选 0 项</span>
+          </div>
+          <div class="tf-tool-group">
+            <button id="tfAdoptSuggestedBtn" class="btn sm" title="将选中项的目标时间重置为文件名建议时间">采纳文件名建议</button>
+            <button id="tfShiftMinus8Btn" class="btn sm" title="选中项整体减 8 小时（修 UTC/东八区偏移）">-8h</button>
+            <button id="tfShiftPlus8Btn" class="btn sm" title="选中项整体加 8 小时（修 UTC/东八区偏移）">+8h</button>
+            <input id="tfCustomShiftHours" class="tf-mini-input" type="number" step="0.5" placeholder="±小时" style="width:74px;" />
+            <button id="tfApplyShiftBtn" class="btn sm">平移</button>
+            <input id="tfSetFixedInput" class="tf-mini-input" type="datetime-local" step="1" title="统一设定目标时间" />
+            <input id="tfSetStepSecs" class="tf-mini-input" type="number" min="0" value="0" placeholder="步长秒" title="顺序递增步长（秒，0 为统一时间）" style="width:68px;" />
+            <button id="tfApplyFixedBtn" class="btn sm">套用时间</button>
+          </div>
+          <div class="tf-tool-group">
+            <button id="tfApplyBtn" class="btn primary" disabled>应用修复到 Immich（0）</button>
+          </div>
+        </div>
+
+        <div id="tfEmpty" class="muted hidden" style="padding: 24px 0; text-align:center;">
+          当前筛选条件下未发现需要修复的时间异常资产。
+        </div>
+        <div id="tfList" class="tf-list"></div>
+
+        <div id="tfPager" class="actions-row" style="justify-content:center; margin-top:14px;">
+          <button id="tfPrevPageBtn" class="btn sm" disabled>← 上一页</button>
+          <span id="tfPageInfo" class="muted mono">第 1 / 1 页</span>
+          <button id="tfNextPageBtn" class="btn sm" disabled>下一页 →</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Time Fix History & Undo Modal -->
+  <div id="tfHistoryBackdrop" class="modal-backdrop">
+    <div class="modal" style="width: min(680px, 100%);">
+      <div class="modal-body" style="border-bottom: 1px solid var(--border);">
+        <div>
+          <div style="font-weight:700; font-size:15px;">时间修复历史与一键撤销</div>
+          <div class="muted" style="font-size:12px;">每次批量修复都会完整备份原时间，支持随时按批次恢复到修复前状态。</div>
+        </div>
+        <button id="tfHistoryCloseBtn" class="btn sm">关闭</button>
+      </div>
+      <div id="tfHistoryBody" style="padding: 14px 18px; max-height: 68vh; overflow: auto;">
         <div class="muted">加载中...</div>
       </div>
-    </section>
+    </div>
   </div>
 
   <!-- Lightbox Modal -->
@@ -635,6 +854,7 @@
       const data = await resp.json();
       retentionTotal = data.total;
       $("retTotal").textContent = retentionTotal;
+      $("navRetBadge").textContent = retentionTotal;
 
       const batch = data.items || [];
       retentionItems.push(...batch);
@@ -691,15 +911,23 @@
       }
     }
 
-    async function openLightbox(item) {
+    let currentLightboxMode = "retention";
+
+    async function openLightbox(item, mode = "retention") {
       currentLightboxItem = item;
-      const idx = retentionItems.findIndex((x) => x.immich_asset_id === item.immich_asset_id);
-      const posText = idx >= 0 ? ` (${idx + 1}/${retentionItems.length})` : "";
+      currentLightboxMode = mode;
+      const list = mode === "timefix" ? tfItems : retentionItems;
+      const idx = list.findIndex((x) => x.immich_asset_id === item.immich_asset_id);
+      const posText = idx >= 0 ? ` (${idx + 1}/${list.length})` : "";
       const typeLabel = item.is_live_photo ? "LIVE PHOTO" : item.media_type;
       $("lightboxName").textContent = `${item.original_filename}${posText}`;
-      $("lightboxMeta").textContent = `拍摄时间：${fmtTime(item.canonical_taken_at)} · ${fmtBytes(item.file_size)} · ${typeLabel}${item.album_name ? ` · 相册：${item.album_name}` : ""}`;
+      const tsVal = mode === "timefix" ? item.current_taken_at : item.canonical_taken_at;
+      const sizeText = item.file_size ? ` · ${fmtBytes(item.file_size)}` : "";
+      $("lightboxMeta").textContent = `当前时间：${fmtTime(tsVal)}${sizeText} · ${typeLabel}${item.album_name ? ` · 相册：${item.album_name}` : ""}`;
       $("lightboxPrevBtn").disabled = idx <= 0;
-      $("lightboxNextBtn").disabled = idx < 0 || idx >= retentionItems.length - 1;
+      $("lightboxNextBtn").disabled = idx < 0 || idx >= list.length - 1;
+      $("lightboxRestoreBtn").classList.toggle("hidden", mode === "timefix");
+      $("lightboxTrashBtn").classList.toggle("hidden", mode === "timefix");
       $("lightboxImg").src = "";
       $("lightboxBackdrop").style.display = "flex";
       const url = await fetchThumbBlobUrl(item.immich_asset_id, "preview");
@@ -710,10 +938,11 @@
 
     function stepLightbox(delta) {
       if (!currentLightboxItem || $("lightboxBackdrop").style.display !== "flex") return;
-      const idx = retentionItems.findIndex((x) => x.immich_asset_id === currentLightboxItem.immich_asset_id);
+      const list = currentLightboxMode === "timefix" ? tfItems : retentionItems;
+      const idx = list.findIndex((x) => x.immich_asset_id === currentLightboxItem.immich_asset_id);
       const nextIdx = idx + delta;
-      if (idx >= 0 && nextIdx >= 0 && nextIdx < retentionItems.length) {
-        openLightbox(retentionItems[nextIdx]);
+      if (idx >= 0 && nextIdx >= 0 && nextIdx < list.length) {
+        openLightbox(list[nextIdx], currentLightboxMode);
       }
     }
 
@@ -758,7 +987,8 @@
         await loadOverview();
         $("loginView").classList.add("hidden");
         $("appView").classList.remove("hidden");
-        await Promise.all([loadRetention(true), loadLogs()]);
+        await Promise.all([loadRetention(true), loadLogs(), loadTimeFixScan(true)]);
+        $("navRetBadge").textContent = retentionTotal;
       } catch (err) {
         logout(`连接失败：${err.message}`);
       }
@@ -956,6 +1186,544 @@
     });
     $("lightboxTrashBtn").addEventListener("click", () => {
       if (currentLightboxItem) trashIds([currentLightboxItem.immich_asset_id]);
+    });
+
+    // ===== Top-level Tabs =====
+    function switchTab(tabName) {
+      document.querySelectorAll(".nav-tab").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.tab === tabName);
+      });
+      $("panelOverview").classList.toggle("hidden", tabName !== "overview");
+      $("panelRetention").classList.toggle("hidden", tabName !== "retention");
+      $("panelTimeFix").classList.toggle("hidden", tabName !== "timefix");
+      if (tabName === "timefix" && !tfLoadedOnce) {
+        loadTimeFixScan(true);
+      }
+    }
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    // ===== Time & EXIF Repair Workbench =====
+    let tfLoadedOnce = false;
+    let tfCategory = "filename_mismatch";
+    let tfPageOffset = 0;
+    const TF_PAGE_SIZE = 50;
+    let tfTotalMatched = 0;
+    let tfDefaultTz = 28800;
+    let tfItems = [];
+    const tfSelected = new Set();
+    // Map<assetId, { targetEpoch: number, ruleNote: string }>
+    const tfEdits = new Map();
+    let tfSearchTimer = null;
+
+    function fmtTzShort(tzSec) {
+      const sign = tzSec >= 0 ? "+" : "-";
+      const abs = Math.abs(tzSec);
+      const h = Math.floor(abs / 3600);
+      const m = Math.floor((abs % 3600) / 60);
+      return m === 0 ? `UTC${sign}${h}` : `UTC${sign}${h}:${String(m).padStart(2, "0")}`;
+    }
+
+    function epochToDatetimeLocal(epochSec, tzSec) {
+      if (!Number.isFinite(epochSec)) return "";
+      const d = new Date((epochSec + tzSec) * 1000);
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+    }
+
+    function datetimeLocalToEpoch(str, tzSec) {
+      if (!str) return null;
+      const m = str.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
+      if (!m) return null;
+      const utcMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] || "0"));
+      return Math.floor(utcMs / 1000) - tzSec;
+    }
+
+    function fmtTimeWithTz(epochSec, tzSec) {
+      if (!Number.isFinite(epochSec)) return "-";
+      const d = new Date((epochSec + tzSec) * 1000);
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())} (${fmtTzShort(tzSec)})`;
+    }
+
+    function fmtDeltaHuman(deltaSec) {
+      if (!deltaSec || deltaSec === 0) return "无变化";
+      const sign = deltaSec > 0 ? "+" : "-";
+      let rem = Math.abs(deltaSec);
+      const years = Math.floor(rem / 31536000); rem %= 31536000;
+      const days = Math.floor(rem / 86400); rem %= 86400;
+      const hours = Math.floor(rem / 3600); rem %= 3600;
+      const mins = Math.floor(rem / 60);
+      if (years > 0) return `${sign}${years}年${days > 0 ? `${days}天` : ""}`;
+      if (days > 0) return `${sign}${days}天${hours > 0 ? `${hours}小时` : ""}`;
+      if (hours > 0) return `${sign}${hours}小时${mins > 0 ? `${mins}分` : ""}`;
+      return `${sign}${Math.max(1, mins)}分钟`;
+    }
+
+    function updateTfBatchBar() {
+      const cnt = tfSelected.size;
+      $("tfSelCount").textContent = `已选 ${cnt} 项`;
+      $("tfApplyBtn").textContent = `应用修复到 Immich（${cnt}）`;
+      $("tfApplyBtn").disabled = cnt === 0;
+    }
+
+    function renderTfRowDelta(rowEl, item) {
+      const edit = tfEdits.get(item.immich_asset_id);
+      const target = edit ? edit.targetEpoch : (item.suggested_taken_at ?? item.current_taken_at);
+      const delta = target - item.current_taken_at;
+      const deltaEl = rowEl.querySelector(".tf-delta-pill");
+      const inp = rowEl.querySelector(".tf-dt-input");
+      if (inp) {
+        inp.value = epochToDatetimeLocal(target, item.current_tz_offset);
+        inp.classList.toggle("modified", delta !== 0);
+      }
+      if (deltaEl) {
+        deltaEl.textContent = fmtDeltaHuman(delta);
+        deltaEl.className = "tf-tag tf-delta-pill " + (
+          delta === 0 ? "" :
+          Math.abs(delta) === 28800 ? "info" :
+          Math.abs(delta) >= 86400 * 30 ? "err" : "warn"
+        );
+      }
+      const ruleEl = rowEl.querySelector(".tf-rule-pill");
+      if (ruleEl) {
+        const note = (edit && edit.ruleNote) || item.suggested_rule || "手动指定";
+        ruleEl.textContent = note;
+      }
+    }
+
+    function renderTfList() {
+      const box = $("tfList");
+      box.innerHTML = "";
+      $("tfMatchedTotal").textContent = tfTotalMatched.toLocaleString();
+      $("tfEmpty").classList.toggle("hidden", tfItems.length > 0);
+
+      const totalPages = Math.max(1, Math.ceil(tfTotalMatched / TF_PAGE_SIZE));
+      const curPage = Math.floor(tfPageOffset / TF_PAGE_SIZE) + 1;
+      $("tfPageInfo").textContent = `第 ${curPage} / ${totalPages} 页`;
+      $("tfPrevPageBtn").disabled = tfPageOffset <= 0;
+      $("tfNextPageBtn").disabled = tfPageOffset + TF_PAGE_SIZE >= tfTotalMatched;
+
+      for (const item of tfItems) {
+        if (!tfEdits.has(item.immich_asset_id)) {
+          tfEdits.set(item.immich_asset_id, {
+            targetEpoch: item.suggested_taken_at ?? item.current_taken_at,
+            ruleNote: item.suggested_rule || "手动修改时间",
+          });
+        }
+
+        const row = document.createElement("div");
+        row.className = "tf-row" + (tfSelected.has(item.immich_asset_id) ? " selected" : "");
+        row.dataset.id = item.immich_asset_id;
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.style.cssText = "width:18px;height:18px;accent-color:var(--primary);cursor:pointer;";
+        cb.checked = tfSelected.has(item.immich_asset_id);
+        cb.addEventListener("change", () => {
+          if (cb.checked) tfSelected.add(item.immich_asset_id);
+          else tfSelected.delete(item.immich_asset_id);
+          row.classList.toggle("selected", cb.checked);
+          updateTfBatchBar();
+        });
+
+        const thumb = document.createElement("div");
+        thumb.className = "tf-thumb";
+        const ph = document.createElement("div");
+        ph.className = "ret-thumb-placeholder";
+        ph.textContent = "...";
+        thumb.appendChild(ph);
+        thumb.addEventListener("click", () => openLightbox(item, "timefix"));
+
+        const info = document.createElement("div");
+        info.className = "tf-info";
+        const fname = document.createElement("div");
+        fname.className = "tf-fname mono";
+        fname.textContent = item.original_filename;
+        fname.title = item.original_filename;
+        const tags = document.createElement("div");
+        tags.className = "tf-tags";
+        if (item.album_name) {
+          const t = document.createElement("span");
+          t.className = "tf-tag";
+          t.textContent = item.album_name;
+          tags.appendChild(t);
+        }
+        if (item.is_live_photo) {
+          const t = document.createElement("span");
+          t.className = "tf-tag info";
+          t.textContent = "实况";
+          tags.appendChild(t);
+        } else if (item.media_type === "VIDEO") {
+          const t = document.createElement("span");
+          t.className = "tf-tag";
+          t.textContent = "视频";
+          tags.appendChild(t);
+        }
+        for (const r of (item.reasons || [])) {
+          const t = document.createElement("span");
+          if (r === "filename_mismatch") { t.className = "tf-tag warn"; t.textContent = "文件名不符"; }
+          else if (r === "suspicious") { t.className = "tf-tag err"; t.textContent = "可疑时间"; }
+          else if (r === "missing_exif") { t.className = "tf-tag info"; t.textContent = "缺 EXIF"; }
+          else if (r === "video_tz") { t.className = "tf-tag warn"; t.textContent = "8h 偏移"; }
+          else continue;
+          tags.appendChild(t);
+        }
+        info.appendChild(fname);
+        info.appendChild(tags);
+
+        const diff = document.createElement("div");
+        diff.className = "tf-diff";
+        const line1 = document.createElement("div");
+        line1.className = "tf-diff-line";
+        const oldSpan = document.createElement("span");
+        oldSpan.className = "tf-old-time mono";
+        oldSpan.textContent = fmtTimeWithTz(item.current_taken_at, item.current_tz_offset);
+        const arrow = document.createElement("span");
+        arrow.className = "muted";
+        arrow.textContent = "→";
+        const dtInp = document.createElement("input");
+        dtInp.type = "datetime-local";
+        dtInp.step = "1";
+        dtInp.className = "tf-dt-input";
+        dtInp.addEventListener("change", () => {
+          const parsed = datetimeLocalToEpoch(dtInp.value, item.current_tz_offset);
+          if (parsed !== null) {
+            tfEdits.set(item.immich_asset_id, { targetEpoch: parsed, ruleNote: "单条手动调整" });
+            if (!tfSelected.has(item.immich_asset_id)) {
+              tfSelected.add(item.immich_asset_id);
+              cb.checked = true;
+              row.classList.add("selected");
+              updateTfBatchBar();
+            }
+            renderTfRowDelta(row, item);
+          }
+        });
+        line1.appendChild(oldSpan);
+        line1.appendChild(arrow);
+        line1.appendChild(dtInp);
+
+        const line2 = document.createElement("div");
+        line2.className = "tf-diff-line";
+        const deltaPill = document.createElement("span");
+        deltaPill.className = "tf-tag tf-delta-pill";
+        const rulePill = document.createElement("span");
+        rulePill.className = "tf-tag tf-rule-pill";
+        line2.appendChild(deltaPill);
+        line2.appendChild(rulePill);
+
+        diff.appendChild(line1);
+        diff.appendChild(line2);
+
+        row.appendChild(cb);
+        row.appendChild(thumb);
+        row.appendChild(info);
+        row.appendChild(diff);
+        box.appendChild(row);
+
+        renderTfRowDelta(row, item);
+
+        fetchThumbBlobUrl(item.immich_asset_id, "thumbnail").then((url) => {
+          if (url) {
+            const img = document.createElement("img");
+            img.src = url;
+            img.alt = item.original_filename;
+            ph.replaceWith(img);
+          } else {
+            ph.textContent = "无";
+          }
+        });
+      }
+      updateTfBatchBar();
+    }
+
+    async function loadTimeFixScan(resetPage = true) {
+      if (resetPage) {
+        tfPageOffset = 0;
+        tfSelected.clear();
+        tfEdits.clear();
+      }
+      const params = new URLSearchParams();
+      params.set("category", tfCategory);
+      params.set("min_delta_secs", $("tfMinDelta").value || "3600");
+      params.set("limit", String(TF_PAGE_SIZE));
+      params.set("offset", String(tfPageOffset));
+      const alb = $("tfAlbumFilter").value;
+      if (alb) params.set("album", alb);
+      const mt = $("tfMediaFilter").value;
+      if (mt && mt !== "ALL") params.set("media_type", mt);
+      const q = $("tfSearchInput").value.trim();
+      if (q) params.set("q", q);
+      const df = $("tfDateFrom").value;
+      if (df) {
+        const ep = datetimeLocalToEpoch(`${df}T00:00:00`, tfDefaultTz);
+        if (ep !== null) params.set("date_from", String(ep));
+      }
+      const dt = $("tfDateTo").value;
+      if (dt) {
+        const ep = datetimeLocalToEpoch(`${dt}T23:59:59`, tfDefaultTz);
+        if (ep !== null) params.set("date_to", String(ep));
+      }
+
+      try {
+        const resp = await apiFetch(`/api/v1/admin/time-fix/scan?${params.toString()}`);
+        const data = await resp.json();
+        tfLoadedOnce = true;
+        tfDefaultTz = data.summary.default_tz_offset_seconds ?? 28800;
+        tfTotalMatched = data.total_matched;
+        tfItems = data.items || [];
+
+        $("tfCntMismatch").textContent = data.summary.filename_mismatch.toLocaleString();
+        $("tfCntSuspicious").textContent = data.summary.suspicious_date.toLocaleString();
+        $("tfCntMissing").textContent = data.summary.missing_exif.toLocaleString();
+        $("tfCntVideoTz").textContent = data.summary.video_tz_shifted.toLocaleString();
+        $("tfCntAll").textContent = data.summary.total_active.toLocaleString();
+        const badgeNum = data.summary.filename_mismatch + data.summary.suspicious_date;
+        $("navTfBadge").textContent = badgeNum > 0 ? String(badgeNum) : "OK";
+
+        // Populate albums dropdown preserving selection
+        const albSel = $("tfAlbumFilter");
+        const prevAlb = albSel.value;
+        albSel.innerHTML = '<option value="">全部相册</option><option value="__NONE__">未归类相册</option>';
+        for (const a of (data.albums || [])) {
+          const opt = document.createElement("option");
+          opt.value = a;
+          opt.textContent = a;
+          albSel.appendChild(opt);
+        }
+        albSel.value = prevAlb;
+
+        renderTfList();
+      } catch (err) {
+        showToast(`时间巡检失败：${err.message}`, true);
+      }
+    }
+
+    function shiftSelectedBySeconds(deltaSecs, label) {
+      if (tfSelected.size === 0) {
+        showToast("请先勾选要调整的照片", true);
+        return;
+      }
+      for (const item of tfItems) {
+        if (!tfSelected.has(item.immich_asset_id)) continue;
+        const curEdit = tfEdits.get(item.immich_asset_id);
+        const base = curEdit ? curEdit.targetEpoch : item.current_taken_at;
+        tfEdits.set(item.immich_asset_id, {
+          targetEpoch: base + deltaSecs,
+          ruleNote: label,
+        });
+        const rowEl = document.querySelector(`.tf-row[data-id="${CSS.escape(item.immich_asset_id)}"]`);
+        if (rowEl) renderTfRowDelta(rowEl, item);
+      }
+      showToast(`已预览：选中 ${tfSelected.size} 项 ${label}（点击右侧「应用修复」生效）`);
+    }
+
+    document.querySelectorAll(".tf-stat-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        tfCategory = card.dataset.cat;
+        document.querySelectorAll(".tf-stat-card").forEach((c) => c.classList.toggle("active", c === card));
+        loadTimeFixScan(true);
+      });
+    });
+
+    ["tfMinDelta", "tfAlbumFilter", "tfMediaFilter", "tfDateFrom", "tfDateTo"].forEach((id) => {
+      $(id).addEventListener("change", () => loadTimeFixScan(true));
+    });
+    $("tfSearchInput").addEventListener("input", () => {
+      clearTimeout(tfSearchTimer);
+      tfSearchTimer = setTimeout(() => loadTimeFixScan(true), 280);
+    });
+    $("tfRescanBtn").addEventListener("click", () => loadTimeFixScan(true));
+    $("tfPrevPageBtn").addEventListener("click", () => {
+      tfPageOffset = Math.max(0, tfPageOffset - TF_PAGE_SIZE);
+      loadTimeFixScan(false);
+    });
+    $("tfNextPageBtn").addEventListener("click", () => {
+      if (tfPageOffset + TF_PAGE_SIZE < tfTotalMatched) {
+        tfPageOffset += TF_PAGE_SIZE;
+        loadTimeFixScan(false);
+      }
+    });
+
+    $("tfSelectAllBtn").addEventListener("click", () => {
+      document.querySelectorAll(".tf-row").forEach((row) => {
+        const id = row.dataset.id;
+        tfSelected.add(id);
+        row.classList.add("selected");
+        const cb = row.querySelector('input[type="checkbox"]');
+        if (cb) cb.checked = true;
+      });
+      updateTfBatchBar();
+    });
+
+    $("tfClearSelBtn").addEventListener("click", () => {
+      tfSelected.clear();
+      document.querySelectorAll(".tf-row").forEach((row) => {
+        row.classList.remove("selected");
+        const cb = row.querySelector('input[type="checkbox"]');
+        if (cb) cb.checked = false;
+      });
+      updateTfBatchBar();
+    });
+
+    $("tfAdoptSuggestedBtn").addEventListener("click", () => {
+      if (tfSelected.size === 0) { showToast("请先勾选资产", true); return; }
+      let applied = 0;
+      for (const item of tfItems) {
+        if (!tfSelected.has(item.immich_asset_id) || item.suggested_taken_at == null) continue;
+        tfEdits.set(item.immich_asset_id, {
+          targetEpoch: item.suggested_taken_at,
+          ruleNote: item.suggested_rule || "文件名建议时间",
+        });
+        const rowEl = document.querySelector(`.tf-row[data-id="${CSS.escape(item.immich_asset_id)}"]`);
+        if (rowEl) renderTfRowDelta(rowEl, item);
+        applied++;
+      }
+      showToast(applied > 0 ? `已为 ${applied} 项套用文件名建议时间` : "选中项没有可用的文件名建议时间", applied === 0);
+    });
+
+    $("tfShiftMinus8Btn").addEventListener("click", () => shiftSelectedBySeconds(-28800, "时区平移 -8h"));
+    $("tfShiftPlus8Btn").addEventListener("click", () => shiftSelectedBySeconds(28800, "时区平移 +8h"));
+    $("tfApplyShiftBtn").addEventListener("click", () => {
+      const h = Number($("tfCustomShiftHours").value);
+      if (!Number.isFinite(h) || h === 0) {
+        showToast("请输入非零的小时偏移量（例如 -8 或 2.5）", true);
+        return;
+      }
+      shiftSelectedBySeconds(Math.round(h * 3600), `手动平移 ${h > 0 ? "+" : ""}${h}h`);
+    });
+
+    $("tfApplyFixedBtn").addEventListener("click", () => {
+      if (tfSelected.size === 0) { showToast("请先勾选要设定时间的照片", true); return; }
+      const rawDt = $("tfSetFixedInput").value;
+      const baseEpoch = datetimeLocalToEpoch(rawDt, tfDefaultTz);
+      if (baseEpoch === null) { showToast("请先选择要设定的目标日期时间", true); return; }
+      const stepSecs = Math.max(0, Math.round(Number($("tfSetStepSecs").value) || 0));
+      let idx = 0;
+      for (const item of tfItems) {
+        if (!tfSelected.has(item.immich_asset_id)) continue;
+        tfEdits.set(item.immich_asset_id, {
+          targetEpoch: baseEpoch + idx * stepSecs,
+          ruleNote: stepSecs > 0 ? `批量指定时间（+${stepSecs}s 递增）` : "批量指定统一时间",
+        });
+        const rowEl = document.querySelector(`.tf-row[data-id="${CSS.escape(item.immich_asset_id)}"]`);
+        if (rowEl) renderTfRowDelta(rowEl, item);
+        idx++;
+      }
+      showToast(`已预览：为 ${idx} 项套用目标时间（点击右侧「应用修复」生效）`);
+    });
+
+    $("tfApplyBtn").addEventListener("click", async () => {
+      const payloadItems = [];
+      for (const item of tfItems) {
+        if (!tfSelected.has(item.immich_asset_id)) continue;
+        const edit = tfEdits.get(item.immich_asset_id);
+        if (!edit || edit.targetEpoch === item.current_taken_at) continue;
+        payloadItems.push({
+          immich_asset_id: item.immich_asset_id,
+          new_taken_at: edit.targetEpoch,
+          new_tz_offset: item.current_tz_offset,
+          rule_note: edit.ruleNote || "Web 时间修复",
+        });
+      }
+      if (!payloadItems.length) {
+        showToast("选中项的目标时间与当前时间相同，无需提交", true);
+        return;
+      }
+      if (!confirm(`确认向 Immich 应用这 ${payloadItems.length} 项时间修复？\n\n此操作通过 Immich API 安全更新拍摄时间，不修改原图字节，且可在「修复历史与撤销」中随时一键恢复。`)) {
+        return;
+      }
+      const btn = $("tfApplyBtn");
+      btn.disabled = true;
+      btn.textContent = "正在写入 Immich...";
+      try {
+        const resp = await apiFetch("/api/v1/admin/time-fix/apply", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items: payloadItems }),
+        });
+        const res = await resp.json();
+        const extra = res.companion_updated_count > 0 ? `（含实况视频 ${res.companion_updated_count} 项）` : "";
+        showToast(`✅ 修复完成：成功 ${res.updated_count} 项${extra}${res.failed_count > 0 ? `，失败 ${res.failed_count} 项` : ""}`, res.failed_count > 0);
+        await Promise.all([loadTimeFixScan(true), loadLogs()]);
+      } catch (err) {
+        showToast(`应用修复失败：${err.message}`, true);
+        updateTfBatchBar();
+      }
+    });
+
+    async function openTimeFixHistory() {
+      $("tfHistoryBackdrop").style.display = "flex";
+      const body = $("tfHistoryBody");
+      body.innerHTML = '<div class="muted">加载中...</div>';
+      try {
+        const resp = await apiFetch("/api/v1/admin/time-fix/history");
+        const data = await resp.json();
+        const batches = data.batches || [];
+        if (!batches.length) {
+          body.innerHTML = '<div class="muted" style="padding:18px 0;text-align:center;">暂无时间修复历史记录。</div>';
+          return;
+        }
+        body.innerHTML = "";
+        for (const b of batches) {
+          const item = document.createElement("div");
+          item.className = "tf-history-item";
+          const left = document.createElement("div");
+          const title = document.createElement("div");
+          title.style.cssText = "font-weight:700;font-size:13px;";
+          title.textContent = `${b.rule_note}（${b.item_count} 项）`;
+          const sub = document.createElement("div");
+          sub.className = "muted mono";
+          sub.style.fontSize = "11px";
+          sub.textContent = `${fmtTime(b.created_at)} · 批次 ${b.batch_id} · 示例：${b.sample_filename}`;
+          left.appendChild(title);
+          left.appendChild(sub);
+
+          const right = document.createElement("div");
+          if (b.reverted_at) {
+            const pill = document.createElement("span");
+            pill.className = "pill";
+            pill.textContent = `已撤销 (${fmtTime(b.reverted_at)})`;
+            right.appendChild(pill);
+          } else {
+            const btn = document.createElement("button");
+            btn.className = "btn sm danger";
+            btn.textContent = "一键撤销";
+            btn.addEventListener("click", async () => {
+              if (!confirm(`确认撤销批次 ${b.batch_id}（将恢复这 ${b.item_count} 项资产的原始时间并同步回 Immich）？`)) return;
+              btn.disabled = true;
+              btn.textContent = "撤销中...";
+              try {
+                const uResp = await apiFetch("/api/v1/admin/time-fix/undo", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ batch_id: b.batch_id }),
+                });
+                const uRes = await uResp.json();
+                showToast(`↩️ 已撤销批次：恢复 ${uRes.reverted_count} 项`, uRes.failed_count > 0);
+                await Promise.all([openTimeFixHistory(), loadTimeFixScan(true), loadLogs()]);
+              } catch (err) {
+                showToast(`撤销失败：${err.message}`, true);
+                btn.disabled = false;
+                btn.textContent = "一键撤销";
+              }
+            });
+            right.appendChild(btn);
+          }
+          item.appendChild(left);
+          item.appendChild(right);
+          body.appendChild(item);
+        }
+      } catch (err) {
+        body.innerHTML = `<div class="muted" style="color:var(--red);">加载失败：${err.message}</div>`;
+      }
+    }
+
+    $("tfHistoryBtn").addEventListener("click", () => openTimeFixHistory());
+    $("tfHistoryCloseBtn").addEventListener("click", () => { $("tfHistoryBackdrop").style.display = "none"; });
+    $("tfHistoryBackdrop").addEventListener("click", (e) => {
+      if (e.target === $("tfHistoryBackdrop")) $("tfHistoryBackdrop").style.display = "none";
     });
 
     if (authToken) {

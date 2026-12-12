@@ -1454,4 +1454,439 @@ impl SyncEngine {
         }
         Ok(guard.clone())
     }
+
+    /// Scans active assets in SQLite (milliseconds even at 100k+ scale) to detect filename/DB
+    /// timestamp mismatches, suspicious/future dates, missing EXIF, and 8h video timezone shifts.
+    pub async fn scan_time_fix_candidates(
+        &self,
+        query: crate::models::TimeFixScanQuery,
+    ) -> AppResult<crate::models::TimeFixScanResponse> {
+        let store = self.store.clone();
+        let default_tz = self.config.default_tz_offset_seconds;
+        tokio::task::spawn_blocking(move || {
+            let rows = store.list_active_assets_for_time_scan()?;
+            let now = Utc::now().timestamp();
+            let category = query
+                .category
+                .as_deref()
+                .unwrap_or("filename_mismatch")
+                .trim()
+                .to_ascii_lowercase();
+            let min_delta = query.min_delta_secs.unwrap_or(3600).max(0);
+            let album_filter = query
+                .album
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let media_filter = query
+                .media_type
+                .as_deref()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty() && s != "ALL");
+            let search_q = query
+                .q
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let limit = query.limit.unwrap_or(50).clamp(1, 200);
+            let offset = query.offset.unwrap_or(0);
+
+            let mut summary = crate::models::TimeFixScanSummary {
+                total_active: rows.len(),
+                default_tz_offset_seconds: default_tz,
+                ..Default::default()
+            };
+            let mut album_set = std::collections::BTreeSet::<String>::new();
+            let mut matched = Vec::<crate::models::TimeFixCandidate>::new();
+
+            for row in rows {
+                if let Some(ref alb) = row.album_name {
+                    let trimmed = alb.trim();
+                    if !trimmed.is_empty() {
+                        album_set.insert(trimmed.to_string());
+                    }
+                }
+
+                let fn_match = crate::exifnorm::parse_filename_timestamp_with_rule(
+                    &row.original_filename,
+                    default_tz,
+                    now,
+                );
+                let delta_seconds = fn_match.map(|m| m.timestamp - row.canonical_taken_at);
+                let is_fn_mismatch = delta_seconds
+                    .map(|d| d.abs() >= min_delta)
+                    .unwrap_or(false);
+                // Suspicious: before 1990-01-01 (631152000), or exact 1970/2000 default, or > now + 24h
+                let is_suspicious = row.canonical_taken_at < 631_152_000
+                    || row.canonical_taken_at > now + 86_400;
+                let is_missing_exif = row.exif_status == ExifStatus::MissingExif;
+                let is_video_tz = row.exif_status == ExifStatus::VideoTzShifted;
+
+                if is_fn_mismatch {
+                    summary.filename_mismatch += 1;
+                }
+                if is_suspicious {
+                    summary.suspicious_date += 1;
+                }
+                if is_missing_exif {
+                    summary.missing_exif += 1;
+                }
+                if is_video_tz {
+                    summary.video_tz_shifted += 1;
+                }
+
+                let cat_ok = match category.as_str() {
+                    "filename_mismatch" => is_fn_mismatch,
+                    "suspicious" => is_suspicious,
+                    "missing_exif" => is_missing_exif,
+                    "video_tz" => is_video_tz,
+                    "all" => true,
+                    _ => is_fn_mismatch || is_suspicious || is_missing_exif || is_video_tz,
+                };
+                if !cat_ok {
+                    continue;
+                }
+
+                if let Some(alb_f) = album_filter {
+                    let cur_alb = row.album_name.as_deref().unwrap_or("");
+                    if alb_f == "__NONE__" {
+                        if !cur_alb.is_empty() {
+                            continue;
+                        }
+                    } else if cur_alb != alb_f {
+                        continue;
+                    }
+                }
+                if let Some(ref mf) = media_filter
+                    && row.media_type.as_str() != mf
+                {
+                    continue;
+                }
+                if let Some(ref q) = search_q {
+                    let fn_low = row.original_filename.to_ascii_lowercase();
+                    let alb_low = row
+                        .album_name
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !fn_low.contains(q) && !alb_low.contains(q) {
+                        continue;
+                    }
+                }
+                if let Some(df) = query.date_from
+                    && row.canonical_taken_at < df
+                {
+                    continue;
+                }
+                if let Some(dt) = query.date_to
+                    && row.canonical_taken_at > dt
+                {
+                    continue;
+                }
+
+                let mut reasons = Vec::new();
+                if is_fn_mismatch {
+                    reasons.push("filename_mismatch".to_string());
+                }
+                if is_suspicious {
+                    reasons.push("suspicious".to_string());
+                }
+                if is_missing_exif {
+                    reasons.push("missing_exif".to_string());
+                }
+                if is_video_tz {
+                    reasons.push("video_tz".to_string());
+                }
+
+                matched.push(crate::models::TimeFixCandidate {
+                    immich_asset_id: row.immich_asset_id,
+                    original_filename: row.original_filename,
+                    media_type: row.media_type,
+                    album_name: row.album_name,
+                    is_live_photo: row.live_photo_video_id.is_some(),
+                    live_photo_video_id: row.live_photo_video_id,
+                    exif_status: row.exif_status,
+                    current_taken_at: row.canonical_taken_at,
+                    current_tz_offset: row.tz_offset_seconds,
+                    suggested_taken_at: fn_match.map(|m| m.timestamp),
+                    suggested_rule: fn_match.map(|m| m.rule.to_string()),
+                    delta_seconds,
+                    reasons,
+                });
+            }
+
+            // Sort filename_mismatch by largest discrepancy first for immediate visibility
+            if category == "filename_mismatch" {
+                matched.sort_by(|a, b| {
+                    let da = a.delta_seconds.unwrap_or(0).abs();
+                    let db = b.delta_seconds.unwrap_or(0).abs();
+                    db.cmp(&da)
+                        .then_with(|| b.current_taken_at.cmp(&a.current_taken_at))
+                });
+            }
+
+            let total_matched = matched.len();
+            let page: Vec<crate::models::TimeFixCandidate> = matched
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .collect();
+
+            Ok(crate::models::TimeFixScanResponse {
+                summary,
+                albums: album_set.into_iter().collect(),
+                total_matched,
+                items: page,
+            })
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("time-fix scan join error: {e}")))?
+    }
+
+    /// Applies batch timestamp updates to Immich (`PUT /api/assets/{id}` — preserving original file
+    /// bytes & SHA-1), synchronizes companion Live Photo video timestamps, updates Coordinator SQLite,
+    /// and logs every change into `time_fix_history` for one-click undo.
+    pub async fn apply_time_fixes(
+        &self,
+        req: crate::models::TimeFixApplyRequest,
+    ) -> AppResult<crate::models::TimeFixApplyResponse> {
+        static BATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if req.items.is_empty() {
+            return Err(AppError::BadRequest("items must not be empty".to_string()));
+        }
+        let seq = BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let batch_id = format!("tf-{}-{seq}", Utc::now().format("%Y%m%d%H%M%S"));
+        let default_tz = self.config.default_tz_offset_seconds;
+        let batch_note = req
+            .batch_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Web 手动/批量时间修复")
+            .to_string();
+
+        let mut updated_count = 0usize;
+        let mut companion_updated_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut errors = Vec::new();
+
+        for item in req.items {
+            let store = self.store.clone();
+            let aid = item.immich_asset_id.clone();
+            let existing = tokio::task::spawn_blocking(move || store.get_asset_for_time_fix(&aid))
+                .await
+                .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+            let Some(row) = existing else {
+                failed_count += 1;
+                errors.push(format!("{}: 资产不存在", item.immich_asset_id));
+                continue;
+            };
+
+            let new_tz = item.new_tz_offset.unwrap_or(row.tz_offset_seconds);
+            let Some(iso_str) =
+                crate::exifnorm::format_rfc3339_with_offset(item.new_taken_at, new_tz)
+            else {
+                failed_count += 1;
+                errors.push(format!("{}: 无效的时间戳或时区偏移", row.original_filename));
+                continue;
+            };
+
+            if let Err(e) = self
+                .immich
+                .update_asset_datetime(&row.immich_asset_id, &iso_str)
+                .await
+            {
+                failed_count += 1;
+                errors.push(format!("{}: {e}", row.original_filename));
+                continue;
+            }
+
+            // Keep companion Live Photo video timestamp aligned in Immich as well
+            if let Some(ref vid_id) = row.live_photo_video_id
+                && self.immich.update_asset_datetime(vid_id, &iso_str).await.is_ok()
+            {
+                companion_updated_count += 1;
+                let store_v = self.store.clone();
+                let vid_clone = vid_id.clone();
+                let new_ts = item.new_taken_at;
+                let _ = tokio::task::spawn_blocking(move || {
+                    store_v.update_asset_taken_at(
+                        &vid_clone,
+                        new_ts,
+                        new_tz,
+                        Some(new_tz),
+                        ExifStatus::Ok,
+                    )
+                })
+                .await;
+            }
+
+            let rule_note = item
+                .rule_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&batch_note)
+                .to_string();
+
+            let store_u = self.store.clone();
+            let b_id = batch_id.clone();
+            let row_clone = row.clone();
+            let new_ts = item.new_taken_at;
+            let _ = tokio::task::spawn_blocking(move || -> AppResult<()> {
+                store_u.update_asset_taken_at(
+                    &row_clone.immich_asset_id,
+                    new_ts,
+                    new_tz,
+                    Some(new_tz),
+                    ExifStatus::Ok,
+                )?;
+                store_u.record_time_fix_history(
+                    &b_id,
+                    &row_clone.immich_asset_id,
+                    &row_clone.original_filename,
+                    row_clone.canonical_taken_at,
+                    row_clone.tz_offset_seconds,
+                    row_clone.tz_offset_explicit,
+                    row_clone.exif_status,
+                    new_ts,
+                    new_tz,
+                    &rule_note,
+                )?;
+                Ok(())
+            })
+            .await;
+
+            updated_count += 1;
+        }
+
+        let _ = default_tz;
+        self.record_info(format!(
+            "时间修复批次 {batch_id} 完成：成功 {updated_count} 项（含实况伴生视频 {companion_updated_count} 项），失败 {failed_count} 项"
+        ));
+
+        Ok(crate::models::TimeFixApplyResponse {
+            batch_id,
+            updated_count,
+            companion_updated_count,
+            failed_count,
+            errors,
+        })
+    }
+
+    pub async fn list_time_fix_history(
+        &self,
+        limit: usize,
+    ) -> AppResult<crate::models::TimeFixHistoryResponse> {
+        let store = self.store.clone();
+        let batches = tokio::task::spawn_blocking(move || store.list_time_fix_batches(limit))
+            .await
+            .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+        Ok(crate::models::TimeFixHistoryResponse { batches })
+    }
+
+    pub async fn undo_time_fix_batch(
+        &self,
+        batch_id: &str,
+    ) -> AppResult<crate::models::TimeFixUndoResponse> {
+        let bid = batch_id.trim().to_string();
+        if bid.is_empty() {
+            return Err(AppError::BadRequest("batch_id must not be empty".to_string()));
+        }
+        let store = self.store.clone();
+        let bid_for_q = bid.clone();
+        let rows = tokio::task::spawn_blocking(move || store.get_time_fix_batch_items(&bid_for_q))
+            .await
+            .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+        if rows.is_empty() {
+            return Err(AppError::NotFound(format!("batch '{bid}' not found")));
+        }
+
+        let mut reverted_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut errors = Vec::new();
+
+        for row in rows {
+            if row.reverted_at.is_some() {
+                continue;
+            }
+            let Some(iso_str) =
+                crate::exifnorm::format_rfc3339_with_offset(row.old_taken_at, row.old_tz_offset)
+            else {
+                failed_count += 1;
+                errors.push(format!("{}: 原始时间戳格式无效", row.original_filename));
+                continue;
+            };
+
+            if let Err(e) = self
+                .immich
+                .update_asset_datetime(&row.immich_asset_id, &iso_str)
+                .await
+            {
+                failed_count += 1;
+                errors.push(format!("{}: {e}", row.original_filename));
+                continue;
+            }
+
+            // Also revert companion live video if present
+            let store_check = self.store.clone();
+            let aid_check = row.immich_asset_id.clone();
+            if let Ok(Ok(Some(asset_row))) = tokio::task::spawn_blocking(move || {
+                store_check.get_asset_for_time_fix(&aid_check)
+            })
+            .await
+                && let Some(ref vid_id) = asset_row.live_photo_video_id
+                && self.immich.update_asset_datetime(vid_id, &iso_str).await.is_ok()
+            {
+                let store_v = self.store.clone();
+                let vid_clone = vid_id.clone();
+                let old_ts = row.old_taken_at;
+                let old_tz = row.old_tz_offset;
+                let old_exp = row.old_tz_explicit;
+                let _ = tokio::task::spawn_blocking(move || {
+                    store_v.update_asset_taken_at(
+                        &vid_clone,
+                        old_ts,
+                        old_tz,
+                        old_exp,
+                        ExifStatus::Ok,
+                    )
+                })
+                .await;
+            }
+
+            let store_u = self.store.clone();
+            let aid = row.immich_asset_id.clone();
+            let old_ts = row.old_taken_at;
+            let old_tz = row.old_tz_offset;
+            let old_exp = row.old_tz_explicit;
+            let old_status = row.old_exif_status;
+            let _ = tokio::task::spawn_blocking(move || {
+                store_u.update_asset_taken_at(&aid, old_ts, old_tz, old_exp, old_status)
+            })
+            .await;
+
+            reverted_count += 1;
+        }
+
+        if failed_count == 0 {
+            let store_m = self.store.clone();
+            let bid_m = bid.clone();
+            let _ = tokio::task::spawn_blocking(move || store_m.mark_time_fix_batch_reverted(&bid_m))
+                .await;
+        }
+
+        self.record_info(format!(
+            "已撤销时间修复批次 {bid}：恢复 {reverted_count} 项，失败 {failed_count} 项"
+        ));
+
+        Ok(crate::models::TimeFixUndoResponse {
+            batch_id: bid,
+            reverted_count,
+            failed_count,
+            errors,
+        })
+    }
 }

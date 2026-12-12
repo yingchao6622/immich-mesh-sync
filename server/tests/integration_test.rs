@@ -85,7 +85,10 @@ async fn start_mock_immich(state: Arc<Mutex<MockImmichState>>) -> String {
                 .delete(mock_delete_assets),
         )
         .route("/api/assets/bulk-upload-check", post(mock_bulk_check))
-        .route("/api/assets/{id}", get(mock_get_asset))
+        .route(
+            "/api/assets/{id}",
+            get(mock_get_asset).put(mock_update_single_asset),
+        )
         .route("/api/assets/{id}/original", get(mock_download_original))
         .route("/api/timeline/buckets", get(mock_timeline_buckets))
         .route("/api/timeline/bucket", get(mock_timeline_bucket))
@@ -2532,6 +2535,220 @@ async fn test_admin_sqlite_backup_and_auth_rejection() {
         )
         .unwrap();
     assert_eq!(dev_name, "Backup Phone");
+}
+
+async fn mock_update_single_asset(
+    State(s): State<Arc<Mutex<MockImmichState>>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    let mut st = s.lock().unwrap();
+    st.last_update_payload = Some(body.clone());
+    if let Some(a) = st.assets.get_mut(&id) {
+        if let Some(dt) = body["dateTimeOriginal"].as_str() {
+            a.created_at_rfc3339 = dt.to_string();
+        }
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+#[tokio::test]
+async fn test_admin_time_fix_scan_apply_and_undo() {
+    let mock_state = Arc::new(Mutex::new(MockImmichState::new(3, 4, 2)));
+    {
+        let mut st = mock_state.lock().unwrap();
+        // 1. WeChat file whose filename ms timestamp is 2021-05-01, but Immich DB has 2025-11-01
+        st.assets.insert(
+            "tf-wx-1".to_string(),
+            MockImmichAsset {
+                id: "tf-wx-1".to_string(),
+                sha1_hex: "aaa111".to_string(),
+                filename: "mmexport1619841600000.jpg".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                created_at_rfc3339: "2025-11-01T10:00:00+08:00".to_string(),
+                visibility: "timeline".to_string(),
+                is_archived: false,
+                is_trashed: false,
+            },
+        );
+        // 2. QQ 14-digit compact filename with Live Photo companion video
+        st.assets.insert(
+            "tf-qq-live".to_string(),
+            MockImmichAsset {
+                id: "tf-qq-live".to_string(),
+                sha1_hex: "bbb222".to_string(),
+                filename: "QQ图片20220815143000.jpg".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                created_at_rfc3339: "2025-11-01T10:00:00+08:00".to_string(),
+                visibility: "timeline".to_string(),
+                is_archived: false,
+                is_trashed: false,
+            },
+        );
+        st.assets.insert(
+            "tf-qq-live-vid".to_string(),
+            MockImmichAsset {
+                id: "tf-qq-live-vid".to_string(),
+                sha1_hex: "ccc333".to_string(),
+                filename: "QQ图片20220815143000.mp4".to_string(),
+                mime_type: "video/mp4".to_string(),
+                bytes: vec![0x00, 0x00, 0x00, 0x18],
+                created_at_rfc3339: "2025-11-01T10:00:00+08:00".to_string(),
+                visibility: "timeline".to_string(),
+                is_archived: false,
+                is_trashed: false,
+            },
+        );
+    }
+
+    let immich_url = start_mock_immich(mock_state.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(immich_url, &tmp);
+
+    // Seed assets directly into Coordinator SQLite (including live_photo_video_id link)
+    let now = Utc::now().timestamp();
+    let wrong_ts = 1_761_962_400; // 2025-11-01T10:00:00+08:00
+    for (id, fname, media, live_vid, exif_st) in [
+        ("tf-wx-1", "mmexport1619841600000.jpg", MediaType::Image, None, ExifStatus::MissingExif),
+        (
+            "tf-qq-live",
+            "QQ图片20220815143000.jpg",
+            MediaType::Image,
+            Some("tf-qq-live-vid".to_string()),
+            ExifStatus::Ok,
+        ),
+        ("tf-qq-live-vid", "QQ图片20220815143000.mp4", MediaType::Video, None, ExifStatus::Ok),
+    ] {
+        engine
+            .store
+            .upsert_asset(&AssetRecord {
+                immich_asset_id: id.to_string(),
+                raw_sha1: format!("sha-{id}"),
+                media_type: media,
+                mime_type: if media == MediaType::Video {
+                    "video/mp4".to_string()
+                } else {
+                    "image/jpeg".to_string()
+                },
+                original_filename: fname.to_string(),
+                file_size: 1024,
+                canonical_taken_at: wrong_ts,
+                tz_offset_seconds: Some(28800),
+                exif_status: exif_st,
+                global_status: GlobalStatus::Active,
+                live_photo_video_id: live_vid,
+                album_name: Some("WeChat".to_string()),
+                updated_at: now,
+            })
+            .unwrap();
+    }
+
+    // 1. Scan filename mismatches
+    let (st, scan_val) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/time-fix/scan?category=filename_mismatch&min_delta_secs=3600",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let scan: coordinator::models::TimeFixScanResponse = serde_json::from_value(scan_val).unwrap();
+    assert_eq!(scan.summary.total_active, 2, "companion live video should be excluded from list");
+    assert_eq!(scan.summary.filename_mismatch, 2);
+    assert_eq!(scan.summary.missing_exif, 1);
+    assert_eq!(scan.items.len(), 2);
+
+    let wx_item = scan
+        .items
+        .iter()
+        .find(|i| i.immich_asset_id == "tf-wx-1")
+        .unwrap();
+    assert_eq!(wx_item.suggested_taken_at, Some(1_619_841_600));
+    assert_eq!(wx_item.suggested_rule.as_deref(), Some("微信毫秒时间戳"));
+
+    let qq_item = scan
+        .items
+        .iter()
+        .find(|i| i.immich_asset_id == "tf-qq-live")
+        .unwrap();
+    assert!(qq_item.is_live_photo);
+    assert_eq!(qq_item.suggested_rule.as_deref(), Some("QQ 文件名时间"));
+    let qq_suggested = qq_item.suggested_taken_at.unwrap();
+
+    // 2. Apply batch fix for both assets
+    let (st, apply_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/apply",
+        json!({
+            "items": [
+                {
+                    "immich_asset_id": "tf-wx-1",
+                    "new_taken_at": 1_619_841_600,
+                    "new_tz_offset": 28800,
+                    "rule_note": "微信毫秒时间戳"
+                },
+                {
+                    "immich_asset_id": "tf-qq-live",
+                    "new_taken_at": qq_suggested,
+                    "new_tz_offset": 28800,
+                    "rule_note": "QQ 文件名时间"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let apply_res: coordinator::models::TimeFixApplyResponse =
+        serde_json::from_value(apply_val).unwrap();
+    assert_eq!(apply_res.updated_count, 2);
+    assert_eq!(apply_res.companion_updated_count, 1);
+    assert_eq!(apply_res.failed_count, 0);
+
+    // Verify MockImmich received updated RFC3339 timestamps for both still & companion video
+    {
+        let st = mock_state.lock().unwrap();
+        assert!(st.assets["tf-wx-1"].created_at_rfc3339.starts_with("2021-05-01T"));
+        assert!(st.assets["tf-qq-live"].created_at_rfc3339.starts_with("2022-08-15T14:30:00+08:00"));
+        assert!(st.assets["tf-qq-live-vid"].created_at_rfc3339.starts_with("2022-08-15T14:30:00+08:00"));
+    }
+
+    // 3. Verify history lists the batch
+    let (st, hist_val) = send_json(&app, "GET", "/api/v1/admin/time-fix/history", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let hist: coordinator::models::TimeFixHistoryResponse =
+        serde_json::from_value(hist_val).unwrap();
+    assert_eq!(hist.batches.len(), 1);
+    assert_eq!(hist.batches[0].batch_id, apply_res.batch_id);
+    assert_eq!(hist.batches[0].item_count, 2);
+    assert!(hist.batches[0].reverted_at.is_none());
+
+    // 4. Undo the batch and verify both SQLite and Immich are restored
+    let (st, undo_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/undo",
+        json!({ "batch_id": apply_res.batch_id }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let undo_res: coordinator::models::TimeFixUndoResponse =
+        serde_json::from_value(undo_val).unwrap();
+    assert_eq!(undo_res.reverted_count, 2);
+    assert_eq!(undo_res.failed_count, 0);
+
+    let restored_wx = engine.store.get_asset_for_time_fix("tf-wx-1").unwrap().unwrap();
+    assert_eq!(restored_wx.canonical_taken_at, wrong_ts);
+    assert_eq!(restored_wx.exif_status, ExifStatus::MissingExif);
+    {
+        let st = mock_state.lock().unwrap();
+        assert!(st.assets["tf-wx-1"].created_at_rfc3339.starts_with("2025-11-01T10:00:00+08:00"));
+        assert!(st.assets["tf-qq-live-vid"].created_at_rfc3339.starts_with("2025-11-01T10:00:00+08:00"));
+    }
 }
 
 

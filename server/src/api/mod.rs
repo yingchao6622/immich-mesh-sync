@@ -69,6 +69,10 @@ pub fn build_router(state: AppState) -> Router {
             post(handle_admin_retention_trash),
         )
         .route("/api/v1/admin/backup", get(handle_admin_backup))
+        .route("/api/v1/admin/time-fix/scan", get(handle_time_fix_scan))
+        .route("/api/v1/admin/time-fix/apply", post(handle_time_fix_apply))
+        .route("/api/v1/admin/time-fix/history", get(handle_time_fix_history))
+        .route("/api/v1/admin/time-fix/undo", post(handle_time_fix_undo))
         .route("/api/v1/devices/register", post(handle_register_device))
         .route(
             "/api/v1/sync/manifest",
@@ -316,6 +320,37 @@ async fn handle_admin_backup(State(state): State<AppState>) -> AppResult<Respons
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
     }
     Ok(resp)
+}
+
+async fn handle_time_fix_scan(
+    State(state): State<AppState>,
+    Query(query): Query<crate::models::TimeFixScanQuery>,
+) -> AppResult<Json<crate::models::TimeFixScanResponse>> {
+    let res = state.engine.scan_time_fix_candidates(query).await?;
+    Ok(Json(res))
+}
+
+async fn handle_time_fix_apply(
+    State(state): State<AppState>,
+    Json(req): Json<crate::models::TimeFixApplyRequest>,
+) -> AppResult<Json<crate::models::TimeFixApplyResponse>> {
+    let res = state.engine.apply_time_fixes(req).await?;
+    Ok(Json(res))
+}
+
+async fn handle_time_fix_history(
+    State(state): State<AppState>,
+) -> AppResult<Json<crate::models::TimeFixHistoryResponse>> {
+    let res = state.engine.list_time_fix_history(30).await?;
+    Ok(Json(res))
+}
+
+async fn handle_time_fix_undo(
+    State(state): State<AppState>,
+    Json(req): Json<crate::models::TimeFixUndoRequest>,
+) -> AppResult<Json<crate::models::TimeFixUndoResponse>> {
+    let res = state.engine.undo_time_fix_batch(&req.batch_id).await?;
+    Ok(Json(res))
 }
 
 async fn handle_admin_delete_device(

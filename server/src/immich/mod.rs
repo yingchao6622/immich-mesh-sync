@@ -344,6 +344,34 @@ impl ImmichClient {
         Ok(())
     }
 
+    /// Updates an asset's `dateTimeOriginal` in Immich via `PUT /api/assets/{id}` without
+    /// modifying the original file bytes (Immich updates its DB and XMP sidecar).
+    pub async fn update_asset_datetime(
+        &self,
+        asset_id: &str,
+        iso_datetime: &str,
+    ) -> AppResult<()> {
+        let url = format!("{}/api/assets/{}", self.base_url, asset_id);
+        let resp = self
+            .http
+            .put(&url)
+            .json(&json!({
+                "dateTimeOriginal": iso_datetime
+            }))
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("PUT /api/assets/{asset_id} failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AppError::Immich(format!(
+                "PUT /api/assets/{asset_id} dateTimeOriginal failed ({status}): {body}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Find or create an Immich album by name (cached) and add an asset to it.
     pub async fn ensure_album_and_add_asset(
         &self,
