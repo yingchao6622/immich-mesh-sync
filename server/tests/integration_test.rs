@@ -2603,6 +2603,29 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
                 is_trashed: false,
             },
         );
+        // 3. Google Pixel UTC photo taken at 12:30+08:00 (04:30 UTC) -> must NOT false-positive
+        // 4. Bare 10-digit numeric ID filename -> must NOT parse as epoch
+        // 5. Tokyo travel photo with explicit +09:00 EXIF timezone -> must NOT false-positive
+        for (id, fname, ts_str) in [
+            ("tf-pixel-ok", "PXL_20240501_043000123.jpg", "2024-05-01T12:30:00+08:00"),
+            ("tf-id-ok", "1523456789.jpg", "2025-02-01T08:00:00+08:00"),
+            ("tf-tokyo-ok", "IMG_20240501_120000.jpg", "2024-05-01T12:00:00+09:00"),
+        ] {
+            st.assets.insert(
+                id.to_string(),
+                MockImmichAsset {
+                    id: id.to_string(),
+                    sha1_hex: format!("sha-{id}"),
+                    filename: fname.to_string(),
+                    mime_type: "image/jpeg".to_string(),
+                    bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                    created_at_rfc3339: ts_str.to_string(),
+                    visibility: "timeline".to_string(),
+                    is_archived: false,
+                    is_trashed: false,
+                },
+            );
+        }
     }
 
     let immich_url = start_mock_immich(mock_state.clone()).await;
@@ -2612,16 +2635,21 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     // Seed assets directly into Coordinator SQLite (including live_photo_video_id link)
     let now = Utc::now().timestamp();
     let wrong_ts = 1_761_962_400; // 2025-11-01T10:00:00+08:00
-    for (id, fname, media, live_vid, exif_st) in [
-        ("tf-wx-1", "mmexport1619841600000.jpg", MediaType::Image, None, ExifStatus::MissingExif),
+    for (id, fname, media, live_vid, exif_st, taken_ts, tz_opt) in [
+        ("tf-wx-1", "mmexport1619841600000.jpg", MediaType::Image, None, ExifStatus::MissingExif, wrong_ts, Some(28800)),
         (
             "tf-qq-live",
             "QQ图片20220815143000.jpg",
             MediaType::Image,
             Some("tf-qq-live-vid".to_string()),
             ExifStatus::Ok,
+            wrong_ts,
+            Some(28800),
         ),
-        ("tf-qq-live-vid", "QQ图片20220815143000.mp4", MediaType::Video, None, ExifStatus::Ok),
+        ("tf-qq-live-vid", "QQ图片20220815143000.mp4", MediaType::Video, None, ExifStatus::Ok, wrong_ts, Some(28800)),
+        ("tf-pixel-ok", "PXL_20240501_043000123.jpg", MediaType::Image, None, ExifStatus::Ok, 1_714_537_800, Some(28800)),
+        ("tf-id-ok", "1523456789.jpg", MediaType::Image, None, ExifStatus::Ok, 1_738_368_000, Some(28800)),
+        ("tf-tokyo-ok", "IMG_20240501_120000.jpg", MediaType::Image, None, ExifStatus::Ok, 1_714_532_400, Some(32400)),
     ] {
         engine
             .store
@@ -2636,8 +2664,8 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
                 },
                 original_filename: fname.to_string(),
                 file_size: 1024,
-                canonical_taken_at: wrong_ts,
-                tz_offset_seconds: Some(28800),
+                canonical_taken_at: taken_ts,
+                tz_offset_seconds: tz_opt,
                 exif_status: exif_st,
                 global_status: GlobalStatus::Active,
                 live_photo_video_id: live_vid,
@@ -2647,7 +2675,7 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
             .unwrap();
     }
 
-    // 1. Scan filename mismatches
+    // 1. Scan filename mismatches — Pixel UTC, bare 10-digit ID, and Tokyo +09:00 must NOT false-positive
     let (st, scan_val) = send_json(
         &app,
         "GET",
@@ -2657,8 +2685,9 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let scan: coordinator::models::TimeFixScanResponse = serde_json::from_value(scan_val).unwrap();
-    assert_eq!(scan.summary.total_active, 2, "companion live video should be excluded from list");
+    assert_eq!(scan.summary.total_active, 5, "companion live video should be excluded from list");
     assert_eq!(scan.summary.filename_mismatch, 2);
+    assert_eq!(scan.summary.anomaly_union, 2);
     assert_eq!(scan.summary.missing_exif, 1);
     assert_eq!(scan.items.len(), 2);
 
@@ -2709,6 +2738,12 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     assert_eq!(apply_res.companion_updated_count, 1);
     assert_eq!(apply_res.failed_count, 0);
 
+    // Crucial: tf-wx-1 started with MissingExif and Immich PUT only writes DB/XMP, NOT raw image bytes,
+    // so MissingExif MUST be preserved so ?patch_exif=true keeps injecting lossless EXIF on pull!
+    let updated_wx = engine.store.get_asset_for_time_fix("tf-wx-1").unwrap().unwrap();
+    assert_eq!(updated_wx.canonical_taken_at, 1_619_841_600);
+    assert_eq!(updated_wx.exif_status, ExifStatus::MissingExif);
+
     // Verify MockImmich received updated RFC3339 timestamps for both still & companion video
     {
         let st = mock_state.lock().unwrap();
@@ -2727,7 +2762,31 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     assert_eq!(hist.batches[0].item_count, 2);
     assert!(hist.batches[0].reverted_at.is_none());
 
-    // 4. Undo the batch and verify both SQLite and Immich are restored
+    // 4. Simulate partial failure during undo: temporarily remove tf-wx-1 from MockImmich
+    let removed_wx = mock_state.lock().unwrap().assets.remove("tf-wx-1").unwrap();
+    let (st, partial_undo_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/undo",
+        json!({ "batch_id": apply_res.batch_id }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let partial_undo: coordinator::models::TimeFixUndoResponse =
+        serde_json::from_value(partial_undo_val).unwrap();
+    assert_eq!(partial_undo.reverted_count, 1);
+    assert_eq!(partial_undo.failed_count, 1);
+    assert_eq!(partial_undo.errors.len(), 1);
+
+    // Batch must still appear as un-reverted so user can retry the failed item
+    let (st, hist2_val) = send_json(&app, "GET", "/api/v1/admin/time-fix/history", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let hist2: coordinator::models::TimeFixHistoryResponse =
+        serde_json::from_value(hist2_val).unwrap();
+    assert!(hist2.batches[0].reverted_at.is_none());
+
+    // 5. Re-insert tf-wx-1 and retry undo -> only remaining 1 item reverts, batch marks completed
+    mock_state.lock().unwrap().assets.insert("tf-wx-1".to_string(), removed_wx);
     let (st, undo_val) = send_json(
         &app,
         "POST",
@@ -2738,8 +2797,14 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     assert_eq!(st, StatusCode::OK);
     let undo_res: coordinator::models::TimeFixUndoResponse =
         serde_json::from_value(undo_val).unwrap();
-    assert_eq!(undo_res.reverted_count, 2);
+    assert_eq!(undo_res.reverted_count, 1);
     assert_eq!(undo_res.failed_count, 0);
+
+    let (st, hist3_val) = send_json(&app, "GET", "/api/v1/admin/time-fix/history", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let hist3: coordinator::models::TimeFixHistoryResponse =
+        serde_json::from_value(hist3_val).unwrap();
+    assert!(hist3.batches[0].reverted_at.is_some());
 
     let restored_wx = engine.store.get_asset_for_time_fix("tf-wx-1").unwrap().unwrap();
     assert_eq!(restored_wx.canonical_taken_at, wrong_ts);

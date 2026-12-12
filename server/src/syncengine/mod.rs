@@ -1507,16 +1507,20 @@ impl SyncEngine {
                     }
                 }
 
+                let fn_tz = match (row.exif_status, row.tz_offset_explicit) {
+                    (ExifStatus::Ok, Some(explicit)) if explicit != 0 => explicit,
+                    _ => default_tz,
+                };
                 let fn_match = crate::exifnorm::parse_filename_timestamp_with_rule(
                     &row.original_filename,
-                    default_tz,
+                    fn_tz,
                     now,
                 );
                 let delta_seconds = fn_match.map(|m| m.timestamp - row.canonical_taken_at);
                 let is_fn_mismatch = delta_seconds
                     .map(|d| d.abs() >= min_delta)
                     .unwrap_or(false);
-                // Suspicious: before 1990-01-01 (631152000), or exact 1970/2000 default, or > now + 24h
+                // Suspicious: before 1990-01-01 (631152000), or > now + 24h
                 let is_suspicious = row.canonical_taken_at < 631_152_000
                     || row.canonical_taken_at > now + 86_400;
                 let is_missing_exif = row.exif_status == ExifStatus::MissingExif;
@@ -1527,6 +1531,9 @@ impl SyncEngine {
                 }
                 if is_suspicious {
                     summary.suspicious_date += 1;
+                }
+                if is_fn_mismatch || is_suspicious {
+                    summary.anomaly_union += 1;
                 }
                 if is_missing_exif {
                     summary.missing_exif += 1;
@@ -1644,7 +1651,8 @@ impl SyncEngine {
     }
 
     /// Applies batch timestamp updates to Immich (`PUT /api/assets/{id}` — preserving original file
-    /// bytes & SHA-1), synchronizes companion Live Photo video timestamps, updates Coordinator SQLite,
+    /// bytes & SHA-1), synchronizes companion Live Photo video timestamps, updates Coordinator SQLite
+    /// transactionally (preserving `MissingExif` so mobile downloads continue lossless EXIF injection),
     /// and logs every change into `time_fix_history` for one-click undo.
     pub async fn apply_time_fixes(
         &self,
@@ -1656,7 +1664,6 @@ impl SyncEngine {
         }
         let seq = BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let batch_id = format!("tf-{}-{seq}", Utc::now().format("%Y%m%d%H%M%S"));
-        let default_tz = self.config.default_tz_offset_seconds;
         let batch_note = req
             .batch_note
             .as_deref()
@@ -1665,103 +1672,162 @@ impl SyncEngine {
             .unwrap_or("Web 手动/批量时间修复")
             .to_string();
 
+        enum ApplyOutcome {
+            Updated { companion_updated: bool },
+            Failed(String),
+        }
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut handles = Vec::with_capacity(req.items.len());
+
+        for item in req.items {
+            let sem = sem.clone();
+            let store = self.store.clone();
+            let immich = self.immich.clone();
+            let batch_id = batch_id.clone();
+            let batch_note = batch_note.clone();
+
+            handles.push(tokio::spawn(async move {
+                let _permit = match sem.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return ApplyOutcome::Failed(format!("{}: semaphore closed", item.immich_asset_id)),
+                };
+
+                let store_lookup = store.clone();
+                let aid = item.immich_asset_id.clone();
+                let existing = match tokio::task::spawn_blocking(move || {
+                    store_lookup.get_asset_for_time_fix(&aid)
+                })
+                .await
+                {
+                    Ok(Ok(row)) => row,
+                    Ok(Err(e)) => {
+                        return ApplyOutcome::Failed(format!("{}: SQLite 查询失败: {e}", item.immich_asset_id));
+                    }
+                    Err(e) => {
+                        return ApplyOutcome::Failed(format!("{}: join error: {e}", item.immich_asset_id));
+                    }
+                };
+
+                let Some(row) = existing else {
+                    return ApplyOutcome::Failed(format!("{}: 资产不存在", item.immich_asset_id));
+                };
+
+                let new_tz = item.new_tz_offset.unwrap_or(row.tz_offset_seconds);
+                let Some(iso_str) =
+                    crate::exifnorm::format_rfc3339_with_offset(item.new_taken_at, new_tz)
+                else {
+                    return ApplyOutcome::Failed(format!("{}: 无效的时间戳或时区偏移", row.original_filename));
+                };
+
+                if let Err(e) = immich
+                    .update_asset_datetime(&row.immich_asset_id, &iso_str)
+                    .await
+                {
+                    return ApplyOutcome::Failed(format!("{}: {e}", row.original_filename));
+                }
+
+                // Immich PUT /api/assets/{id} only updates Immich DB & .xmp sidecar, NOT the raw
+                // image bytes; preserve MissingExif so ?patch_exif=true keeps injecting lossless EXIF on pull.
+                let next_exif_status = match row.exif_status {
+                    ExifStatus::MissingExif => ExifStatus::MissingExif,
+                    ExifStatus::VideoTzShifted | ExifStatus::Ok => ExifStatus::Ok,
+                };
+
+                let rule_note = item
+                    .rule_note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&batch_note)
+                    .to_string();
+
+                let store_u = store.clone();
+                let b_id = batch_id.clone();
+                let row_clone = row.clone();
+                let new_ts = item.new_taken_at;
+                match tokio::task::spawn_blocking(move || {
+                    store_u.apply_asset_time_fix_and_record_history(
+                        &b_id,
+                        &row_clone.immich_asset_id,
+                        &row_clone.original_filename,
+                        row_clone.canonical_taken_at,
+                        row_clone.tz_offset_seconds,
+                        row_clone.tz_offset_explicit,
+                        row_clone.exif_status,
+                        new_ts,
+                        new_tz,
+                        next_exif_status,
+                        &rule_note,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        return ApplyOutcome::Failed(format!("{}: 本地库更新失败: {e}", row.original_filename));
+                    }
+                    Err(e) => {
+                        return ApplyOutcome::Failed(format!("{}: 本地库写入异常: {e}", row.original_filename));
+                    }
+                }
+
+                // Keep companion Live Photo video timestamp aligned in Immich as well
+                let mut companion_updated = false;
+                if let Some(ref vid_id) = row.live_photo_video_id {
+                    match immich.update_asset_datetime(vid_id, &iso_str).await {
+                        Ok(()) => {
+                            companion_updated = true;
+                            let store_v = store.clone();
+                            let vid_clone = vid_id.clone();
+                            if let Err(e) = tokio::task::spawn_blocking(move || {
+                                store_v.update_asset_taken_at(
+                                    &vid_clone,
+                                    new_ts,
+                                    new_tz,
+                                    Some(new_tz),
+                                    ExifStatus::Ok,
+                                )
+                            })
+                            .await
+                            {
+                                tracing::warn!("companion live video SQLite update failed for {vid_id}: {e}");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("companion live video Immich update failed for {vid_id}: {e}");
+                        }
+                    }
+                }
+
+                ApplyOutcome::Updated { companion_updated }
+            }));
+        }
+
         let mut updated_count = 0usize;
         let mut companion_updated_count = 0usize;
         let mut failed_count = 0usize;
         let mut errors = Vec::new();
 
-        for item in req.items {
-            let store = self.store.clone();
-            let aid = item.immich_asset_id.clone();
-            let existing = tokio::task::spawn_blocking(move || store.get_asset_for_time_fix(&aid))
-                .await
-                .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
-
-            let Some(row) = existing else {
-                failed_count += 1;
-                errors.push(format!("{}: 资产不存在", item.immich_asset_id));
-                continue;
-            };
-
-            let new_tz = item.new_tz_offset.unwrap_or(row.tz_offset_seconds);
-            let Some(iso_str) =
-                crate::exifnorm::format_rfc3339_with_offset(item.new_taken_at, new_tz)
-            else {
-                failed_count += 1;
-                errors.push(format!("{}: 无效的时间戳或时区偏移", row.original_filename));
-                continue;
-            };
-
-            if let Err(e) = self
-                .immich
-                .update_asset_datetime(&row.immich_asset_id, &iso_str)
-                .await
-            {
-                failed_count += 1;
-                errors.push(format!("{}: {e}", row.original_filename));
-                continue;
+        for h in handles {
+            match h.await {
+                Ok(ApplyOutcome::Updated { companion_updated }) => {
+                    updated_count += 1;
+                    if companion_updated {
+                        companion_updated_count += 1;
+                    }
+                }
+                Ok(ApplyOutcome::Failed(msg)) => {
+                    failed_count += 1;
+                    errors.push(msg);
+                }
+                Err(e) => {
+                    failed_count += 1;
+                    errors.push(format!("task join error: {e}"));
+                }
             }
-
-            // Keep companion Live Photo video timestamp aligned in Immich as well
-            if let Some(ref vid_id) = row.live_photo_video_id
-                && self.immich.update_asset_datetime(vid_id, &iso_str).await.is_ok()
-            {
-                companion_updated_count += 1;
-                let store_v = self.store.clone();
-                let vid_clone = vid_id.clone();
-                let new_ts = item.new_taken_at;
-                let _ = tokio::task::spawn_blocking(move || {
-                    store_v.update_asset_taken_at(
-                        &vid_clone,
-                        new_ts,
-                        new_tz,
-                        Some(new_tz),
-                        ExifStatus::Ok,
-                    )
-                })
-                .await;
-            }
-
-            let rule_note = item
-                .rule_note
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&batch_note)
-                .to_string();
-
-            let store_u = self.store.clone();
-            let b_id = batch_id.clone();
-            let row_clone = row.clone();
-            let new_ts = item.new_taken_at;
-            let _ = tokio::task::spawn_blocking(move || -> AppResult<()> {
-                store_u.update_asset_taken_at(
-                    &row_clone.immich_asset_id,
-                    new_ts,
-                    new_tz,
-                    Some(new_tz),
-                    ExifStatus::Ok,
-                )?;
-                store_u.record_time_fix_history(
-                    &b_id,
-                    &row_clone.immich_asset_id,
-                    &row_clone.original_filename,
-                    row_clone.canonical_taken_at,
-                    row_clone.tz_offset_seconds,
-                    row_clone.tz_offset_explicit,
-                    row_clone.exif_status,
-                    new_ts,
-                    new_tz,
-                    &rule_note,
-                )?;
-                Ok(())
-            })
-            .await;
-
-            updated_count += 1;
         }
 
-        let _ = default_tz;
         self.record_info(format!(
             "时间修复批次 {batch_id} 完成：成功 {updated_count} 项（含实况伴生视频 {companion_updated_count} 项），失败 {failed_count} 项"
         ));
@@ -1804,78 +1870,121 @@ impl SyncEngine {
             return Err(AppError::NotFound(format!("batch '{bid}' not found")));
         }
 
-        let mut reverted_count = 0usize;
-        let mut failed_count = 0usize;
-        let mut errors = Vec::new();
+        enum UndoOutcome {
+            Reverted,
+            Failed(String),
+        }
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut handles = Vec::new();
 
         for row in rows {
             if row.reverted_at.is_some() {
                 continue;
             }
-            let Some(iso_str) =
-                crate::exifnorm::format_rfc3339_with_offset(row.old_taken_at, row.old_tz_offset)
-            else {
-                failed_count += 1;
-                errors.push(format!("{}: 原始时间戳格式无效", row.original_filename));
-                continue;
-            };
+            let sem = sem.clone();
+            let store = self.store.clone();
+            let immich = self.immich.clone();
 
-            if let Err(e) = self
-                .immich
-                .update_asset_datetime(&row.immich_asset_id, &iso_str)
-                .await
-            {
-                failed_count += 1;
-                errors.push(format!("{}: {e}", row.original_filename));
-                continue;
-            }
+            handles.push(tokio::spawn(async move {
+                let _permit = match sem.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return UndoOutcome::Failed(format!("{}: semaphore closed", row.original_filename)),
+                };
 
-            // Also revert companion live video if present
-            let store_check = self.store.clone();
-            let aid_check = row.immich_asset_id.clone();
-            if let Ok(Ok(Some(asset_row))) = tokio::task::spawn_blocking(move || {
-                store_check.get_asset_for_time_fix(&aid_check)
-            })
-            .await
-                && let Some(ref vid_id) = asset_row.live_photo_video_id
-                && self.immich.update_asset_datetime(vid_id, &iso_str).await.is_ok()
-            {
-                let store_v = self.store.clone();
-                let vid_clone = vid_id.clone();
+                let Some(iso_str) =
+                    crate::exifnorm::format_rfc3339_with_offset(row.old_taken_at, row.old_tz_offset)
+                else {
+                    return UndoOutcome::Failed(format!("{}: 原始时间戳格式无效", row.original_filename));
+                };
+
+                if let Err(e) = immich
+                    .update_asset_datetime(&row.immich_asset_id, &iso_str)
+                    .await
+                {
+                    return UndoOutcome::Failed(format!("{}: {e}", row.original_filename));
+                }
+
+                let store_u = store.clone();
+                let aid = row.immich_asset_id.clone();
+                let fname = row.original_filename.clone();
+                let row_id = row.id;
                 let old_ts = row.old_taken_at;
                 let old_tz = row.old_tz_offset;
                 let old_exp = row.old_tz_explicit;
-                let _ = tokio::task::spawn_blocking(move || {
-                    store_v.update_asset_taken_at(
-                        &vid_clone,
+                let old_status = row.old_exif_status;
+
+                match tokio::task::spawn_blocking(move || {
+                    store_u.revert_asset_and_mark_history_row(
+                        row_id,
+                        &aid,
                         old_ts,
                         old_tz,
                         old_exp,
-                        ExifStatus::Ok,
+                        old_status,
                     )
                 })
-                .await;
-            }
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        return UndoOutcome::Failed(format!("{fname}: 本地库撤销失败: {e}"));
+                    }
+                    Err(e) => {
+                        return UndoOutcome::Failed(format!("{fname}: 本地库写入异常: {e}"));
+                    }
+                }
 
-            let store_u = self.store.clone();
-            let aid = row.immich_asset_id.clone();
-            let old_ts = row.old_taken_at;
-            let old_tz = row.old_tz_offset;
-            let old_exp = row.old_tz_explicit;
-            let old_status = row.old_exif_status;
-            let _ = tokio::task::spawn_blocking(move || {
-                store_u.update_asset_taken_at(&aid, old_ts, old_tz, old_exp, old_status)
-            })
-            .await;
+                // Also revert companion live video if present
+                let store_check = store.clone();
+                let aid_check = row.immich_asset_id.clone();
+                if let Ok(Ok(Some(asset_row))) = tokio::task::spawn_blocking(move || {
+                    store_check.get_asset_for_time_fix(&aid_check)
+                })
+                .await
+                    && let Some(ref vid_id) = asset_row.live_photo_video_id
+                {
+                    match immich.update_asset_datetime(vid_id, &iso_str).await {
+                        Ok(()) => {
+                            let store_v = store.clone();
+                            let vid_clone = vid_id.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                store_v.update_asset_taken_at(
+                                    &vid_clone,
+                                    old_ts,
+                                    old_tz,
+                                    old_exp,
+                                    ExifStatus::Ok,
+                                )
+                            })
+                            .await;
+                        }
+                        Err(e) => {
+                            tracing::warn!("companion live video revert failed for {vid_id}: {e}");
+                        }
+                    }
+                }
 
-            reverted_count += 1;
+                UndoOutcome::Reverted
+            }));
         }
 
-        if failed_count == 0 {
-            let store_m = self.store.clone();
-            let bid_m = bid.clone();
-            let _ = tokio::task::spawn_blocking(move || store_m.mark_time_fix_batch_reverted(&bid_m))
-                .await;
+        let mut reverted_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut errors = Vec::new();
+
+        for h in handles {
+            match h.await {
+                Ok(UndoOutcome::Reverted) => reverted_count += 1,
+                Ok(UndoOutcome::Failed(msg)) => {
+                    failed_count += 1;
+                    errors.push(msg);
+                }
+                Err(e) => {
+                    failed_count += 1;
+                    errors.push(format!("task join error: {e}"));
+                }
+            }
         }
 
         self.record_info(format!(

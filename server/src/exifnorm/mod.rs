@@ -227,7 +227,7 @@ pub fn parse_filename_timestamp_with_rule(
     static RE_EPOCH_SEC: OnceLock<Regex> = OnceLock::new();
 
     let re_dt = RE_DATETIME.get_or_init(|| {
-        Regex::new(r"(?P<y>(?:199\d|20[0-3]\d))[-_.]?(?P<m>0[1-9]|1[0-2])[-_.]?(?P<d>0[1-9]|[12]\d|3[01])[-_ T](?P<H>[01]\d|2[0-3])[-_.:]?(?P<M>[0-5]\d)[-_.:]?(?P<S>[0-5]\d)")
+        Regex::new(r"(?:^|[^0-9])(?P<y>(?:199\d|20[0-3]\d))[-_.]?(?P<m>0[1-9]|1[0-2])[-_.]?(?P<d>0[1-9]|[12]\d|3[01])[-_ T](?P<H>[01]\d|2[0-3])[-_.:]?(?P<M>[0-5]\d)[-_.:]?(?P<S>[0-5]\d)")
             .expect("valid datetime regex")
     });
 
@@ -236,17 +236,19 @@ pub fn parse_filename_timestamp_with_rule(
             "{}-{}-{} {}:{}:{}",
             &caps["y"], &caps["m"], &caps["d"], &caps["H"], &caps["M"], &caps["S"]
         );
+        let lower = filename.to_ascii_lowercase();
+        let is_pixel = lower.starts_with("pxl_");
+        let effective_tz = if is_pixel { 0 } else { default_tz_offset_seconds };
         if let Ok(naive) = NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S")
-            && let Some(offset) = FixedOffset::east_opt(default_tz_offset_seconds)
+            && let Some(offset) = FixedOffset::east_opt(effective_tz)
             && let Some(dt) = offset.from_local_datetime(&naive).single()
         {
             let epoch = dt.timestamp();
             if is_plausible_epoch(epoch, now) {
-                let lower = filename.to_ascii_lowercase();
-                let rule = if lower.contains("screenshot") {
+                let rule = if is_pixel {
+                    "Pixel UTC 文件名时间"
+                } else if lower.contains("screenshot") {
                     "截图文件名时间"
-                } else if lower.starts_with("pxl_") {
-                    "Pixel 文件名时间"
                 } else if lower.starts_with("vid_") || lower.starts_with("mov_") {
                     "视频文件名时间"
                 } else {
@@ -315,7 +317,7 @@ pub fn parse_filename_timestamp_with_rule(
     }
 
     let re_sec = RE_EPOCH_SEC.get_or_init(|| {
-        Regex::new(r"(?:^|[^0-9])(1[0-9]{9})(?:[^0-9]|$)").expect("valid epoch sec regex")
+        Regex::new(r"(?i)(?:mmexport|wx_camera_|micromsg\.|wechatimg|qq_|ts[_-])(1[0-9]{9})(?:[^0-9]|$)").expect("valid epoch sec regex")
     });
     if let Some(caps) = re_sec.captures(filename)
         && let Ok(secs) = caps[1].parse::<i64>()
@@ -690,6 +692,30 @@ mod tests {
 
         let ts2 = parse_filename_timestamp("mmexport1732360000123.jpg", 28800, now).unwrap();
         assert_eq!(ts2, 1732360000);
+
+        // Google Pixel PXL_ filenames are always UTC even when default_tz = +08:00
+        let pxl = parse_filename_timestamp_with_rule("PXL_20250615_063022123.jpg", 28800, now).unwrap();
+        let expected_pxl = FixedOffset::east_opt(0)
+            .unwrap()
+            .with_ymd_and_hms(2025, 6, 15, 6, 30, 22)
+            .unwrap()
+            .timestamp();
+        assert_eq!(pxl.timestamp, expected_pxl);
+        assert_eq!(pxl.rule, "Pixel UTC 文件名时间");
+
+        // Bare 10-digit IDs / QQ numbers must NOT match as epoch timestamps
+        assert!(parse_filename_timestamp("1523456789.jpg", 28800, now).is_none());
+
+        // Prefixed 10-digit epoch seconds MUST still match
+        let wx10 = parse_filename_timestamp("mmexport1732360000.jpg", 28800, now).unwrap();
+        assert_eq!(wx10, 1732360000);
+
+        // Leading digit attached to YYYYMMDD_HHMMSS must NOT match
+        assert!(parse_filename_timestamp("920230501_123045.jpg", 28800, now).is_none());
+
+        // QQ 14-digit compact datetime
+        let qq = parse_filename_timestamp_with_rule("QQ图片20220815143000.jpg", 28800, now).unwrap();
+        assert_eq!(qq.rule, "QQ 文件名时间");
     }
 
     #[test]

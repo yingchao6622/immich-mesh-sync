@@ -630,6 +630,8 @@ pub struct TimeFixScanSummary {
     pub suspicious_date: usize,
     pub missing_exif: usize,
     pub video_tz_shifted: usize,
+    #[serde(default)]
+    pub anomaly_union: usize,
     pub default_tz_offset_seconds: i32,
 }
 

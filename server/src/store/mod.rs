@@ -1271,7 +1271,7 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn record_time_fix_history(
+    pub fn apply_asset_time_fix_and_record_history(
         &self,
         batch_id: &str,
         immich_asset_id: &str,
@@ -1282,11 +1282,32 @@ impl Store {
         old_exif_status: ExifStatus,
         new_taken_at: i64,
         new_tz_offset: i32,
+        new_exif_status: ExifStatus,
         rule_note: &str,
     ) -> AppResult<()> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         let now = Utc::now().timestamp();
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
+            r#"
+            UPDATE assets
+            SET canonical_taken_at = ?2,
+                tz_offset_seconds = ?3,
+                tz_offset_explicit = ?4,
+                exif_status = ?5,
+                updated_at = ?6
+            WHERE immich_asset_id = ?1
+            "#,
+            params![
+                immich_asset_id,
+                new_taken_at,
+                new_tz_offset,
+                Some(new_tz_offset),
+                new_exif_status.as_str(),
+                now
+            ],
+        )?;
+        tx.execute(
             r#"
             INSERT INTO time_fix_history (
                 batch_id, immich_asset_id, original_filename,
@@ -1308,6 +1329,46 @@ impl Store {
                 now
             ],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn revert_asset_and_mark_history_row(
+        &self,
+        history_row_id: i64,
+        asset_id: &str,
+        old_taken_at: i64,
+        old_tz_offset: i32,
+        old_tz_explicit: Option<i32>,
+        old_exif_status: ExifStatus,
+    ) -> AppResult<()> {
+        let mut conn = self.lock()?;
+        let now = Utc::now().timestamp();
+        let tx = conn.transaction()?;
+        tx.execute(
+            r#"
+            UPDATE assets
+            SET canonical_taken_at = ?2,
+                tz_offset_seconds = ?3,
+                tz_offset_explicit = ?4,
+                exif_status = ?5,
+                updated_at = ?6
+            WHERE immich_asset_id = ?1
+            "#,
+            params![
+                asset_id,
+                old_taken_at,
+                old_tz_offset,
+                old_tz_explicit,
+                old_exif_status.as_str(),
+                now
+            ],
+        )?;
+        tx.execute(
+            "UPDATE time_fix_history SET reverted_at = ?2 WHERE id = ?1 AND reverted_at IS NULL",
+            params![history_row_id, now],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1323,7 +1384,7 @@ impl Store {
                    MIN(rule_note) AS rule_note,
                    MIN(original_filename) AS sample_filename,
                    MIN(created_at) AS created_at,
-                   MAX(reverted_at) AS reverted_at
+                   CASE WHEN COUNT(reverted_at) = COUNT(*) THEN MAX(reverted_at) ELSE NULL END AS reverted_at
             FROM time_fix_history
             GROUP BY batch_id
             ORDER BY created_at DESC
@@ -1349,7 +1410,7 @@ impl Store {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             r#"
-            SELECT immich_asset_id, original_filename,
+            SELECT id, immich_asset_id, original_filename,
                    old_taken_at, old_tz_offset, old_tz_explicit, old_exif_status,
                    new_taken_at, new_tz_offset, reverted_at
             FROM time_fix_history
@@ -1359,31 +1420,22 @@ impl Store {
         )?;
         let rows = stmt
             .query_map(params![batch_id], |r| {
-                let es: String = r.get(5)?;
+                let es: String = r.get(6)?;
                 Ok(TimeFixHistoryRow {
-                    immich_asset_id: r.get(0)?,
-                    original_filename: r.get(1)?,
-                    old_taken_at: r.get(2)?,
-                    old_tz_offset: r.get(3)?,
-                    old_tz_explicit: r.get(4)?,
+                    id: r.get(0)?,
+                    immich_asset_id: r.get(1)?,
+                    original_filename: r.get(2)?,
+                    old_taken_at: r.get(3)?,
+                    old_tz_offset: r.get(4)?,
+                    old_tz_explicit: r.get(5)?,
                     old_exif_status: ExifStatus::from_db(&es),
-                    new_taken_at: r.get(6)?,
-                    new_tz_offset: r.get(7)?,
-                    reverted_at: r.get(8)?,
+                    new_taken_at: r.get(7)?,
+                    new_tz_offset: r.get(8)?,
+                    reverted_at: r.get(9)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
-    }
-
-    pub fn mark_time_fix_batch_reverted(&self, batch_id: &str) -> AppResult<()> {
-        let conn = self.lock()?;
-        let now = Utc::now().timestamp();
-        conn.execute(
-            "UPDATE time_fix_history SET reverted_at = ?2 WHERE batch_id = ?1 AND reverted_at IS NULL",
-            params![batch_id, now],
-        )?;
-        Ok(())
     }
 }
 
@@ -1402,6 +1454,7 @@ pub struct TimeScanAssetRow {
 
 #[derive(Debug, Clone)]
 pub struct TimeFixHistoryRow {
+    pub id: i64,
     pub immich_asset_id: String,
     pub original_filename: String,
     pub old_taken_at: i64,

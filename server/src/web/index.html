@@ -599,7 +599,9 @@
     let retentionOffset = 0;
     const RETENTION_PAGE = 48;
     const selectedIds = new Set();
-    const blobUrls = [];
+    const retBlobUrls = [];
+    const tfBlobUrls = [];
+    let lightboxBlobUrl = null;
     let currentLightboxItem = null;
 
     const $ = (id) => document.getElementById(id);
@@ -642,12 +644,33 @@
       return resp;
     }
 
-    async function fetchThumbBlobUrl(assetId, size = "thumbnail") {
+    function revokeRetBlobs() {
+      while (retBlobUrls.length) URL.revokeObjectURL(retBlobUrls.pop());
+    }
+
+    function revokeTfBlobs() {
+      while (tfBlobUrls.length) URL.revokeObjectURL(tfBlobUrls.pop());
+    }
+
+    function revokeLightboxBlob() {
+      if (lightboxBlobUrl) {
+        URL.revokeObjectURL(lightboxBlobUrl);
+        lightboxBlobUrl = null;
+      }
+    }
+
+    async function fetchThumbBlobUrl(assetId, size = "thumbnail", bucket = "ret") {
       try {
         const resp = await apiFetch(`/api/v1/sync/thumbnail/${encodeURIComponent(assetId)}?size=${size}`);
         const blob = await resp.blob();
         const url = URL.createObjectURL(blob);
-        blobUrls.push(url);
+        if (bucket === "tf") tfBlobUrls.push(url);
+        else if (bucket === "lightbox") {
+          revokeLightboxBlob();
+          lightboxBlobUrl = url;
+        } else {
+          retBlobUrls.push(url);
+        }
         return url;
       } catch {
         return null;
@@ -655,9 +678,9 @@
     }
 
     function revokeAllBlobs() {
-      while (blobUrls.length) {
-        URL.revokeObjectURL(blobUrls.pop());
-      }
+      revokeRetBlobs();
+      revokeTfBlobs();
+      revokeLightboxBlob();
     }
 
     function logout(errMsg = "") {
@@ -846,7 +869,7 @@
         retentionItems = [];
         retentionOffset = 0;
         selectedIds.clear();
-        revokeAllBlobs();
+        revokeRetBlobs();
         $("retGrid").innerHTML = "";
         updateRestoreButton();
       }
@@ -896,7 +919,7 @@
         card.querySelector(".ret-thumb-box").addEventListener("click", () => openLightbox(item));
         $("retGrid").appendChild(card);
 
-        fetchThumbBlobUrl(item.immich_asset_id, "thumbnail").then((url) => {
+        fetchThumbBlobUrl(item.immich_asset_id, "thumbnail", "ret").then((url) => {
           const box = card.querySelector(".ret-thumb-box");
           const ph = box.querySelector(".ret-thumb-placeholder");
           if (url && ph) {
@@ -930,7 +953,7 @@
       $("lightboxTrashBtn").classList.toggle("hidden", mode === "timefix");
       $("lightboxImg").src = "";
       $("lightboxBackdrop").style.display = "flex";
-      const url = await fetchThumbBlobUrl(item.immich_asset_id, "preview");
+      const url = await fetchThumbBlobUrl(item.immich_asset_id, "preview", "lightbox");
       if (url && currentLightboxItem && currentLightboxItem.immich_asset_id === item.immich_asset_id) {
         $("lightboxImg").src = url;
       }
@@ -1013,7 +1036,7 @@
     $("logoutBtn").addEventListener("click", () => logout());
     $("refreshBtn").addEventListener("click", async () => {
       try {
-        await Promise.all([loadOverview(), loadRetention(true), loadLogs()]);
+        await Promise.all([loadOverview(), loadRetention(true), loadLogs(), loadTimeFixScan(true)]);
         showToast("已刷新最新状态");
       } catch (e) { showToast(e.message, true); }
     });
@@ -1062,7 +1085,7 @@
         const resp = await apiFetch("/api/v1/admin/bootstrap-immich", { method: "POST" });
         const res = await resp.json();
         showToast(`✅ 导入完成：更新 ${res.imported_or_updated} 项（活跃 ${res.active_count} / 留存 ${res.archived_count} / 清理幽灵 ${res.pruned_count || 0}）`);
-        await Promise.all([loadOverview(), loadRetention(true), loadLogs()]);
+        await Promise.all([loadOverview(), loadRetention(true), loadLogs(), loadTimeFixScan(true)]);
       } catch (err) {
         showToast(`引导导入失败：${err.message}`, true);
       } finally {
@@ -1176,9 +1199,18 @@
       if (e.target === $("lightboxBackdrop")) $("lightboxBackdrop").style.display = "none";
     });
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if ($("tfHistoryBackdrop").style.display === "flex") {
+          $("tfHistoryBackdrop").style.display = "none";
+          return;
+        }
+        if ($("lightboxBackdrop").style.display === "flex") {
+          $("lightboxBackdrop").style.display = "none";
+          return;
+        }
+      }
       if ($("lightboxBackdrop").style.display !== "flex") return;
-      if (e.key === "Escape") $("lightboxBackdrop").style.display = "none";
-      else if (e.key === "ArrowLeft") stepLightbox(-1);
+      if (e.key === "ArrowLeft") stepLightbox(-1);
       else if (e.key === "ArrowRight") stepLightbox(1);
     });
     $("lightboxRestoreBtn").addEventListener("click", () => {
@@ -1270,7 +1302,7 @@
 
     function renderTfRowDelta(rowEl, item) {
       const edit = tfEdits.get(item.immich_asset_id);
-      const target = edit ? edit.targetEpoch : (item.suggested_taken_at ?? item.current_taken_at);
+      const target = edit ? edit.targetEpoch : item.current_taken_at;
       const delta = target - item.current_taken_at;
       const deltaEl = rowEl.querySelector(".tf-delta-pill");
       const inp = rowEl.querySelector(".tf-dt-input");
@@ -1288,12 +1320,17 @@
       }
       const ruleEl = rowEl.querySelector(".tf-rule-pill");
       if (ruleEl) {
-        const note = (edit && edit.ruleNote) || item.suggested_rule || "手动指定";
+        const note = (edit && edit.ruleNote) || "未修改";
         ruleEl.textContent = note;
+      }
+      const resetBtn = rowEl.querySelector(".tf-reset-btn");
+      if (resetBtn) {
+        resetBtn.classList.toggle("hidden", delta === 0);
       }
     }
 
     function renderTfList() {
+      revokeTfBlobs();
       const box = $("tfList");
       box.innerHTML = "";
       $("tfMatchedTotal").textContent = tfTotalMatched.toLocaleString();
@@ -1305,12 +1342,21 @@
       $("tfPrevPageBtn").disabled = tfPageOffset <= 0;
       $("tfNextPageBtn").disabled = tfPageOffset + TF_PAGE_SIZE >= tfTotalMatched;
 
+      const autoSuggest = tfCategory === "filename_mismatch" || tfCategory === "suspicious";
+
       for (const item of tfItems) {
         if (!tfEdits.has(item.immich_asset_id)) {
-          tfEdits.set(item.immich_asset_id, {
-            targetEpoch: item.suggested_taken_at ?? item.current_taken_at,
-            ruleNote: item.suggested_rule || "手动修改时间",
-          });
+          if (autoSuggest && item.suggested_taken_at != null) {
+            tfEdits.set(item.immich_asset_id, {
+              targetEpoch: item.suggested_taken_at,
+              ruleNote: item.suggested_rule || "文件名建议时间",
+            });
+          } else {
+            tfEdits.set(item.immich_asset_id, {
+              targetEpoch: item.current_taken_at,
+              ruleNote: item.suggested_rule ? `文件名可提取: ${item.suggested_rule}` : "未修改",
+            });
+          }
         }
 
         const row = document.createElement("div");
@@ -1410,8 +1456,22 @@
         deltaPill.className = "tf-tag tf-delta-pill";
         const rulePill = document.createElement("span");
         rulePill.className = "tf-tag tf-rule-pill";
+        const resetBtn = document.createElement("button");
+        resetBtn.type = "button";
+        resetBtn.className = "btn sm tf-reset-btn hidden";
+        resetBtn.style.cssText = "padding:1px 8px;font-size:11px;";
+        resetBtn.textContent = "重置";
+        resetBtn.title = "还原为当前库时间";
+        resetBtn.addEventListener("click", () => {
+          tfEdits.set(item.immich_asset_id, {
+            targetEpoch: item.current_taken_at,
+            ruleNote: "已重置",
+          });
+          renderTfRowDelta(row, item);
+        });
         line2.appendChild(deltaPill);
         line2.appendChild(rulePill);
+        line2.appendChild(resetBtn);
 
         diff.appendChild(line1);
         diff.appendChild(line2);
@@ -1424,13 +1484,13 @@
 
         renderTfRowDelta(row, item);
 
-        fetchThumbBlobUrl(item.immich_asset_id, "thumbnail").then((url) => {
-          if (url) {
+        fetchThumbBlobUrl(item.immich_asset_id, "thumbnail", "tf").then((url) => {
+          if (url && ph.isConnected) {
             const img = document.createElement("img");
             img.src = url;
             img.alt = item.original_filename;
             ph.replaceWith(img);
-          } else {
+          } else if (ph.isConnected) {
             ph.textContent = "无";
           }
         });
@@ -1441,9 +1501,9 @@
     async function loadTimeFixScan(resetPage = true) {
       if (resetPage) {
         tfPageOffset = 0;
-        tfSelected.clear();
-        tfEdits.clear();
       }
+      tfSelected.clear();
+      tfEdits.clear();
       const params = new URLSearchParams();
       params.set("category", tfCategory);
       params.set("min_delta_secs", $("tfMinDelta").value || "3600");
@@ -1479,7 +1539,7 @@
         $("tfCntMissing").textContent = data.summary.missing_exif.toLocaleString();
         $("tfCntVideoTz").textContent = data.summary.video_tz_shifted.toLocaleString();
         $("tfCntAll").textContent = data.summary.total_active.toLocaleString();
-        const badgeNum = data.summary.filename_mismatch + data.summary.suspicious_date;
+        const badgeNum = data.summary.anomaly_union ?? (data.summary.filename_mismatch + data.summary.suspicious_date);
         $("navTfBadge").textContent = badgeNum > 0 ? String(badgeNum) : "OK";
 
         // Populate albums dropdown preserving selection
@@ -1505,6 +1565,7 @@
         showToast("请先勾选要调整的照片", true);
         return;
       }
+      let touched = 0;
       for (const item of tfItems) {
         if (!tfSelected.has(item.immich_asset_id)) continue;
         const curEdit = tfEdits.get(item.immich_asset_id);
@@ -1515,8 +1576,11 @@
         });
         const rowEl = document.querySelector(`.tf-row[data-id="${CSS.escape(item.immich_asset_id)}"]`);
         if (rowEl) renderTfRowDelta(rowEl, item);
+        touched++;
       }
-      showToast(`已预览：选中 ${tfSelected.size} 项 ${label}（点击右侧「应用修复」生效）`);
+      if (touched > 0) {
+        showToast(`已预览：选中 ${touched} 项 ${label}（点击右侧「应用修复」生效）`);
+      }
     }
 
     document.querySelectorAll(".tf-stat-card").forEach((card) => {
@@ -1597,14 +1661,18 @@
     $("tfApplyFixedBtn").addEventListener("click", () => {
       if (tfSelected.size === 0) { showToast("请先勾选要设定时间的照片", true); return; }
       const rawDt = $("tfSetFixedInput").value;
-      const baseEpoch = datetimeLocalToEpoch(rawDt, tfDefaultTz);
-      if (baseEpoch === null) { showToast("请先选择要设定的目标日期时间", true); return; }
+      if (!datetimeLocalToEpoch(rawDt, tfDefaultTz)) {
+        showToast("请先选择要设定的目标日期时间", true);
+        return;
+      }
       const stepSecs = Math.max(0, Math.round(Number($("tfSetStepSecs").value) || 0));
       let idx = 0;
       for (const item of tfItems) {
         if (!tfSelected.has(item.immich_asset_id)) continue;
+        const itemBase = datetimeLocalToEpoch(rawDt, item.current_tz_offset);
+        if (itemBase === null) continue;
         tfEdits.set(item.immich_asset_id, {
-          targetEpoch: baseEpoch + idx * stepSecs,
+          targetEpoch: itemBase + idx * stepSecs,
           ruleNote: stepSecs > 0 ? `批量指定时间（+${stepSecs}s 递增）` : "批量指定统一时间",
         });
         const rowEl = document.querySelector(`.tf-row[data-id="${CSS.escape(item.immich_asset_id)}"]`);
@@ -1645,7 +1713,8 @@
         });
         const res = await resp.json();
         const extra = res.companion_updated_count > 0 ? `（含实况视频 ${res.companion_updated_count} 项）` : "";
-        showToast(`✅ 修复完成：成功 ${res.updated_count} 项${extra}${res.failed_count > 0 ? `，失败 ${res.failed_count} 项` : ""}`, res.failed_count > 0);
+        const errHint = res.failed_count > 0 && res.errors?.length ? `（${res.errors[0]}）` : "";
+        showToast(`✅ 修复完成：成功 ${res.updated_count} 项${extra}${res.failed_count > 0 ? `，失败 ${res.failed_count} 项${errHint}` : ""}`, res.failed_count > 0);
         await Promise.all([loadTimeFixScan(true), loadLogs()]);
       } catch (err) {
         showToast(`应用修复失败：${err.message}`, true);
@@ -1701,7 +1770,8 @@
                   body: JSON.stringify({ batch_id: b.batch_id }),
                 });
                 const uRes = await uResp.json();
-                showToast(`↩️ 已撤销批次：恢复 ${uRes.reverted_count} 项`, uRes.failed_count > 0);
+                const errHint = uRes.failed_count > 0 && uRes.errors?.length ? `（${uRes.errors[0]}）` : "";
+                showToast(`↩️ 已撤销批次：恢复 ${uRes.reverted_count} 项${uRes.failed_count > 0 ? `，失败 ${uRes.failed_count} 项${errHint}` : ""}`, uRes.failed_count > 0);
                 await Promise.all([openTimeFixHistory(), loadTimeFixScan(true), loadLogs()]);
               } catch (err) {
                 showToast(`撤销失败：${err.message}`, true);
