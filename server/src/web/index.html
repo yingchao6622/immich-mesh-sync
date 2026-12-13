@@ -1303,14 +1303,19 @@
       $("tfApplyBtn").disabled = cnt === 0;
     }
 
+    function itemTargetTz(item) {
+      return Number.isFinite(item.target_tz_offset) ? item.target_tz_offset : (item.current_tz_offset ?? tfDefaultTz);
+    }
+
     function renderTfRowDelta(rowEl, item) {
       const edit = tfEdits.get(item.immich_asset_id);
       const target = edit ? edit.targetEpoch : item.current_taken_at;
       const delta = target - item.current_taken_at;
+      const targetTz = itemTargetTz(item);
       const deltaEl = rowEl.querySelector(".tf-delta-pill");
       const inp = rowEl.querySelector(".tf-dt-input");
       if (inp) {
-        inp.value = epochToDatetimeLocal(target, item.current_tz_offset);
+        inp.value = epochToDatetimeLocal(target, targetTz);
         inp.classList.toggle("modified", delta !== 0);
       }
       if (deltaEl) {
@@ -1345,7 +1350,7 @@
       $("tfPrevPageBtn").disabled = tfPageOffset <= 0;
       $("tfNextPageBtn").disabled = tfPageOffset + TF_PAGE_SIZE >= tfTotalMatched;
 
-      const autoSuggest = tfCategory === "filename_mismatch" || tfCategory === "suspicious";
+      const autoSuggest = tfCategory === "filename_mismatch" || tfCategory === "suspicious" || tfCategory === "video_tz";
 
       for (const item of tfItems) {
         if (!tfEdits.has(item.immich_asset_id)) {
@@ -1432,12 +1437,14 @@
         const arrow = document.createElement("span");
         arrow.className = "muted";
         arrow.textContent = "→";
+        const targetTz = itemTargetTz(item);
         const dtInp = document.createElement("input");
         dtInp.type = "datetime-local";
         dtInp.step = "1";
         dtInp.className = "tf-dt-input";
+        dtInp.title = `写入 Immich 的目标时间（时区 ${fmtTzShort(targetTz)}）`;
         dtInp.addEventListener("change", () => {
-          const parsed = datetimeLocalToEpoch(dtInp.value, item.current_tz_offset);
+          const parsed = datetimeLocalToEpoch(dtInp.value, targetTz);
           if (parsed !== null) {
             tfEdits.set(item.immich_asset_id, { targetEpoch: parsed, ruleNote: "单条手动调整" });
             if (!tfSelected.has(item.immich_asset_id)) {
@@ -1449,9 +1456,14 @@
             renderTfRowDelta(row, item);
           }
         });
+        const tzBadge = document.createElement("span");
+        tzBadge.className = "tf-tag mono";
+        tzBadge.textContent = fmtTzShort(targetTz);
+        tzBadge.title = "写入 Immich 时附带的时区偏移";
         line1.appendChild(oldSpan);
         line1.appendChild(arrow);
         line1.appendChild(dtInp);
+        line1.appendChild(tzBadge);
 
         const line2 = document.createElement("div");
         line2.className = "tf-diff-line";
@@ -1691,7 +1703,7 @@
       let idx = 0;
       for (const item of tfItems) {
         if (!tfSelected.has(item.immich_asset_id)) continue;
-        const itemBase = datetimeLocalToEpoch(rawDt, item.current_tz_offset);
+        const itemBase = datetimeLocalToEpoch(rawDt, itemTargetTz(item));
         if (itemBase === null) continue;
         tfEdits.set(item.immich_asset_id, {
           targetEpoch: itemBase + idx * stepSecs,
@@ -1713,7 +1725,7 @@
         payloadItems.push({
           immich_asset_id: item.immich_asset_id,
           new_taken_at: edit.targetEpoch,
-          new_tz_offset: item.current_tz_offset,
+          new_tz_offset: itemTargetTz(item),
           rule_note: edit.ruleNote || "Web 时间修复",
         });
       }

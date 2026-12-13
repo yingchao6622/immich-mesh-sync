@@ -2682,7 +2682,7 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     let wrong_ts = 1_761_962_400; // 2025-11-01T10:00:00+08:00
     let vid_real_ts = 1_714_536_000; // 2024-05-01T12:00:00+08:00
     for (id, fname, media, live_vid, exif_st, taken_ts, tz_opt) in [
-        ("tf-wx-1", "mmexport1619841600000.jpg", MediaType::Image, None, ExifStatus::MissingExif, wrong_ts, Some(28800)),
+        ("tf-wx-1", "mmexport1619841600000.jpg", MediaType::Image, None, ExifStatus::MissingExif, wrong_ts, Some(0)),
         (
             "tf-qq-live",
             "QQ图片20220815143000.jpg",
@@ -2702,7 +2702,7 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
         // WeChat saved original photo: real earlier 2021 EXIF must NOT be overwritten by 2025 mmexport save time
         ("tf-wx-orig-ok", "mmexport1751329829000.jpg", MediaType::Image, None, ExifStatus::Ok, 1_629_000_000, Some(28800)),
         // Bootstrapped video with +8h shift (stored as Ok by Immich, detected dynamically by scan)
-        ("tf-vid-8h", "VID_20240501_120000.mp4", MediaType::Video, None, ExifStatus::Ok, vid_real_ts + 28800, Some(28800)),
+        ("tf-vid-8h", "VID_20240501_120000.mp4", MediaType::Video, None, ExifStatus::Ok, vid_real_ts + 28800, Some(0)),
     ] {
         engine
             .store
@@ -2771,12 +2771,16 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     let vtz_scan: coordinator::models::TimeFixScanResponse = serde_json::from_value(vtz_val).unwrap();
     assert_eq!(vtz_scan.total_matched, 1);
     assert_eq!(vtz_scan.items[0].immich_asset_id, "tf-vid-8h");
+    assert_eq!(vtz_scan.items[0].current_tz_offset, 0);
+    assert_eq!(vtz_scan.items[0].target_tz_offset, 28800);
 
     let wx_item = scan
         .items
         .iter()
         .find(|i| i.immich_asset_id == "tf-wx-1")
         .unwrap();
+    assert_eq!(wx_item.current_tz_offset, 0);
+    assert_eq!(wx_item.target_tz_offset, 28800);
     assert_eq!(wx_item.suggested_taken_at, Some(1_619_841_600));
     assert_eq!(wx_item.suggested_rule.as_deref(), Some("微信毫秒时间戳"));
 
@@ -2892,7 +2896,7 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     assert_eq!(restored_wx.exif_status, ExifStatus::MissingExif);
     {
         let st = mock_state.lock().unwrap();
-        assert!(st.assets["tf-wx-1"].created_at_rfc3339.starts_with("2025-11-01T10:00:00+08:00"));
+        assert!(st.assets["tf-wx-1"].created_at_rfc3339.starts_with("2025-11-01T02:00:00+00:00"));
         assert!(st.assets["tf-qq-live-vid"].created_at_rfc3339.starts_with("2025-11-01T10:00:00+08:00"));
     }
 }

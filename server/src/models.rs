@@ -653,6 +653,8 @@ pub struct TimeFixCandidate {
     pub exif_status: ExifStatus,
     pub current_taken_at: i64,
     pub current_tz_offset: i32,
+    #[serde(default)]
+    pub target_tz_offset: i32,
     pub suggested_taken_at: Option<i64>,
     pub suggested_rule: Option<String>,
     pub delta_seconds: Option<i64>,

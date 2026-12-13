@@ -1642,6 +1642,7 @@ impl SyncEngine {
                     exif_status: row.exif_status,
                     current_taken_at: row.canonical_taken_at,
                     current_tz_offset: row.tz_offset_seconds,
+                    target_tz_offset: fn_tz,
                     suggested_taken_at: fn_match.map(|m| m.timestamp),
                     suggested_rule: fn_match.map(|m| m.rule.to_string()),
                     delta_seconds,
