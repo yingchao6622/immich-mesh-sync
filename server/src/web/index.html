@@ -273,6 +273,22 @@
     .job-banner-fill {
       height: 100%; background: var(--primary); width: 0%; transition: width 0.25s ease;
     }
+    #panelDedup .tf-summary-grid { grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); }
+    #panelDedup .tf-stat-desc { color:var(--muted); font-size:11px; }
+    #panelDedup .tf-filters > * { max-width:100%; }
+    #panelDedup .tf-filters .input { flex:1 1 180px; }
+    #panelDedup .tf-tag, .dedup-group-hd { overflow-wrap:anywhere; }
+    #panelDedup .tf-tool-group, .dedup-group-hd > div { min-width:0; }
+    .dd-filename { min-width:0; flex:1 1 100%; order:1; font-weight:700; white-space:pre-wrap; overflow-wrap:anywhere; }
+    #ddLogDialog { width:min(760px,94vw); background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:14px; }
+    #ddLogDialog::backdrop { background:rgba(0,0,0,.6); }
+    #ddLogText { width:100%; height:48vh; resize:vertical; background:var(--surface-2); color:var(--text); border:1px solid var(--border); padding:10px; margin-bottom:10px; }
+    @media (max-width:720px) {
+      #panelDedup .tf-summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
+      #panelDedup .tf-stat-card { padding:8px; }
+      #panelDedup .tf-batch-bar { position:static; }
+      #panelDedup .card, #panelDedup .dedup-group { padding:9px; }
+    }
     .dedup-group {
       background: var(--surface-2); border: 1px solid var(--border);
       border-radius: 14px; padding: 12px 14px; margin-bottom: 10px;
@@ -283,7 +299,7 @@
       gap: 8px; margin-bottom: 10px;
     }
     .dedup-members {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px;
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 355px), 1fr)); gap: 10px;
     }
     .dedup-member {
       display: flex; gap: 10px; padding: 10px; border-radius: 10px;
@@ -599,7 +615,7 @@
 
     <!-- Safe Deduplication Workbench Panel -->
     <div id="panelDedup" class="hidden">
-      <div class="tf-stats">
+      <div class="tf-summary-grid">
         <div class="tf-stat-card active" data-tier="all">
           <div class="tf-stat-title">全部待复核分组</div>
           <div id="ddCntAll" class="tf-stat-num" style="color:var(--primary);">-</div>
@@ -633,42 +649,79 @@
       </div>
 
       <section class="card">
-        <div class="card-hd">
-          <div>
-            <h2>安全去重工作台（匹配 <span id="ddMatchedTotal">0</span> 组）</h2>
-            <p class="muted" style="margin:4px 0 0; font-size:12px;">
-              仅 T0 支持批量处理。T1–T3 逐组确认，实况照片禁止清理。仅迁移相册，收藏、描述等信息请另行核对。恢复期限以 Immich 设置为准。
-            </p>
-          </div>
+        <div class="section-head">
+          <h2>安全去重工作台 · 匹配 <span id="ddMatchedTotal">0</span> 组</h2>
           <div class="actions-row">
-            <button id="ddRescanBtn" class="btn primary sm">重新扫描重复项</button>
+            <button id="ddIgnored" class="btn sm">已忽略分组</button>
+            <button id="ddHistory" class="btn sm">操作记录</button>
+            <button id="ddExport" class="btn sm" title="包含原始文件名、相册和资产 ID，请勿公开分享">导出当前页</button>
+            <button id="ddLog" class="btn sm">诊断日志</button>
+            <button id="ddRescanBtn" class="btn primary sm">重新扫描</button>
           </div>
         </div>
-
+        <dialog id="ddLogDialog">
+          <div class="section-head"><h2>去重诊断日志</h2><button id="ddLogClose" class="btn sm">关闭</button></div>
+          <p class="muted">仅在当前页面记录最近 200 条事件。可在分组上点“记录此组”添加脱敏样本。日志包含大小、分辨率和相对时间差，请检查后自行分享。不会自动上传。</p>
+          <textarea id="ddLogText" readonly class="mono" aria-label="诊断日志内容"></textarea>
+          <div class="actions-row">
+            <button class="btn primary" id="ddLogDownload">下载 .log</button>
+            <button class="btn" id="ddLogCopy">复制日志</button>
+            <button class="btn" id="ddLogClear">清空日志</button>
+          </div>
+        </dialog>
         <div class="tf-filters">
+          <select id="ddGroupFilter" class="select" aria-label="分组规则（全库数量）" title="分组规则（全库数量）">
+            <option value="all">全部分组</option>
+            <option value="t0">T0 原文件一致</option>
+            <option value="t1">T1 图像载荷一致</option>
+            <option value="t2">T2 全部同名</option>
+            <option value="immich_name">T2 Immich 组内同名</option>
+            <option value="library_name">T2 全库同名且大小近似</option>
+            <option value="t3">T3 AI 相似</option>
+          </select>
           <select id="ddMediaFilter" class="select" title="按媒体类型过滤">
             <option value="ALL">全部类型</option>
             <option value="IMAGE">仅图片</option>
             <option value="VIDEO">仅视频</option>
           </select>
-          <input id="ddSearchInput" class="input" type="search" placeholder="搜索文件名或相册..." />
+          <select id="ddTimeFilter" class="select" aria-label="时间条件">
+            <option value="">全部时间</option>
+            <option value="shift8h">组内相差 8 小时 ±1 分钟</option>
+            <option value="anomaly">含时间异常</option>
+            <option value="same">拍摄时间相同</option>
+          </select>
+          <select id="ddAlbumFilter" class="select" aria-label="默认方案的相册条件">
+            <option value="">全部相册状态</option>
+            <option value="migrate">需迁移相册</option>
+            <option value="no_migration">无需迁移相册</option>
+            <option value="none">全组无相册</option>
+          </select>
+          <select id="ddProtection" class="select" aria-label="保护状态">
+            <option value="">全部状态</option>
+            <option value="selectable">仅可选组</option>
+            <option value="protected">仅实况保护</option>
+          </select>
+          <input id="ddSearchInput" class="input" type="search" placeholder="搜索文件名或相册" />
+          <button id="ddReset" class="btn sm">重置筛选</button>
         </div>
-
+        <div class="section-head">
+          <span class="muted" id="ddScope" aria-live="polite"></span>
+          <div class="tf-tool-group">
+            <label for="ddJump" class="muted">跳至</label>
+            <input id="ddJump" type="number" min="1" value="1" style="width:74px" class="tf-mini-input">
+            <button id="ddGo" class="btn sm">跳转</button>
+          </div>
+        </div>
+        <p class="muted">同一次扫描内翻页保留勾选。更改筛选、重新扫描或预览过期（15 分钟）会清空选择。T1–T3 需逐组确认保留项，实况照片禁止清理。删除前自动迁移相册，收藏、描述请另行核对。</p>
         <div class="tf-batch-bar">
           <div class="tf-tool-group">
-            <button id="ddSelectAllBtn" class="btn sm">选中本页 T0</button>
-            <button id="ddClearSelBtn" class="btn sm">取消选择</button>
+            <button id="ddSelectAllBtn" class="btn sm">全选当前页</button>
+            <button id="ddClearSelBtn" class="btn sm">清空已选</button>
+            <button id="ddOnlySelected" class="btn sm">仅看已选</button>
             <span id="ddSelCount" class="pill">已选 0 组</span>
-            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;">
-              <input id="ddMigrateAlbumsChk" type="checkbox" checked disabled style="accent-color:var(--primary);" />
-              删前自动迁移相册到保留项
-            </label>
           </div>
           <div class="tf-tool-group">
             <button id="ddExecSelBtn" class="btn danger" disabled>移入回收站（0 组）</button>
-            <button id="ddIgnored" class="btn sm">已忽略分组</button>
-            <button id="ddHistory" class="btn sm">操作记录</button>
-            <button id="ddExport" class="btn sm">导出当前页</button>
             <button id="ddExecAllBtn" class="btn" disabled>按筛选处理全部 T0</button>
           </div>
         </div>
@@ -753,7 +806,7 @@
     const selectedIds = new Set();
     const retBlobUrls = [];
     const tfBlobUrls = [];
-    const dedupBlobUrls = [];
+    const ddThumbnailRequests = new Map();
     let lightboxBlobUrl = null;
     let currentLightboxItem = null;
 
@@ -792,7 +845,7 @@
       }
       if (!resp.ok) {
         const txt = await resp.text();
-        throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 200)}`);
+        throw Object.assign(new Error(`HTTP ${resp.status}: ${txt.slice(0, 200)}`), {status:resp.status});
       }
       return resp;
     }
@@ -806,7 +859,10 @@
     }
 
     function revokeDedupBlobs() {
-      while (dedupBlobUrls.length) URL.revokeObjectURL(dedupBlobUrls.pop());
+      for (const request of ddThumbnailRequests.values()) {
+        request.then(url => { if (url) URL.revokeObjectURL(url); });
+      }
+      ddThumbnailRequests.clear();
     }
 
     function revokeLightboxBlob() {
@@ -822,7 +878,7 @@
         const blob = await resp.blob();
         const url = URL.createObjectURL(blob);
         if (bucket === "tf") tfBlobUrls.push(url);
-        else if (bucket === "dedup") dedupBlobUrls.push(url);
+        else if (bucket === "dedup") return url; // Owned by the current page's request cache.
         else if (bucket === "lightbox") {
           revokeLightboxBlob();
           lightboxBlobUrl = url;
@@ -850,6 +906,9 @@
       clearTimeout(ddSearchTimer);
       ddJobTimer = null;
       ddLoadedOnce = false;
+      ddEvents.length = 0;
+      $("ddLogText").value = "";
+      $("ddSearchInput").value = "";
       ddItems = [];
       invalidateDedup();
       $("ddList").replaceChildren();
@@ -906,8 +965,12 @@
     }
 
     function downloadJson(name, value) {
+      downloadText(name, JSON.stringify(value, null, 2), "application/json");
+    }
+
+    function downloadText(name, content, type) {
       const link = document.createElement("a");
-      link.href = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], {type: "application/json"}));
+      link.href = URL.createObjectURL(new Blob([content], {type}));
       link.download = name;
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
@@ -2116,27 +2179,97 @@
     const DD_PAGE_SIZE = 30;
     let ddTotalMatched = 0;
     let ddItems = [];
-    let ddSelected = new Set();
+    const ddSelected = new Map();
+    const ddReviewed = new Set();
+    let ddOnlySelected = false;
+    let ddReviewOffset = 0;
+    let ddProtected = 0;
+    const ddEvents = [];
+
+    // Keep a bounded, in-memory diagnostic stream. Never serialize requests, raw errors or asset objects.
+    function ddLog(event, fields = {}) {
+      if (!authToken) return;
+      ddEvents.push(JSON.stringify({at:new Date().toISOString(), event, ...fields}));
+      if (ddEvents.length > 200) ddEvents.shift();
+    }
+
+    function recordDdSample(g) {
+      const kept = g.items.find(m => m.keep);
+      ddLog("sample", {
+        rule:g.rule, tier:g.tier, media:g.media_type, protected:g.protected,
+        count:g.items.length, span_s:g.time_span_seconds, migrations:g.albums_to_migrate.length,
+        manual:!!g.customKeep, reviewed:ddReviewed.has(g.group_id),
+        members:g.items.slice(0, 12).map(m => ({
+          keep:m.keep, bytes:m.file_size, width:m.width, height:m.height, albums:m.albums.length,
+          delta_s:m.taken_at - kept.taken_at, tz_offset_s:m.tz_offset_seconds,
+          anomaly:m.has_time_anomaly, exif:m.exif_status, name_length:m.original_filename.length,
+          same_name:m.original_filename === kept.original_filename
+        }))
+      });
+      showToast("已记录脱敏样本，可在“诊断日志”中查看");
+    }
+
+    $("ddLog").onclick = () => {
+      $("ddLogText").value = ["immich-mesh-sync dedup v1", ...ddEvents].join("\n");
+      $("ddLogDialog").showModal();
+    };
+    $("ddLogClose").onclick = () => $("ddLogDialog").close();
+    $("ddLogClear").onclick = () => {
+      ddEvents.length = 0;
+      $("ddLogText").value = "";
+    };
+    $("ddLogDownload").onclick = () => downloadText("mesh-dedup.log", $("ddLogText").value, "text/plain;charset=utf-8");
+    $("ddLogCopy").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText($("ddLogText").value);
+        showToast("日志已复制");
+      } catch {
+        $("ddLogText").select();
+        if (!document.execCommand("copy")) showToast("已选中日志，请手动复制");
+      }
+    };
+
     let ddSearchTimer = null;
     let ddJobTimer = null;
     let ddVersion = 0;
     let ddSnapshot = null;
+    function clearDdSelection() {
+      ddSelected.clear();
+      ddReviewed.clear();
+      ddOnlySelected = false;
+      ddReviewOffset = 0;
+    }
+
     function invalidateDedup() {
       ddVersion++;
       ddSnapshot = null;
-      ddSelected.clear();
+      clearDdSelection();
       updateDdBatchBar();
+    }
+
+    function visibleDdGroups() {
+      if (ddOnlySelected) return [...ddSelected.values()].slice(ddReviewOffset, ddReviewOffset + DD_PAGE_SIZE);
+      return ddItems.map(g => ddSelected.get(g.group_id) || g);
     }
 
     function updateDdBatchBar() {
       const cnt = ddSelected.size;
-      $("ddSelCount").textContent = `已选 ${cnt} 组`;
+      const pending = [...ddSelected.values()].filter(g => g.tier !== "T0" && !ddReviewed.has(g.group_id)).length;
+      $("ddSelCount").textContent = `已选 ${cnt} 组` + (pending ? ` · 待确认 ${pending} 组` : "");
       $("ddExecSelBtn").textContent = `移入回收站（${cnt} 组）`;
-      const selected = ddItems.filter(g => ddSelected.has(g.group_id));
-      $("ddExecSelBtn").disabled = !ddSnapshot || !cnt || selected.some(g => g.protected) ||
-        (cnt > 1 && selected.some(g => g.tier !== "T0" || g.customKeep));
-      $("ddExecAllBtn").disabled = !ddSnapshot || ddTier !== "t0" || !ddTotalMatched ||
-        ddItems.some(g => g.protected || g.customKeep);
+      $("ddExecSelBtn").disabled = !ddSnapshot || !cnt || !!pending;
+      $("ddExecSelBtn").title = pending ? "请逐组点击“确认保留项”" : "";
+      $("ddExecAllBtn").classList.toggle("hidden", ddTier !== "t0");
+      $("ddExecAllBtn").disabled = !ddSnapshot || !!cnt || ddTier !== "t0" || !ddTotalMatched || !!ddProtected;
+      $("ddExecAllBtn").title = ddProtected ? "请先筛选“仅可选组”" : cnt ? "请先清空已选，避免覆盖手动方案" : "";
+      $("ddOnlySelected").disabled = !cnt || !ddSnapshot;
+      $("ddOnlySelected").textContent = ddOnlySelected ? "返回全部匹配" : "仅看已选";
+      $("ddSelectAllBtn").disabled = !ddSnapshot || ddOnlySelected || !ddItems.some(g => !g.protected);
+      $("ddClearSelBtn").disabled = !cnt || !ddSnapshot;
+      $("ddList").inert = !ddSnapshot;
+      $("ddPager").inert = !ddSnapshot;
+      $("ddGo").disabled = !ddSnapshot;
+      $("ddExport").disabled = !ddSnapshot;
     }
 
     async function ignoreGroup(group_id, ignored) {
@@ -2145,12 +2278,17 @@
       try {
         const body = JSON.stringify({group_id, ignored, scan_id: ddSnapshot?.scan_id});
         invalidateDedup();
+        ddLog("ignore", {ignored});
         await apiFetch("/api/v1/admin/dedup/ignored", {
           method: "POST", headers: {"Content-Type": "application/json"}, body
         });
         $("ddHistoryList").replaceChildren();
         await loadDedupScan();
-      } catch (err) { showToast(err.message, true); }
+      } catch (err) {
+        ddLog("ignore_error", {status:err.status || 0});
+        showToast(err.message, true);
+        if (authToken) await loadDedupScan();
+      }
     }
 
     $("ddIgnored").onclick = async () => {
@@ -2222,19 +2360,31 @@
     }
 
     function renderDedupList() {
-      revokeDedupBlobs();
       const box = $("ddList");
       box.innerHTML = "";
       $("ddMatchedTotal").textContent = ddTotalMatched.toLocaleString();
-      $("ddEmpty").classList.toggle("hidden", ddItems.length > 0);
+      if (!ddSelected.size) ddOnlySelected = false;
+      if (ddOnlySelected && ddReviewOffset >= ddSelected.size) ddReviewOffset = Math.max(0, ddReviewOffset - DD_PAGE_SIZE);
+      const visible = visibleDdGroups();
+      const visibleIds = new Set(visible.flatMap(g => g.items.map(m => m.immich_asset_id)));
+      for (const [id, request] of ddThumbnailRequests) {
+        if (visibleIds.has(id)) continue;
+        request.then(url => { if (url) URL.revokeObjectURL(url); });
+        ddThumbnailRequests.delete(id);
+      }
+      $("ddEmpty").classList.toggle("hidden", visible.length > 0);
 
-      const totalPages = Math.max(1, Math.ceil(ddTotalMatched / DD_PAGE_SIZE));
-      const curPage = Math.floor(ddPageOffset / DD_PAGE_SIZE) + 1;
-      $("ddPageInfo").textContent = `第 ${curPage} / ${totalPages} 页`;
-      $("ddPrevPageBtn").disabled = ddPageOffset <= 0;
-      $("ddNextPageBtn").disabled = ddPageOffset + DD_PAGE_SIZE >= ddTotalMatched;
+      const total = ddOnlySelected ? ddSelected.size : ddTotalMatched;
+      const offset = ddOnlySelected ? ddReviewOffset : ddPageOffset;
+      const totalPages = Math.max(1, Math.ceil(total / DD_PAGE_SIZE));
+      const curPage = Math.floor(offset / DD_PAGE_SIZE) + 1;
+      $("ddJump").max = totalPages;
+      $("ddJump").value = curPage;
+      $("ddPageInfo").textContent = (ddOnlySelected ? "已选 · " : "") + `第 ${curPage} / ${totalPages} 页`;
+      $("ddPrevPageBtn").disabled = offset <= 0;
+      $("ddNextPageBtn").disabled = offset + DD_PAGE_SIZE >= total;
 
-      for (const g of ddItems) {
+      for (const g of visible) {
         const card = document.createElement("div");
         card.className = "dedup-group" + (ddSelected.has(g.group_id) ? " selected" : "");
         card.dataset.gid = g.group_id;
@@ -2249,11 +2399,20 @@
         cb.disabled = g.protected;
         cb.checked = ddSelected.has(g.group_id);
         cb.addEventListener("change", () => {
-          if (cb.checked) ddSelected.add(g.group_id);
-          else ddSelected.delete(g.group_id);
-          card.classList.toggle("selected", cb.checked);
-          updateDdBatchBar();
+          if (cb.checked) ddSelected.set(g.group_id, g);
+          else {
+            ddSelected.delete(g.group_id);
+            ddReviewed.delete(g.group_id);
+          }
+          ddLog("selection", {count:ddSelected.size});
+          if (ddOnlySelected || g.customKeep) {
+            renderDedupList();
+          } else {
+            refreshReview();
+            updateDdBatchBar();
+          }
         });
+        cb.setAttribute("aria-label", "选择此组");
         const tierBadge = document.createElement("span");
         tierBadge.className = "tf-tag " + (g.tier === "T1" ? "ok" : g.tier === "T2" ? "warn" : "info");
         tierBadge.textContent = g.protected ? "实况保护" : g.tier;
@@ -2270,6 +2429,40 @@
         szTag.className = "tf-tag ok mono";
         szTag.textContent = `预计占用 ${fmtBytes(g.reclaimable_bytes)}`;
         right.appendChild(szTag);
+        if (Math.abs(g.time_span_seconds - 28800) <= 60) {
+          const span = document.createElement("span");
+          span.className = "tf-tag warn";
+          span.textContent = "相差约 8 小时";
+          left.append(span);
+        }
+        const review = document.createElement("button");
+        function refreshReview() {
+          const reviewed = ddReviewed.has(g.group_id);
+          cb.checked = ddSelected.has(g.group_id);
+          card.classList.toggle("selected", cb.checked);
+          review.className = "btn sm" + (reviewed ? " success" : "");
+          review.textContent = reviewed ? "已确认 · 撤销" : "确认保留项";
+          review.setAttribute("aria-pressed", String(reviewed));
+        }
+        if (!g.protected && g.tier !== "T0") {
+          refreshReview();
+          review.onclick = () => {
+            if (ddReviewed.has(g.group_id)) ddReviewed.delete(g.group_id);
+            else {
+              ddSelected.set(g.group_id, g);
+              ddReviewed.add(g.group_id);
+            }
+            ddLog("review", {rule:g.rule, confirmed:ddReviewed.has(g.group_id), count:ddReviewed.size});
+            refreshReview();
+            updateDdBatchBar();
+          };
+          right.append(review);
+        }
+        const sample = document.createElement("button");
+        sample.className = "btn sm";
+        sample.textContent = "记录此组";
+        sample.onclick = () => recordDdSample(g);
+        right.append(sample);
         const ignore = document.createElement("button");
         ignore.className = "btn sm";
         ignore.textContent = "忽略此组";
@@ -2308,13 +2501,12 @@
           const meta = document.createElement("div");
           meta.style.cssText = "min-width:0;flex:1;";
           const topLine = document.createElement("div");
-          topLine.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+          topLine.style.cssText = "display:flex;align-items:center;gap:4px 6px;flex-wrap:wrap;min-height:26px;";
           const actBadge = document.createElement("span");
           actBadge.className = "tf-tag " + (m.keep ? "ok" : "err");
           actBadge.textContent = m.keep ? "保留" : "移入回收站";
           const fname = document.createElement("span");
-          fname.className = "mono";
-          fname.style.cssText = "font-size:12px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px;";
+          fname.className = "mono dd-filename";
           fname.textContent = m.original_filename;
           fname.title = m.original_filename;
           topLine.appendChild(actBadge);
@@ -2331,18 +2523,18 @@
             choose.className = "btn sm";
             choose.textContent = "改为保留此项";
             choose.onclick = () => {
-              g.customKeep = m.immich_asset_id;
-              g.keep_asset_id = m.immich_asset_id;
-              for (const item of g.items) {
-                item.keep = item === m;
-                item.decision_reason = item.keep ? "手动保留" : "待复核";
-              }
-              const others = g.items.filter(x => !x.keep);
-              g.trash_asset_ids = others.map(x => x.immich_asset_id);
-              g.reclaimable_bytes = others.reduce((n, x) => n + x.file_size, 0);
-              g.albums_to_migrate = [...new Map(others.flatMap(x => x.albums)
+              const plan = {...g, customKeep:m.immich_asset_id, keep_asset_id:m.immich_asset_id};
+              plan.items = g.items.map(item => ({
+                ...item, keep:item === m, decision_reason:item === m ? "手动保留" : "待复核"
+              }));
+              const others = plan.items.filter(x => !x.keep);
+              plan.trash_asset_ids = others.map(x => x.immich_asset_id);
+              plan.reclaimable_bytes = others.reduce((n, x) => n + x.file_size, 0);
+              plan.albums_to_migrate = [...new Map(others.flatMap(x => x.albums)
                 .filter(a => !m.albums.some(b => b.id === a.id)).map(a => [a.id, a])).values()];
-              ddSelected = new Set([g.group_id]);
+              ddSelected.set(g.group_id, plan);
+              ddReviewed.delete(g.group_id);
+              ddLog("change_keep", {rule:g.rule, migrations:plan.albums_to_migrate.length});
               renderDedupList();
             };
             topLine.appendChild(choose);
@@ -2385,7 +2577,11 @@
           mEl.appendChild(meta);
           membersGrid.appendChild(mEl);
 
-          fetchThumbBlobUrl(m.immich_asset_id, "thumbnail", "dedup").then((url) => {
+          const id = m.immich_asset_id;
+          if (!ddThumbnailRequests.has(id)) {
+            ddThumbnailRequests.set(id, fetchThumbBlobUrl(id, "thumbnail", "dedup"));
+          }
+          ddThumbnailRequests.get(id).then((url) => {
             if (url && ph.isConnected) {
               const img = document.createElement("img");
               img.src = url;
@@ -2404,20 +2600,38 @@
     }
 
     async function loadDedupScan(forceRefresh = false, resetPage = true) {
-      invalidateDedup();
-      const version = ddVersion;
-      if (resetPage) ddPageOffset = 0;
-      ddSelected.clear();
-      const params = new URLSearchParams();
-      params.set("tier", ddTier);
-      params.set("limit", String(DD_PAGE_SIZE));
-      params.set("offset", String(ddPageOffset));
-      if (forceRefresh) params.set("refresh", "true");
-      const mt = $("ddMediaFilter").value;
-      if (mt && mt !== "ALL") params.set("media_type", mt);
+      clearTimeout(ddSearchTimer);
+      const previousId = ddSnapshot?.scan_id;
+      if (resetPage) {
+        ddPageOffset = 0;
+        clearDdSelection();
+      }
+      const version = ++ddVersion;
+      ddSnapshot = null;
+      updateDdBatchBar();
+      const group = $("ddGroupFilter").value;
+      const splitT2 = ["immich_name", "library_name"].includes(group);
+      ddTier = splitT2 ? "t2" : group;
+      document.querySelectorAll("#panelDedup .tf-stat-card").forEach(c => {
+        c.classList.toggle("active", c.dataset.tier === ddTier);
+      });
+      const filters = {tier:ddTier};
+      if (splitT2) filters.rule = group;
+      for (const [key, id] of Object.entries({
+        media_type:"ddMediaFilter", time:"ddTimeFilter", albums:"ddAlbumFilter", protection:"ddProtection"
+      })) {
+        const value = $(id).value;
+        if (value && value !== "ALL") filters[key] = value;
+      }
       const q = $("ddSearchInput").value.trim();
+      const params = new URLSearchParams(filters);
+      params.set("limit", DD_PAGE_SIZE);
+      params.set("offset", ddPageOffset);
       if (q) params.set("q", q);
-
+      if (forceRefresh) params.set("refresh", "true");
+      const started = performance.now();
+      const context = {...filters, search:!!q, refresh:forceRefresh, offset:ddPageOffset};
+      $("ddScope").textContent = "正在读取分组…";
       const rescanBtn = $("ddRescanBtn");
       if (forceRefresh) {
         rescanBtn.disabled = true;
@@ -2427,12 +2641,28 @@
         const resp = await apiFetch(`/api/v1/admin/dedup/scan?${params.toString()}`);
         const data = await resp.json();
         if (version !== ddVersion) return;
-        ddSnapshot = {scan_id: data.scan_id, tier: ddTier, media_type: params.get("media_type"), q: params.get("q")};
+        if (!resetPage && previousId !== data.scan_id) {
+          clearDdSelection();
+          showToast("扫描结果已更新，已清空旧选择，请重新确认", true);
+          if (ddPageOffset >= data.total_matched) return loadDedupScan();
+        }
+        if (forceRefresh || !data.cache_hit) revokeDedupBlobs();
+        ddSnapshot = {scan_id:data.scan_id, ...filters, q:q || null};
+        ddProtected = data.protected_matched;
+        $("ddScope").textContent = `可选 ${(data.total_matched - ddProtected).toLocaleString()} 组 · 实况保护 ${ddProtected} 组 · 副本共 ${fmtBytes(data.matched_bytes)}`;
         ddLoadedOnce = true;
         $("ddCntT0").textContent = data.summary.t0_groups.toLocaleString();
         ddTotalMatched = data.total_matched;
         ddItems = data.items || [];
         const s = data.summary;
+        const counts = {all:s.total_groups, t0:s.t0_groups, t1:s.t1_groups, t2:s.t2_groups, t3:s.t3_groups, ...s.rule_counts};
+        for (const opt of $("ddGroupFilter").options) {
+          opt.dataset.label ||= opt.textContent;
+          opt.textContent = `${opt.dataset.label} (${(counts[opt.value] || 0).toLocaleString()})`;
+        }
+        ddLog("scan", {...context, cache_hit:data.cache_hit, indexed:s.indexed_assets, scan_ms:s.scan_ms,
+          request_ms:Math.round(performance.now() - started), immich:s.immich_raw_groups,
+          skipped:s.immich_skipped_false_positive_groups, counts, matched:ddTotalMatched, protected:ddProtected});
         $("ddCntAll").textContent = s.total_groups.toLocaleString();
         $("ddSubAll").textContent = `待清理 ${s.total_trash_candidates.toLocaleString()} 项 · 预计占用 ${fmtBytes(s.reclaimable_bytes)}`;
         $("ddCntT1").textContent = s.t1_groups.toLocaleString();
@@ -2443,10 +2673,16 @@
         $("navDedupBadge").textContent = s.total_groups > 0 ? String(s.total_groups) : "OK";
         renderDedupList();
       } catch (err) {
+        if (version !== ddVersion) return;
+        ddLog("scan_error", {...context, status:err.status || 0, elapsed_ms:Math.round(performance.now() - started)});
+        $("ddScope").textContent = "读取失败，请重新扫描";
+        ddItems = [];
+        revokeDedupBlobs();
+        $("ddList").replaceChildren();
         showToast(`重复项扫描失败：${err.message}`, true);
       } finally {
         rescanBtn.disabled = false;
-        rescanBtn.textContent = "重新扫描重复项";
+        rescanBtn.textContent = "重新扫描";
       }
     }
 
@@ -2454,6 +2690,12 @@
       try {
         const resp = await apiFetch("/api/v1/admin/dedup/job-status");
         const st = await resp.json();
+        if (!authToken) return;
+        if (st.total_groups && (!st.running || !ddJobTimer)) {
+          ddLog("job", {running:st.running, cancelled:st.cancelled, groups:st.total_groups,
+            trashed:st.trashed_count, failed:st.failed_count, migrations:st.albums_migrated_count,
+            migration_failures:st.migration_failed_count, error:!!st.last_error});
+        }
         const banner = $("ddJobBanner");
         $("ddJobActions").classList.toggle("hidden", !st.running || st.cancelled);
         $("ddPause").textContent = st.paused ? "继续" : "暂停";
@@ -2463,8 +2705,12 @@
               method: "POST", headers: {"Content-Type": "application/json"},
               body: JSON.stringify({scan_id: st.scan_id, action})
             });
+            ddLog("control", {action});
             await pollDedupJob();
-          } catch (err) { showToast(err.message, true); }
+          } catch (err) {
+            ddLog("control_error", {action, status:err.status || 0});
+            showToast(err.message, true);
+          }
         };
         $("ddPause").onclick = () => control(st.paused ? "resume" : "pause");
         $("ddCancel").onclick = () => {
@@ -2488,56 +2734,72 @@
           ddJobTimer = null;
           await Promise.all([loadDedupScan(false, true), loadLogs()]);
         }
-      } catch (_) {}
+      } catch (err) {
+        ddLog("job_error", {status:err.status || 0});
+        if (authToken && ddJobTimer) ddJobTimer = setTimeout(pollDedupJob, 5000);
+      }
     }
 
-    document.querySelectorAll("#panelDedup .tf-stat-card").forEach((card) => {
+    document.querySelectorAll("#panelDedup .tf-stat-card").forEach(card => {
       if (card.dataset.tier === "info") return;
-      card.addEventListener("click", () => {
-        ddTier = card.dataset.tier;
-        document.querySelectorAll("#panelDedup .tf-stat-card").forEach((c) => {
-          if (c.dataset.tier !== "info") c.classList.toggle("active", c === card);
-        });
-        loadDedupScan(false, true);
-      });
+      card.onclick = () => {
+        $("ddGroupFilter").value = card.dataset.tier;
+        loadDedupScan();
+      };
     });
 
-    $("ddRescanBtn").addEventListener("click", () => loadDedupScan(true, true));
-    $("ddMediaFilter").addEventListener("change", () => loadDedupScan(false, true));
-    $("ddSearchInput").addEventListener("input", () => {
+    $("ddRescanBtn").onclick = () => loadDedupScan(true);
+    const ddFilters = document.querySelectorAll("#panelDedup .tf-filters select");
+    ddFilters.forEach(filter => filter.onchange = () => loadDedupScan());
+    $("ddReset").onclick = () => {
+      ddFilters.forEach(filter => filter.selectedIndex = 0);
+      $("ddSearchInput").value = "";
+      loadDedupScan();
+    };
+    $("ddSearchInput").oninput = () => {
       invalidateDedup();
       clearTimeout(ddSearchTimer);
-      ddSearchTimer = setTimeout(() => loadDedupScan(false, true), 280);
-    });
-    $("ddPrevPageBtn").addEventListener("click", () => {
-      ddPageOffset = Math.max(0, ddPageOffset - DD_PAGE_SIZE);
-      loadDedupScan(false, false);
-    });
-    $("ddNextPageBtn").addEventListener("click", () => {
-      if (ddPageOffset + DD_PAGE_SIZE < ddTotalMatched) {
-        ddPageOffset += DD_PAGE_SIZE;
-        loadDedupScan(false, false);
+      ddSearchTimer = setTimeout(() => loadDedupScan(), 280);
+    };
+
+    async function goDdPage(page) {
+      if (!ddSnapshot || !Number.isInteger(page)) return;
+      const offset = (Math.min(Number($("ddJump").max), Math.max(1, page)) - 1) * DD_PAGE_SIZE;
+      if (ddOnlySelected) {
+        ddReviewOffset = offset;
+        renderDedupList();
+      } else {
+        ddPageOffset = offset;
+        await loadDedupScan(false, false);
       }
-    });
-    $("ddSelectAllBtn").addEventListener("click", () => {
-      document.querySelectorAll(".dedup-group").forEach((el) => {
-        if (!ddItems.some(g => g.group_id === el.dataset.gid && !g.protected && g.tier === "T0")) return;
-        ddSelected.add(el.dataset.gid);
+      $("ddScope").scrollIntoView({block:"start"});
+    }
+    $("ddGo").onclick = () => goDdPage($("ddJump").valueAsNumber);
+    $("ddJump").onkeydown = e => { if (e.key === "Enter") $("ddGo").click(); };
+    $("ddPrevPageBtn").onclick = () => goDdPage((ddOnlySelected ? ddReviewOffset : ddPageOffset) / DD_PAGE_SIZE);
+    $("ddNextPageBtn").onclick = () => goDdPage((ddOnlySelected ? ddReviewOffset : ddPageOffset) / DD_PAGE_SIZE + 2);
+    $("ddOnlySelected").onclick = () => {
+      ddOnlySelected = !ddOnlySelected;
+      ddReviewOffset = 0;
+      renderDedupList();
+    };
+    $("ddSelectAllBtn").onclick = () => {
+      for (const g of ddItems) {
+        if (!g.protected && !ddSelected.has(g.group_id)) ddSelected.set(g.group_id, g);
+      }
+      ddLog("select_page", {count:ddSelected.size});
+      document.querySelectorAll("#ddList .dedup-group").forEach(el => {
+        if (!ddSelected.has(el.dataset.gid)) return;
         el.classList.add("selected");
-        const cb = el.querySelector('input[type="checkbox"]');
-        if (cb) cb.checked = true;
+        el.querySelector('input[type="checkbox"]').checked = true;
       });
       updateDdBatchBar();
-    });
-    $("ddClearSelBtn").addEventListener("click", () => {
-      ddSelected.clear();
-      document.querySelectorAll(".dedup-group").forEach((el) => {
-        el.classList.remove("selected");
-        const cb = el.querySelector('input[type="checkbox"]');
-        if (cb) cb.checked = false;
-      });
-      updateDdBatchBar();
-    });
+    };
+    $("ddClearSelBtn").onclick = () => {
+      clearDdSelection();
+      ddLog("clear_selection");
+      renderDedupList();
+    };
 
     async function loadDedupHistory(before = "") {
       const box = $("ddHistoryList");
@@ -2573,25 +2835,28 @@
     }
     $("ddHistory").onclick = () => loadDedupHistory();
     $("ddExport").onclick = () => {
-      if (ddSnapshot) downloadJson("dedup-page.json", { ...ddSnapshot, groups: ddItems });
+      if (ddSnapshot) downloadJson("dedup-page.json", { ...ddSnapshot, groups: visibleDdGroups() });
     };
     async function runDedupExecute(applyAllFiltered) {
       if (!ddSnapshot || $(applyAllFiltered ? "ddExecAllBtn" : "ddExecSelBtn").disabled) return;
-      const selected = ddItems.filter(g => ddSelected.has(g.group_id));
+      const selected = [...ddSelected.values()];
       const details = applyAllFiltered ? "仅处理当前筛选的原始 SHA-1 一致资产" :
-        selected.map(g => `保留 ${g.items.find(m => m.keep).original_filename} (${g.keep_asset_id})，移入回收站 ${g.trash_asset_ids.length} 项，迁移 ${g.albums_to_migrate.length} 个相册`).join("\n");
-      const migrateAlbums = $("ddMigrateAlbumsChk").checked;
+        selected.slice(0, 8).map(g => `保留 ${g.items.find(m => m.keep).original_filename} (${g.keep_asset_id})，移入回收站 ${g.trash_asset_ids.length} 项，迁移 ${g.albums_to_migrate.length} 个相册`).join("\n")
+        + (selected.length > 8 ? `\n另有 ${selected.length - 8} 组，完整方案见“仅看已选”。` : "");
       const countText = applyAllFiltered
         ? `当前筛选的全部 ${ddTotalMatched.toLocaleString()} 组`
-        : `已勾选的 ${ddSelected.size} 组`;
+        : `跨页已选的 ${selected.length} 组，共 ${selected.reduce((n,g) => n + g.trash_asset_ids.length, 0)} 个副本`;
       if (!confirm(`确认处理 ${countText}？\n${details}\n恢复能力取决于 Immich 回收站设置。仅迁移相册，不迁移其他元数据。`)) return;
       const payload = {
         ...ddSnapshot,
-        group_ids: applyAllFiltered ? [] : [...ddSelected],
+        group_ids: applyAllFiltered ? [] : [...ddSelected.keys()],
         apply_all_filtered: applyAllFiltered,
-        keep_asset_id: !applyAllFiltered && selected.length === 1 ? selected[0].customKeep : null,
-        migrate_albums: migrateAlbums,
+        reviewed_keeps: Object.fromEntries(selected.filter(g => g.customKeep || ddReviewed.has(g.group_id))
+          .map(g => [g.group_id, g.keep_asset_id])),
+        migrate_albums:true
       };
+      ddLog("execute", {filtered:applyAllFiltered, count:applyAllFiltered ? ddTotalMatched : selected.length,
+        reviewed:ddReviewed.size, manual:selected.filter(g => g.customKeep).length});
       try {
         invalidateDedup();
         const resp = await apiFetch("/api/v1/admin/dedup/execute", {
@@ -2603,7 +2868,9 @@
         showToast(`🚀 安全去重已启动：${st.total_groups} 组，待移入回收站 ${st.total_trash_assets} 项`);
         ddJobTimer = setTimeout(pollDedupJob, 300);
       } catch (err) {
+        ddLog("execute_error", {status:err.status || 0});
         showToast(`启动安全去重失败：${err.message}`, true);
+        if (authToken) await loadDedupScan();
       }
     }
 

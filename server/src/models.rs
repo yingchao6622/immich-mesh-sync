@@ -776,12 +776,54 @@ pub struct DedupAlbumRef {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DedupRule {
+    Original,
+    Payload,
+    ImmichName,
+    LibraryName,
+    Similar,
+}
+
 #[derive(Debug, Clone, Deserialize)]
-pub struct DedupScanQuery {
-    /// Filter tier: `all` (default), `t1`, `t2`, `t3`
+#[serde(rename_all = "snake_case")]
+pub enum DedupTime {
+    Shift8h,
+    Anomaly,
+    Same,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DedupAlbumFilter {
+    Migrate,
+    NoMigration,
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DedupProtection {
+    Selectable,
+    Protected,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DedupFilters {
     pub tier: Option<String>,
     pub media_type: Option<String>,
     pub q: Option<String>,
+    pub rule: Option<DedupRule>,
+    pub time: Option<DedupTime>,
+    pub albums: Option<DedupAlbumFilter>,
+    pub protection: Option<DedupProtection>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DedupScanQuery {
+    #[serde(flatten)]
+    pub filters: DedupFilters,
     /// If `true`, re-fetches `GET /api/duplicates` and full album map from Immich
     pub refresh: Option<bool>,
     pub limit: Option<usize>,
@@ -796,6 +838,9 @@ pub struct DedupScanSummary {
     pub total_groups: usize,
     pub total_trash_candidates: usize,
     pub reclaimable_bytes: i64,
+    pub rule_counts: std::collections::BTreeMap<DedupRule, usize>,
+    pub indexed_assets: usize,
+    pub scan_ms: u64,
     pub t0_groups: usize,
     pub t1_groups: usize,
     pub t2_groups: usize,
@@ -826,6 +871,8 @@ pub struct DedupGroup {
     pub group_id: String,
     /// `T1` (pixel SHA-1), `T2` (exact filename + size / Immich group), `T3` (AI + exact second + resolution)
     pub tier: String,
+    pub rule: DedupRule,
+    pub time_span_seconds: u64,
     pub match_reason: String,
     pub media_type: MediaType,
     pub keep_asset_id: String,
@@ -839,6 +886,9 @@ pub struct DedupGroup {
 pub struct DedupScanResponse {
     pub scan_id: String,
     pub summary: DedupScanSummary,
+    pub cache_hit: bool,
+    pub protected_matched: usize,
+    pub matched_bytes: i64,
     pub total_matched: usize,
     pub items: Vec<DedupGroup>,
 }
@@ -850,12 +900,14 @@ pub struct DedupExecuteRequest {
     /// Specific group IDs to execute (when `apply_all_filtered` is false)
     #[serde(default)]
     pub group_ids: Vec<String>,
-    /// If true, execute all currently cached groups matching `tier`/`media_type`/`q`
+    /// Apply to the same filters as the preview. Only available for T0.
     #[serde(default)]
     pub apply_all_filtered: bool,
-    pub tier: Option<String>,
-    pub media_type: Option<String>,
-    pub q: Option<String>,
+    #[serde(flatten)]
+    pub filters: DedupFilters,
+    /// Explicit keep decision for each individually reviewed candidate.
+    #[serde(default)]
+    pub reviewed_keeps: std::collections::HashMap<String, String>,
     /// Migrate albums from trashed copies to kept asset before soft-deleting (default: true)
     #[serde(default = "default_true")]
     pub migrate_albums: bool,

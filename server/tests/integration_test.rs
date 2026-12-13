@@ -3265,6 +3265,39 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
     assert_eq!(scan.summary.t3_groups, 1);
     assert_eq!(scan.summary.total_groups, 4);
 
+    assert!(!scan.cache_hit);
+    assert_eq!(scan.summary.indexed_assets, 5);
+    for (filters, expected) in [
+        (
+            "tier=t2&rule=library_name&media_type=VIDEO&time=shift8h&protection=selectable",
+            1,
+        ),
+        ("rule=immich_name&media_type=VIDEO", 0),
+        ("rule=immich_name&media_type=IMAGE", 1),
+        ("rule=payload&albums=migrate&time=same", 1),
+        ("rule=payload&albums=no_migration", 0),
+        ("tier=t2&limit=1&offset=1", 2),
+    ] {
+        let path = format!("/api/v1/admin/dedup/scan?{filters}");
+        let (status, page) = send_json(&app, "GET", &path, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{filters}");
+        assert_eq!(page["scan_id"], scan.scan_id);
+        assert_eq!(page["cache_hit"], true);
+        assert_eq!(page["total_matched"], expected, "{filters}");
+        assert_eq!(page["items"].as_array().unwrap().len(), expected.min(1));
+    }
+    assert!(
+        send_json(
+            &app,
+            "GET",
+            "/api/v1/admin/dedup/scan?rule=unknown",
+            json!({})
+        )
+        .await
+        .0
+        .is_client_error()
+    );
+
     // Verify anti-largest-file retention on Amap: keeps 722 KiB amap-orig (2 albums), trashes 724 KiB amap-copy!
     let amap_g = scan.items.iter().find(|g| g.keep_asset_id == "amap-orig").expect("must keep amap-orig");
     assert_eq!(amap_g.trash_asset_ids, vec!["amap-copy".to_string()]);
@@ -3279,9 +3312,15 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
     assert_eq!(t1_g.albums_to_migrate.len(), 1);
     assert_eq!(t1_g.albums_to_migrate[0].id, "alb-extra");
 
+    assert_eq!(vid_g.time_span_seconds, 28801);
     // Unreviewed and stale operations must fail before touching Immich.
     for payload in [
         json!({"apply_all_filtered":true,"tier":"all","scan_id":scan.scan_id}),
+        json!({"scan_id":scan.scan_id,"group_ids":[vid_g.group_id,t1_g.group_id]}),
+        json!({"scan_id":scan.scan_id,"group_ids":[vid_g.group_id,t1_g.group_id],
+            "reviewed_keeps":{(vid_g.group_id.clone()):"vid-good"}}),
+        json!({"scan_id":scan.scan_id,"group_ids":[vid_g.group_id,t1_g.group_id],
+            "reviewed_keeps":{(vid_g.group_id.clone()):"t1-a",(t1_g.group_id.clone()):"t1-a"}}),
         json!({"group_ids":[t1_g.group_id],"scan_id":"old-scan"}),
         json!({"group_ids":[t1_g.group_id],"scan_id":scan.scan_id,"migrate_albums":false}),
     ] {
@@ -3317,9 +3356,17 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
         GlobalStatus::Active
     );
     fail_migration.store(false, std::sync::atomic::Ordering::Relaxed);
-    // Review each weak match individually. A completed job invalidates its snapshot.
+    // Submit explicit keep choices together, then review the other two groups individually.
     let mut total = 0;
-    for group in &scan.items {
+    for batch in [&scan.items[..2], &scan.items[2..3], &scan.items[3..]] {
+        let ids: Vec<_> = batch.iter().map(|g| &g.group_id).collect();
+        let keeps: std::collections::HashMap<_, _> = batch
+            .iter()
+            .map(|g| {
+                let id = if g.tier == "T3" { "t3-b" } else { &g.keep_asset_id };
+                (&g.group_id, id)
+            })
+            .collect();
         let (_, fresh) = send_json(
             &app,
             "GET",
@@ -3331,7 +3378,7 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
             &app,
             "POST",
             "/api/v1/admin/dedup/execute",
-            json!({"group_ids":[group.group_id],"scan_id":fresh["scan_id"]}),
+            json!({"group_ids":ids,"reviewed_keeps":keeps,"scan_id":fresh["scan_id"]}),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -3347,7 +3394,7 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
         }
         assert!(!final_dd.running);
         assert_eq!(final_dd.failed_count, 0, "{:?}", final_dd.last_error);
-        assert_eq!(final_dd.trashed_count, 1);
+        assert_eq!(final_dd.trashed_count, batch.len());
         total += final_dd.trashed_count;
     }
     assert_eq!(total, 4);
@@ -3375,7 +3422,8 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
         assert!(all_trashed.contains(&"amap-copy".to_string()));
         assert!(all_trashed.contains(&"vid-bad".to_string()));
         assert!(all_trashed.contains(&"t1-b".to_string()));
-        assert!(all_trashed.contains(&"t3-b".to_string()));
+        assert!(all_trashed.contains(&"t3-a".to_string()));
+        assert!(!all_trashed.contains(&"t3-b".to_string()));
         assert!(!all_trashed.contains(&"fp-hotel-1".to_string()));
         assert!(!all_trashed.contains(&"fp-hotel-2".to_string()));
     }
@@ -3590,8 +3638,7 @@ async fn exact_dedup_requires_current_snapshot_and_preserves_surviving_alias() {
         );
     }
     // The current-thread runtime keeps the new worker queued until we yield.
-    let payload =
-        json!({"scan_id":new["scan_id"],"group_ids":[plain["group_id"]],"keep_asset_id":"b"});
+    let payload = json!({"scan_id":new["scan_id"],"apply_all_filtered":true,"tier":"t0","protection":"selectable"});
     engine
         .start_dedup_execute(serde_json::from_value(payload).unwrap())
         .await

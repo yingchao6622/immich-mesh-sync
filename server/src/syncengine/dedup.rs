@@ -6,8 +6,9 @@ use chrono::Utc;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    DedupAlbumRef, DedupAssetItem, DedupExecuteRequest, DedupGroup, DedupJobStatus, DedupScanQuery,
-    DedupScanResponse, DedupScanSummary, ExifStatus, GlobalStatus, MediaType, TimeFixApplyItem,
+    DedupAlbumFilter, DedupAlbumRef, DedupAssetItem, DedupExecuteRequest, DedupFilters, DedupGroup,
+    DedupJobStatus, DedupProtection, DedupRule, DedupScanQuery, DedupScanResponse,
+    DedupScanSummary, DedupTime, ExifStatus, GlobalStatus, MediaType, TimeFixApplyItem,
     TimeFixApplyRequest, TimeFixBulkApplyRequest, TimeFixBulkJobStatus, TimeFixScanQuery,
 };
 use crate::store::DedupAssetRow;
@@ -25,8 +26,7 @@ pub(super) enum Control {
 pub(crate) struct DedupScanCache {
     pub id: String,
     pub scanned_at: i64,
-    pub immich_raw_groups: usize,
-    pub immich_skipped_false_positive_groups: usize,
+    pub summary: DedupScanSummary,
     pub groups: Vec<DedupGroup>,
 }
 
@@ -98,14 +98,20 @@ fn compute_has_time_anomaly(
     false
 }
 
-fn build_dedup_group(
-    tier: &str,
-    match_reason: &str,
-    mut members: Vec<CandidateMeta>,
-) -> Option<DedupGroup> {
+fn build_dedup_group(rule: DedupRule, mut members: Vec<CandidateMeta>) -> Option<DedupGroup> {
     if members.len() < 2 {
         return None;
     }
+
+    let (tier, match_reason) = match rule {
+        DedupRule::Original => ("T0", "原始文件 SHA-1 一致"),
+        DedupRule::Payload => ("T1", "图像载荷一致，请核对元数据"),
+        DedupRule::ImmichName => ("T2", "Immich 重复组 + 完全同名候选"),
+        DedupRule::LibraryName => ("T2", "全库同名 + 近似大小候选（含视频）"),
+        DedupRule::Similar => ("T3", "AI 重复组 + 拍摄时间精确到秒 + 分辨率一致"),
+    };
+    let times = members.iter().map(|m| m.taken_at);
+    let time_span_seconds = times.clone().max()?.abs_diff(times.min()?);
 
     // Smart Keep Priority (Anti-Immich-Default):
     // 1. Belongs to >= 1 album (never lose organized albums!)
@@ -215,6 +221,8 @@ fn build_dedup_group(
         protected: false,
         group_id,
         tier: tier.to_string(),
+        rule,
+        time_span_seconds,
         match_reason: match_reason.to_string(),
         media_type,
         keep_asset_id: keep_id,
@@ -227,17 +235,21 @@ fn build_dedup_group(
 
 fn filter_dedup_groups<'a>(
     groups: &'a [DedupGroup],
-    tier: Option<&str>,
-    media_type: Option<&str>,
-    q: Option<&str>,
+    filters: &DedupFilters,
 ) -> Vec<&'a DedupGroup> {
-    let tier_norm = tier
+    let tier_norm = filters
+        .tier
+        .as_deref()
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty() && s != "ALL");
-    let media_norm = media_type
+    let media_norm = filters
+        .media_type
+        .as_deref()
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty() && s != "ALL");
-    let q_norm = q
+    let q_norm = filters
+        .q
+        .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
@@ -251,6 +263,34 @@ fn filter_dedup_groups<'a>(
             }
             if let Some(ref m) = media_norm
                 && g.media_type.as_str() != m
+            {
+                return false;
+            }
+            if filters.rule.is_some_and(|rule| rule != g.rule) {
+                return false;
+            }
+            if let Some(time) = &filters.time {
+                let matches = match time {
+                    DedupTime::Shift8h => g.time_span_seconds.abs_diff(8 * 3600) <= 60,
+                    DedupTime::Same => g.time_span_seconds == 0,
+                    DedupTime::Anomaly => g.items.iter().any(|m| m.has_time_anomaly),
+                };
+                if !matches {
+                    return false;
+                }
+            }
+            if let Some(albums) = &filters.albums {
+                let matches = match albums {
+                    DedupAlbumFilter::Migrate => !g.albums_to_migrate.is_empty(),
+                    DedupAlbumFilter::NoMigration => g.albums_to_migrate.is_empty(),
+                    DedupAlbumFilter::None => g.items.iter().all(|m| m.albums.is_empty()),
+                };
+                if !matches {
+                    return false;
+                }
+            }
+            if let Some(protection) = &filters.protection
+                && g.protected != matches!(protection, DedupProtection::Protected)
             {
                 return false;
             }
@@ -271,16 +311,13 @@ fn filter_dedup_groups<'a>(
         .collect()
 }
 
-fn summarize_dedup_cache(cache: &DedupScanCache, default_tz: i32) -> DedupScanSummary {
-    let mut summary = DedupScanSummary {
-        scanned_at: cache.scanned_at,
-        immich_raw_groups: cache.immich_raw_groups,
-        immich_skipped_false_positive_groups: cache.immich_skipped_false_positive_groups,
-        total_groups: cache.groups.len(),
-        default_tz_offset_seconds: default_tz,
-        ..Default::default()
-    };
-    for g in &cache.groups {
+fn summarize_dedup_groups(
+    groups: &[DedupGroup],
+    mut summary: DedupScanSummary,
+) -> DedupScanSummary {
+    summary.total_groups = groups.len();
+    for g in groups {
+        *summary.rule_counts.entry(g.rule).or_default() += 1;
         summary.total_trash_candidates += g.trash_asset_ids.len();
         summary.reclaimable_bytes += g.reclaimable_bytes;
         match g.tier.as_str() {
@@ -313,8 +350,6 @@ impl SyncEngine {
                 .map_err(|_| AppError::Internal("cache lock".into()))?
                 .take();
         }
-        let default_tz = self.config.default_tz_offset_seconds;
-
         let cache = if !refresh {
             self.dedup_cache
                 .read()
@@ -325,6 +360,7 @@ impl SyncEngine {
             None
         };
 
+        let cache_hit = cache.is_some();
         let cache = match cache {
             Some(c) => c,
             None => {
@@ -336,13 +372,9 @@ impl SyncEngine {
             }
         };
 
-        let summary = summarize_dedup_cache(&cache, default_tz);
-        let filtered = filter_dedup_groups(
-            &cache.groups,
-            query.tier.as_deref(),
-            query.media_type.as_deref(),
-            query.q.as_deref(),
-        );
+        let filtered = filter_dedup_groups(&cache.groups, &query.filters);
+        let protected_matched = filtered.iter().filter(|g| g.protected).count();
+        let matched_bytes = filtered.iter().map(|g| g.reclaimable_bytes).sum();
         let total_matched = filtered.len();
         let limit = query.limit.unwrap_or(30).clamp(1, 200);
         let offset = query.offset.unwrap_or(0);
@@ -355,15 +387,19 @@ impl SyncEngine {
 
         Ok(DedupScanResponse {
             scan_id: cache.id.clone(),
-            summary,
+            summary: cache.summary.clone(),
+            cache_hit,
+            matched_bytes,
+            protected_matched,
             total_matched,
             items,
         })
     }
 
     async fn compute_dedup_scan_cache(&self) -> AppResult<DedupScanCache> {
-        let default_tz = self.config.default_tz_offset_seconds;
+        let started = std::time::Instant::now();
         let now = Utc::now().timestamp();
+        let default_tz = self.config.default_tz_offset_seconds;
 
         let store = self.store.clone();
         let db_rows_fut = tokio::task::spawn_blocking(move || store.list_active_assets_for_dedup());
@@ -379,6 +415,7 @@ impl SyncEngine {
             .map_err(|e| AppError::Internal(format!("dedup sqlite join error: {e}")))??;
 
         let immich_raw_groups = immich_dups.len();
+        let indexed_assets = db_rows.len();
         let mut db_by_id: HashMap<String, DedupAssetRow> = HashMap::with_capacity(db_rows.len());
         for row in db_rows {
             db_by_id.insert(row.immich_asset_id.clone(), row);
@@ -477,8 +514,7 @@ impl SyncEngine {
         }
         for bucket in exact.into_values().filter(|b| b.len() > 1) {
             if let Some(g) = build_dedup_group(
-                "T0",
-                "原始文件 SHA-1 一致",
+                DedupRule::Original,
                 bucket.into_iter().map(&make_meta_from_db).collect(),
             ) {
                 claimed.extend(g.items.iter().map(|it| it.immich_asset_id.clone()));
@@ -507,8 +543,7 @@ impl SyncEngine {
                 continue;
             }
             let members: Vec<CandidateMeta> = bucket.into_iter().map(&make_meta_from_db).collect();
-            if let Some(g) = build_dedup_group("T1", "图像载荷一致，请核对元数据", members)
-            {
+            if let Some(g) = build_dedup_group(DedupRule::Payload, members) {
                 for it in &g.items {
                     claimed.insert(it.immich_asset_id.clone());
                 }
@@ -545,8 +580,7 @@ impl SyncEngine {
 
             for ((_, _), bucket) in by_name {
                 if bucket.len() >= 2 {
-                    if let Some(g) = build_dedup_group("T2", "Immich 重复组 + 完全同名候选", bucket)
-                    {
+                    if let Some(g) = build_dedup_group(DedupRule::ImmichName, bucket) {
                         for it in &g.items {
                             claimed.insert(it.immich_asset_id.clone());
                         }
@@ -575,8 +609,7 @@ impl SyncEngine {
             }
             for ((_, _, _, _), bucket) in by_sec_res {
                 if bucket.len() >= 2
-                    && let Some(g) =
-                        build_dedup_group("T3", "AI 重复组 + 拍摄时间精确到秒 + 分辨率一致", bucket)
+                    && let Some(g) = build_dedup_group(DedupRule::Similar, bucket)
                 {
                     for it in &g.items {
                         claimed.insert(it.immich_asset_id.clone());
@@ -624,9 +657,7 @@ impl SyncEngine {
                     if cluster.len() >= 2 {
                         let members: Vec<CandidateMeta> =
                             cluster.iter().map(|r| make_meta_from_db(r)).collect();
-                        if let Some(g) =
-                            build_dedup_group("T2", "全库同名 + 近似大小候选（含视频）", members)
-                        {
+                        if let Some(g) = build_dedup_group(DedupRule::LibraryName, members) {
                             for it in &g.items {
                                 claimed.insert(it.immich_asset_id.clone());
                             }
@@ -640,9 +671,7 @@ impl SyncEngine {
             if cluster.len() >= 2 {
                 let members: Vec<CandidateMeta> =
                     cluster.iter().map(|r| make_meta_from_db(r)).collect();
-                if let Some(g) =
-                    build_dedup_group("T2", "全库同名 + 近似大小候选（含视频）", members)
-                {
+                if let Some(g) = build_dedup_group(DedupRule::LibraryName, members) {
                     for it in &g.items {
                         claimed.insert(it.immich_asset_id.clone());
                     }
@@ -662,13 +691,6 @@ impl SyncEngine {
                 .then_with(|| a.group_id.cmp(&b.group_id))
         });
 
-        self.record_info(format!(
-            "安全去重巡检完成：Immich 原始 {} 组（安全拦截疑似误判 {} 组），待复核候选 {} 组",
-            immich_raw_groups,
-            skipped_ai_groups,
-            groups.len()
-        ));
-
         for g in &mut groups {
             g.protected = g.items.iter().any(|i| {
                 db_by_id
@@ -676,11 +698,28 @@ impl SyncEngine {
                     .is_some_and(|r| r.live_photo_video_id.is_some())
             });
         }
+        let scanned_at = Utc::now().timestamp();
+        let scan_ms = started.elapsed().as_millis() as u64;
+        let summary = summarize_dedup_groups(
+            &groups,
+            DedupScanSummary {
+                scanned_at,
+                indexed_assets,
+                scan_ms,
+                immich_raw_groups,
+                immich_skipped_false_positive_groups: skipped_ai_groups,
+                default_tz_offset_seconds: default_tz,
+                ..Default::default()
+            },
+        );
+        self.record_info(format!(
+            "去重扫描完成 indexed={indexed_assets} immich={immich_raw_groups} skipped={skipped_ai_groups} groups={} t0={} t1={} t2={} t3={} elapsed_ms={scan_ms}",
+            groups.len(), summary.t0_groups, summary.t1_groups, summary.t2_groups, summary.t3_groups
+        ));
         Ok(DedupScanCache {
             id: super::operation_id("scan"),
-            scanned_at: now,
-            immich_raw_groups,
-            immich_skipped_false_positive_groups: skipped_ai_groups,
+            scanned_at,
+            summary,
             groups,
         })
     }
@@ -755,18 +794,16 @@ impl SyncEngine {
         {
             return Err(AppError::Conflict("去重预览已过期，请重新扫描".into()));
         }
+        let id_set: HashSet<&str> = req.group_ids.iter().map(String::as_str).collect();
         let mut selected_groups: Vec<DedupGroup> = if req.apply_all_filtered {
-            filter_dedup_groups(
-                &cache.groups,
-                req.tier.as_deref(),
-                req.media_type.as_deref(),
-                req.q.as_deref(),
-            )
-            .into_iter()
-            .cloned()
-            .collect()
+            if !id_set.is_empty() {
+                return Err(AppError::BadRequest("请分别提交筛选范围或已选分组".into()));
+            }
+            filter_dedup_groups(&cache.groups, &req.filters)
+                .into_iter()
+                .cloned()
+                .collect()
         } else {
-            let id_set: HashSet<&str> = req.group_ids.iter().map(String::as_str).collect();
             cache
                 .groups
                 .iter()
@@ -785,31 +822,44 @@ impl SyncEngine {
         if selected_groups.iter().any(|g| g.protected) {
             return Err(AppError::Conflict("实况照片需保留，已阻止清理".into()));
         }
-        if selected_groups.iter().any(|g| g.tier != "T0")
-            && (req.apply_all_filtered || selected_groups.len() != 1)
+        if req.apply_all_filtered
+            && (selected_groups.iter().any(|g| g.tier != "T0")
+                || !req.reviewed_keeps.is_empty()
+                || req.keep_asset_id.is_some())
         {
-            return Err(AppError::BadRequest(
-                "仅 T0 可批量清理，其他候选请逐组复核".into(),
-            ));
+            return Err(AppError::BadRequest("仅 T0 可按筛选批量清理".into()));
         }
-        if let Some(id) = req.keep_asset_id {
-            if selected_groups.len() != 1
-                || !selected_groups[0]
-                    .items
-                    .iter()
-                    .any(|m| m.immich_asset_id == id)
-            {
+        if (req.keep_asset_id.is_some()
+            && (selected_groups.len() != 1 || !req.reviewed_keeps.is_empty()))
+            || req
+                .reviewed_keeps
+                .keys()
+                .any(|id| !id_set.contains(id.as_str()))
+        {
+            return Err(AppError::BadRequest("保留方案与所选分组不一致".into()));
+        }
+        let multiple = selected_groups.len() > 1;
+        for g in &mut selected_groups {
+            let Some(id) = req
+                .reviewed_keeps
+                .get(&g.group_id)
+                .or(req.keep_asset_id.as_ref())
+            else {
+                if multiple && g.tier != "T0" {
+                    return Err(AppError::BadRequest("请逐组确认非 T0 候选的保留项".into()));
+                }
+                continue;
+            };
+            let Some(keep) = g.items.iter().find(|m| &m.immich_asset_id == id) else {
                 return Err(AppError::BadRequest("保留项不在当前组".into()));
-            }
-            let g = &mut selected_groups[0];
-            g.keep_asset_id = id.clone();
+            };
+            g.keep_asset_id.clone_from(id);
             g.trash_asset_ids = g
                 .items
                 .iter()
-                .filter(|m| m.immich_asset_id != id)
+                .filter(|m| &m.immich_asset_id != id)
                 .map(|m| m.immich_asset_id.clone())
                 .collect();
-            let keep = g.items.iter().find(|m| m.immich_asset_id == id).unwrap();
             g.albums_to_migrate = g
                 .items
                 .iter()
