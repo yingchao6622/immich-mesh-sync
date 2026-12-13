@@ -115,6 +115,14 @@ cp .env.example .env
   docker compose up -d --build
   ```
 
+**测试 PR 镜像** — 同仓库 PR 在打开、重新打开或更新提交时构建双架构镜像，发布到独立的 `pr-编号` 标签。来自 Fork 和 Dependabot 的 PR 仅验证构建。以 PR #1 为例，在测试环境的 `.env` 中添加以下配置，随后执行方式 A 的命令。
+
+```dotenv
+COORDINATOR_IMAGE=ghcr.io/yingchao6622/immich-mesh-sync:pr-1
+```
+
+移除该配置并再次执行方式 A 即可切回默认的 `latest` 镜像。测试前请单独备份数据，切回镜像不会回滚数据库。
+
 > **Linux / RK ARM 设备提示**：
 > - 若 Immich 与本服务在同一台宿主机（如 RK3588 / RK3568），`IMMICH_BASE_URL` 请填 `http://host.docker.internal:2283` 或宿主机局域网 IP（不要填 `127.0.0.1`）。
 > - 使用方式 B 在 2GB～4GB 内存的 ARM 板卡本机编译时，建议在 `.env` 中设置 `CARGO_BUILD_JOBS=2` 避免编译 OOM。
