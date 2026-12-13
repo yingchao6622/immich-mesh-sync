@@ -614,6 +614,9 @@ pub struct TimeFixScanQuery {
     pub category: Option<String>,
     /// Minimum absolute delta in seconds for `filename_mismatch` (default: 3600)
     pub min_delta_secs: Option<i64>,
+    /// Direction filter for `filename_mismatch`: `earlier` (default: filename earlier than DB time,
+    /// suspicious DB date, or exact ±default_tz shift) or `all` (include filename newer than DB time).
+    pub direction: Option<String>,
     pub album: Option<String>,
     pub media_type: Option<String>,
     pub rule: Option<String>,

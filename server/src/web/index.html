@@ -501,6 +501,10 @@
             <option value="31536000">偏差 &ge; 1 年</option>
             <option value="60">偏差 &ge; 1 分钟</option>
           </select>
+          <select id="tfDirection" class="select" title="默认仅提示文件名更早（搬家/导入丢时间）或 ±8h 时区偏移，避免把裁剪/二次导出的新文件名覆盖真实早期拍摄时间">
+            <option value="earlier" selected>仅文件名更早 / 8h偏移</option>
+            <option value="all">全部方向（含文件名更晚）</option>
+          </select>
           <select id="tfRuleFilter" class="select" title="按文件名识别规则过滤">
             <option value="">全部规则</option>
           </select>
@@ -1522,6 +1526,7 @@
       const params = new URLSearchParams();
       params.set("category", tfCategory);
       params.set("min_delta_secs", $("tfMinDelta").value || "3600");
+      params.set("direction", $("tfDirection").value || "earlier");
       params.set("limit", String(TF_PAGE_SIZE));
       params.set("offset", String(tfPageOffset));
       const alb = $("tfAlbumFilter").value;
@@ -1625,7 +1630,7 @@
       });
     });
 
-    ["tfMinDelta", "tfRuleFilter", "tfAlbumFilter", "tfMediaFilter", "tfDateFrom", "tfDateTo"].forEach((id) => {
+    ["tfMinDelta", "tfDirection", "tfRuleFilter", "tfAlbumFilter", "tfMediaFilter", "tfDateFrom", "tfDateTo"].forEach((id) => {
       $(id).addEventListener("change", () => loadTimeFixScan(true));
     });
     $("tfSearchInput").addEventListener("input", () => {

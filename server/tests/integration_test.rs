@@ -2703,6 +2703,9 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
         ("tf-wx-orig-ok", "mmexport1751329829000.jpg", MediaType::Image, None, ExifStatus::Ok, 1_629_000_000, Some(28800)),
         // Bootstrapped video with +8h shift (stored as Ok by Immich, detected dynamically by scan)
         ("tf-vid-8h", "VID_20240501_120000.mp4", MediaType::Video, None, ExifStatus::Ok, vid_real_ts + 28800, Some(0)),
+        // Edited/trimmed video exported later (2025-07-18 filename, earlier 2025-06-26 real recording time):
+        // MUST NOT be flagged by default (direction=earlier), only shown if user picks direction=all
+        ("tf-vid-edited-ok", "VID_20250718_004501.mp4", MediaType::Video, None, ExifStatus::Ok, 1_750_929_104, Some(0)),
     ] {
         engine
             .store
@@ -2728,7 +2731,8 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
             .unwrap();
     }
 
-    // 1. Scan filename mismatches — Pixel UTC, bare IDs, QQ hex/Image_ IDs, Tokyo +09:00, and WeChat original photo must NOT false-positive
+    // 1. Scan filename mismatches — Pixel UTC, bare IDs, QQ hex/Image_ IDs, Tokyo +09:00, WeChat original photo,
+    // and edited video with newer export filename must NOT false-positive by default
     let (st, scan_val) = send_json(
         &app,
         "GET",
@@ -2738,13 +2742,27 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let scan: coordinator::models::TimeFixScanResponse = serde_json::from_value(scan_val).unwrap();
-    assert_eq!(scan.summary.total_active, 9, "companion live video should be excluded from list");
+    assert_eq!(scan.summary.total_active, 10, "companion live video should be excluded from list");
     assert_eq!(scan.summary.filename_mismatch, 3);
     assert_eq!(scan.summary.video_tz_shifted, 1);
     assert_eq!(scan.summary.anomaly_union, 3);
     assert_eq!(scan.summary.missing_exif, 1);
     assert_eq!(scan.items.len(), 3);
     assert_eq!(scan.rule_counts.len(), 3);
+    assert!(!scan.items.iter().any(|i| i.immich_asset_id == "tf-vid-edited-ok"));
+
+    // Opt-in direction=all includes the edited video with newer filename
+    let (st, all_dir_val) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/time-fix/scan?category=filename_mismatch&min_delta_secs=3600&direction=all",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let all_dir_scan: coordinator::models::TimeFixScanResponse = serde_json::from_value(all_dir_val).unwrap();
+    assert_eq!(all_dir_scan.summary.filename_mismatch, 4);
+    assert!(all_dir_scan.items.iter().any(|i| i.immich_asset_id == "tf-vid-edited-ok"));
 
     // Filter by rule query param
     let (st, rule_val) = send_json(

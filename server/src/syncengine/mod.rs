@@ -1473,6 +1473,11 @@ impl SyncEngine {
                 .trim()
                 .to_ascii_lowercase();
             let min_delta = query.min_delta_secs.unwrap_or(3600).max(0);
+            let include_later = query
+                .direction
+                .as_deref()
+                .map(|s| s.trim().eq_ignore_ascii_case("all"))
+                .unwrap_or(false);
             let album_filter = query
                 .album
                 .as_deref()
@@ -1528,21 +1533,35 @@ impl SyncEngine {
                 );
                 // Chat/app save-time filenames (e.g. WeChat mmexport / 微信图片 / QQ图片) record when
                 // the image was saved, not originally captured. If the asset already has a plausible
-                // earlier shooting timestamp, do NOT flag it or suggest overwriting it with the save date.
+                // earlier shooting timestamp, do NOT suggest overwriting it with the save date.
                 let fn_match = raw_fn_match.filter(|m| {
                     !(m.is_export_time && !is_suspicious && m.timestamp > row.canonical_taken_at)
                 });
                 let delta_seconds = fn_match.map(|m| m.timestamp - row.canonical_taken_at);
+                let is_exact_tz_shift = default_tz != 0
+                    && delta_seconds
+                        .map(|d| (d.abs() - i64::from(default_tz.abs())).abs() <= 300)
+                        .unwrap_or(false);
+                // By default (`direction = earlier`), only flag when:
+                // 1) filename is earlier than DB time (`d <= -min_delta`, typical copy/import mtime loss),
+                // 2) DB time is suspicious (<1990 or future), or
+                // 3) delta is an exact ±default_tz timezone shift (e.g. ±8h).
+                // This avoids false-flagging edited/trimmed/re-exported videos (`VID_<export_date>.mp4`)
+                // whose embedded recording timestamp is legitimately earlier than the export filename.
                 let is_fn_mismatch = delta_seconds
-                    .map(|d| d.abs() >= min_delta)
+                    .map(|d| {
+                        if include_later {
+                            d.abs() >= min_delta
+                        } else {
+                            d <= -min_delta
+                                || (is_suspicious && d.abs() >= min_delta)
+                                || (is_exact_tz_shift && d.abs() >= min_delta)
+                        }
+                    })
                     .unwrap_or(false);
                 let is_missing_exif = row.exif_status == ExifStatus::MissingExif;
                 let is_video_tz = row.exif_status == ExifStatus::VideoTzShifted
-                    || (row.media_type == MediaType::Video
-                        && default_tz != 0
-                        && delta_seconds
-                            .map(|d| (d.abs() - i64::from(default_tz.abs())).abs() <= 300)
-                            .unwrap_or(false));
+                    || (row.media_type == MediaType::Video && is_exact_tz_shift);
 
                 if is_fn_mismatch {
                     summary.filename_mismatch += 1;
