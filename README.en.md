@@ -115,6 +115,14 @@ cp .env.example .env
   docker compose up -d --build
   ```
 
+**Testing a PR image** — Opening, reopening or updating a same-repository PR publishes a multi-architecture image tagged `pr-<number>`. Fork and Dependabot PRs run build checks only. For PR #1, add this line to your test deployment’s `.env` and run the commands in Option A.
+
+```dotenv
+COORDINATOR_IMAGE=ghcr.io/yingchao6622/immich-mesh-sync:pr-1
+```
+
+Remove this override and repeat Option A to return to `latest`. Back up your data before testing. Changing images does not roll back database changes.
+
 > **Linux / Rockchip ARM tips**:
 > - When Immich runs on the same Linux/ARM host (e.g., RK3588 / RK3568), set `IMMICH_BASE_URL` to `http://host.docker.internal:2283` or your host LAN IP instead of `127.0.0.1`.
 > - When building locally (Option B) on 2–4 GB RAM ARM boards, set `CARGO_BUILD_JOBS=2` in `.env` to avoid OOM during compilation.
