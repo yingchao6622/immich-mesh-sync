@@ -14,8 +14,16 @@ use crate::store::DedupAssetRow;
 
 use super::SyncEngine;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Control {
+    Run,
+    Pause,
+    Cancel,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DedupScanCache {
+    pub id: String,
     pub scanned_at: i64,
     pub immich_raw_groups: usize,
     pub immich_skipped_false_positive_groups: usize,
@@ -91,7 +99,6 @@ fn compute_has_time_anomaly(
 }
 
 fn build_dedup_group(
-    group_id: String,
     tier: &str,
     match_reason: &str,
     mut members: Vec<CandidateMeta>,
@@ -197,7 +204,15 @@ fn build_dedup_group(
         })
         .collect();
 
+    use sha1::{Digest, Sha1};
+    let mut ids: Vec<_> = items.iter().map(|m| m.immich_asset_id.as_str()).collect();
+    ids.sort_unstable();
+    if ids.windows(2).any(|w| w[0] == w[1]) {
+        return None;
+    }
+    let group_id = format!("{tier}-{}", hex::encode(Sha1::digest(ids.join("\0"))));
     Some(DedupGroup {
+        protected: false,
         group_id,
         tier: tier.to_string(),
         match_reason: match_reason.to_string(),
@@ -210,12 +225,12 @@ fn build_dedup_group(
     })
 }
 
-fn filter_dedup_groups(
-    groups: &[DedupGroup],
+fn filter_dedup_groups<'a>(
+    groups: &'a [DedupGroup],
     tier: Option<&str>,
     media_type: Option<&str>,
     q: Option<&str>,
-) -> Vec<DedupGroup> {
+) -> Vec<&'a DedupGroup> {
     let tier_norm = tier
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty() && s != "ALL");
@@ -253,7 +268,6 @@ fn filter_dedup_groups(
             }
             true
         })
-        .cloned()
         .collect()
 }
 
@@ -270,6 +284,7 @@ fn summarize_dedup_cache(cache: &DedupScanCache, default_tz: i32) -> DedupScanSu
         summary.total_trash_candidates += g.trash_asset_ids.len();
         summary.reclaimable_bytes += g.reclaimable_bytes;
         match g.tier.as_str() {
+            "T0" => summary.t0_groups += 1,
             "T1" => summary.t1_groups += 1,
             "T2" => summary.t2_groups += 1,
             "T3" => summary.t3_groups += 1,
@@ -287,11 +302,25 @@ impl SyncEngine {
         &self,
         query: DedupScanQuery,
     ) -> AppResult<DedupScanResponse> {
+        let _lock = self
+            .maintenance_lock
+            .try_lock()
+            .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
         let refresh = query.refresh.unwrap_or(false);
+        if refresh {
+            self.dedup_cache
+                .write()
+                .map_err(|_| AppError::Internal("cache lock".into()))?
+                .take();
+        }
         let default_tz = self.config.default_tz_offset_seconds;
 
         let cache = if !refresh {
-            self.dedup_cache.read().ok().and_then(|g| g.clone())
+            self.dedup_cache
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|c| Utc::now().timestamp() - c.scanned_at <= 900)
         } else {
             None
         };
@@ -299,7 +328,7 @@ impl SyncEngine {
         let cache = match cache {
             Some(c) => c,
             None => {
-                let fresh = self.compute_dedup_scan_cache().await?;
+                let fresh = Arc::new(self.compute_dedup_scan_cache().await?);
                 if let Ok(mut guard) = self.dedup_cache.write() {
                     *guard = Some(fresh.clone());
                 }
@@ -317,9 +346,15 @@ impl SyncEngine {
         let total_matched = filtered.len();
         let limit = query.limit.unwrap_or(30).clamp(1, 200);
         let offset = query.offset.unwrap_or(0);
-        let items = filtered.into_iter().skip(offset).take(limit).collect();
+        let items = filtered
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect();
 
         Ok(DedupScanResponse {
+            scan_id: cache.id.clone(),
             summary,
             total_matched,
             items,
@@ -339,7 +374,7 @@ impl SyncEngine {
         );
 
         let immich_dups = immich_dups?;
-        let album_map = album_map.unwrap_or_default();
+        let album_map = album_map?;
         let db_rows = db_rows_res
             .map_err(|e| AppError::Internal(format!("dedup sqlite join error: {e}")))??;
 
@@ -431,14 +466,33 @@ impl SyncEngine {
 
         let mut claimed: HashSet<String> = HashSet::new();
         let mut groups: Vec<DedupGroup> = Vec::new();
-        let mut group_seq = 1usize;
+        let mut exact = HashMap::new();
+        for row in db_by_id.values() {
+            if row.raw_sha1.len() == 40 && row.raw_sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
+                exact
+                    .entry((row.media_type, &row.raw_sha1))
+                    .or_insert_with(Vec::new)
+                    .push(row);
+            }
+        }
+        for bucket in exact.into_values().filter(|b| b.len() > 1) {
+            if let Some(g) = build_dedup_group(
+                "T0",
+                "原始文件 SHA-1 一致",
+                bucket.into_iter().map(&make_meta_from_db).collect(),
+            ) {
+                claimed.extend(g.items.iter().map(|it| it.immich_asset_id.clone()));
+                groups.push(g);
+            }
+        }
 
         // ------------------------------------------------------------------
-        // Tier 1 (T1): Exact pixel payload SHA-1 match (0% false positive)
+        // Tier 1 (T1): Matching payload SHA-1 requires manual metadata review
         // ------------------------------------------------------------------
         let mut by_payload: HashMap<(MediaType, String), Vec<&DedupAssetRow>> = HashMap::new();
         for row in db_by_id.values() {
-            if let Some(ref psha) = row.payload_sha1
+            if !claimed.contains(&row.immich_asset_id)
+                && let Some(ref psha) = row.payload_sha1
                 && !psha.is_empty()
                 && !psha.starts_with("SKIP:")
             {
@@ -453,17 +507,12 @@ impl SyncEngine {
                 continue;
             }
             let members: Vec<CandidateMeta> = bucket.into_iter().map(&make_meta_from_db).collect();
-            if let Some(g) = build_dedup_group(
-                format!("t1-{group_seq}"),
-                "T1",
-                "纯像素 SHA-1 完全一致（零误判）",
-                members,
-            ) {
+            if let Some(g) = build_dedup_group("T1", "图像载荷一致，请核对元数据", members)
+            {
                 for it in &g.items {
                     claimed.insert(it.immich_asset_id.clone());
                 }
                 groups.push(g);
-                group_seq += 1;
             }
         }
 
@@ -496,17 +545,12 @@ impl SyncEngine {
 
             for ((_, _), bucket) in by_name {
                 if bucket.len() >= 2 {
-                    if let Some(g) = build_dedup_group(
-                        format!("t2-{group_seq}"),
-                        "T2",
-                        "Immich 重复组 + 完全同名真副本",
-                        bucket,
-                    ) {
+                    if let Some(g) = build_dedup_group("T2", "Immich 重复组 + 完全同名候选", bucket)
+                    {
                         for it in &g.items {
                             claimed.insert(it.immich_asset_id.clone());
                         }
                         groups.push(g);
-                        group_seq += 1;
                         produced_in_group = true;
                     }
                 } else {
@@ -531,18 +575,13 @@ impl SyncEngine {
             }
             for ((_, _, _, _), bucket) in by_sec_res {
                 if bucket.len() >= 2
-                    && let Some(g) = build_dedup_group(
-                        format!("t3-{group_seq}"),
-                        "T3",
-                        "AI 重复组 + 拍摄时间精确到秒 + 分辨率一致",
-                        bucket,
-                    )
+                    && let Some(g) =
+                        build_dedup_group("T3", "AI 重复组 + 拍摄时间精确到秒 + 分辨率一致", bucket)
                 {
                     for it in &g.items {
                         claimed.insert(it.immich_asset_id.clone());
                     }
                     groups.push(g);
-                    group_seq += 1;
                     produced_in_group = true;
                 }
             }
@@ -585,17 +624,13 @@ impl SyncEngine {
                     if cluster.len() >= 2 {
                         let members: Vec<CandidateMeta> =
                             cluster.iter().map(|r| make_meta_from_db(r)).collect();
-                        if let Some(g) = build_dedup_group(
-                            format!("t2-{group_seq}"),
-                            "T2",
-                            "全库同名 + 同体积真副本（含视频）",
-                            members,
-                        ) {
+                        if let Some(g) =
+                            build_dedup_group("T2", "全库同名 + 近似大小候选（含视频）", members)
+                        {
                             for it in &g.items {
                                 claimed.insert(it.immich_asset_id.clone());
                             }
                             groups.push(g);
-                            group_seq += 1;
                         }
                     }
                     cluster.clear();
@@ -605,20 +640,19 @@ impl SyncEngine {
             if cluster.len() >= 2 {
                 let members: Vec<CandidateMeta> =
                     cluster.iter().map(|r| make_meta_from_db(r)).collect();
-                if let Some(g) = build_dedup_group(
-                    format!("t2-{group_seq}"),
-                    "T2",
-                    "全库同名 + 同体积真副本（含视频）",
-                    members,
-                ) {
+                if let Some(g) =
+                    build_dedup_group("T2", "全库同名 + 近似大小候选（含视频）", members)
+                {
                     for it in &g.items {
                         claimed.insert(it.immich_asset_id.clone());
                     }
                     groups.push(g);
-                    group_seq += 1;
                 }
             }
         }
+
+        let ignored = self.store.ignored_dedup_groups()?;
+        groups.retain(|g| !ignored.contains(&g.group_id));
 
         // Sort largest reclaimable space first so huge duplicate videos show up right at the top!
         groups.sort_by(|a, b| {
@@ -629,18 +663,62 @@ impl SyncEngine {
         });
 
         self.record_info(format!(
-            "安全去重巡检完成：Immich 原始 {} 组（安全拦截疑似误判 {} 组），确认安全真重复 {} 组",
+            "安全去重巡检完成：Immich 原始 {} 组（安全拦截疑似误判 {} 组），待复核候选 {} 组",
             immich_raw_groups,
             skipped_ai_groups,
             groups.len()
         ));
 
+        for g in &mut groups {
+            g.protected = g.items.iter().any(|i| {
+                db_by_id
+                    .get(&i.immich_asset_id)
+                    .is_some_and(|r| r.live_photo_video_id.is_some())
+            });
+        }
         Ok(DedupScanCache {
+            id: super::operation_id("scan"),
             scanned_at: now,
             immich_raw_groups,
             immich_skipped_false_positive_groups: skipped_ai_groups,
             groups,
         })
+    }
+
+    pub fn ignore_dedup_group(&self, scan_id: Option<&str>, id: &str, ignored: bool) -> AppResult<()> {
+        let _guard = self.maintenance_lock.try_lock()
+            .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
+        let mut cache = self.dedup_cache.write()
+            .map_err(|_| AppError::Internal("cache lock".into()))?;
+        if ignored && !cache.as_ref().is_some_and(|c| {
+            Some(c.id.as_str()) == scan_id && Utc::now().timestamp() - c.scanned_at <= 900
+                && c.groups.iter().any(|g| g.group_id == id)
+        }) {
+            return Err(AppError::Conflict("分组已变化，请重新扫描".into()));
+        }
+        self.store.set_dedup_ignored(id, ignored)?;
+        cache.take();
+        Ok(())
+    }
+
+    pub fn control_dedup(&self, scan_id: &str, action: &str) -> AppResult<DedupJobStatus> {
+        let mut status = self
+            .dedup_job_status
+            .write()
+            .map_err(|_| AppError::Internal("job lock".into()))?;
+        if !status.running || status.cancelled || status.scan_id.as_deref() != Some(scan_id) {
+            return Err(AppError::Conflict("去重任务已改变或结束".into()));
+        }
+        let command = match action {
+            "pause" => Control::Pause,
+            "resume" => Control::Run,
+            "cancel" => Control::Cancel,
+            _ => return Err(AppError::BadRequest("无效的去重操作".into())),
+        };
+        status.cancelled = command == Control::Cancel;
+        status.paused = command == Control::Pause;
+        self.dedup_control.send_replace(command);
+        Ok(status.clone())
     }
 
     pub fn dedup_job_status(&self) -> DedupJobStatus {
@@ -658,18 +736,11 @@ impl SyncEngine {
         self: &Arc<Self>,
         req: DedupExecuteRequest,
     ) -> AppResult<DedupJobStatus> {
-        {
-            let guard = self
-                .dedup_job_status
-                .read()
-                .map_err(|_| AppError::Internal("dedup status lock poisoned".to_string()))?;
-            if guard.running {
-                return Err(AppError::BadRequest(
-                    "已有去重清理任务正在后台运行，请等待完成".to_string(),
-                ));
-            }
-        }
-
+        let lock = self
+            .maintenance_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
         let cache = self
             .dedup_cache
             .read()
@@ -679,13 +750,21 @@ impl SyncEngine {
                 AppError::BadRequest("请先执行一次「扫描重复项」预览，再提交清理".to_string())
             })?;
 
-        let selected_groups: Vec<DedupGroup> = if req.apply_all_filtered {
+        if req.scan_id.as_ref() != Some(&cache.id)
+            || Utc::now().timestamp() - cache.scanned_at > 900
+        {
+            return Err(AppError::Conflict("去重预览已过期，请重新扫描".into()));
+        }
+        let mut selected_groups: Vec<DedupGroup> = if req.apply_all_filtered {
             filter_dedup_groups(
                 &cache.groups,
                 req.tier.as_deref(),
                 req.media_type.as_deref(),
                 req.q.as_deref(),
             )
+            .into_iter()
+            .cloned()
+            .collect()
         } else {
             let id_set: HashSet<&str> = req.group_ids.iter().map(String::as_str).collect();
             cache
@@ -700,19 +779,70 @@ impl SyncEngine {
             return Err(AppError::BadRequest("没有可执行的重复分组".to_string()));
         }
 
+        if !req.apply_all_filtered && selected_groups.len() != req.group_ids.len() {
+            return Err(AppError::Conflict("包含未知或重复分组".into()));
+        }
+        if selected_groups.iter().any(|g| g.protected) {
+            return Err(AppError::Conflict("实况照片需保留，已阻止清理".into()));
+        }
+        if selected_groups.iter().any(|g| g.tier != "T0")
+            && (req.apply_all_filtered || selected_groups.len() != 1)
+        {
+            return Err(AppError::BadRequest(
+                "仅 T0 可批量清理，其他候选请逐组复核".into(),
+            ));
+        }
+        if let Some(id) = req.keep_asset_id {
+            if selected_groups.len() != 1
+                || !selected_groups[0]
+                    .items
+                    .iter()
+                    .any(|m| m.immich_asset_id == id)
+            {
+                return Err(AppError::BadRequest("保留项不在当前组".into()));
+            }
+            let g = &mut selected_groups[0];
+            g.keep_asset_id = id.clone();
+            g.trash_asset_ids = g
+                .items
+                .iter()
+                .filter(|m| m.immich_asset_id != id)
+                .map(|m| m.immich_asset_id.clone())
+                .collect();
+            let keep = g.items.iter().find(|m| m.immich_asset_id == id).unwrap();
+            g.albums_to_migrate = g
+                .items
+                .iter()
+                .flat_map(|m| &m.albums)
+                .filter(|a| !keep.albums.iter().any(|k| k.id == a.id))
+                .cloned()
+                .collect();
+        }
+        if !req.migrate_albums
+            && selected_groups
+                .iter()
+                .any(|g| !g.albums_to_migrate.is_empty())
+        {
+            return Err(AppError::Conflict("当前分组需要迁移相册".into()));
+        }
         let total_groups = selected_groups.len();
         let total_trash_assets: usize = selected_groups
             .iter()
             .map(|g| g.trash_asset_ids.len())
             .sum();
 
+        self.dedup_control.send_replace(Control::Run);
         let initial_status = DedupJobStatus {
+            scan_id: Some(cache.id.clone()),
+            paused: false,
+            cancelled: false,
             running: true,
             total_groups,
             processed_groups: 0,
             total_trash_assets,
             trashed_count: 0,
             albums_migrated_count: 0,
+            migration_failed_count: 0,
             failed_count: 0,
             last_error: None,
             finished_at: None,
@@ -722,140 +852,149 @@ impl SyncEngine {
         }
 
         let engine = Arc::clone(self);
-        let migrate_albums = req.migrate_albums;
-
+        let scan = cache.id.clone();
+        self.dedup_cache
+            .write()
+            .map_err(|_| AppError::Internal("cache lock".into()))?
+            .take();
         tokio::spawn(async move {
-            engine.record_info(format!(
-                "安全去重任务启动：{} 组，预计移入回收站 {} 项（自动迁移相册={}）",
-                total_groups, total_trash_assets, migrate_albums
-            ));
-
-            let mut migrated_albums = 0usize;
-            let mut failed_count = 0usize;
-            let mut last_error: Option<String> = None;
-
-            // Phase 1: Batch album migration grouped by album_id (500 IDs per PUT)
-            if migrate_albums {
-                let mut by_album: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                for g in &selected_groups {
-                    for alb in &g.albums_to_migrate {
-                        let list = by_album.entry(alb.id.clone()).or_default();
-                        if !list.contains(&g.keep_asset_id) {
-                            list.push(g.keep_asset_id.clone());
-                        }
-                    }
-                }
-                for (album_id, keep_ids) in by_album {
-                    match engine.immich.add_assets_to_album(&album_id, &keep_ids).await {
-                        Ok(()) => {
-                            migrated_albums += keep_ids.len();
-                            if let Ok(mut st) = engine.dedup_job_status.write() {
-                                st.albums_migrated_count = migrated_albums;
-                            }
-                        }
-                        Err(e) => {
-                            let msg = format!("迁移相册 {album_id} 失败: {e}");
-                            engine.record_warn(&msg);
-                            failed_count += keep_ids.len();
-                            last_error = Some(msg);
-                        }
-                    }
-                }
-            }
-
-            // Phase 2: Chunked soft-delete (500 IDs per DELETE /api/assets, force: false)
-            let mut trashed_ids_ok: Vec<String> = Vec::with_capacity(total_trash_assets);
-            let mut done_group_ids: HashSet<String> = HashSet::with_capacity(total_groups);
-            let mut batch_ids: Vec<String> = Vec::with_capacity(500);
-            let mut batch_groups: Vec<String> = Vec::new();
-
-            let flush_batch = |batch_ids: &mut Vec<String>,
-                               batch_groups: &mut Vec<String>|
-             -> (Vec<String>, Vec<String>) {
-                (
-                    std::mem::take(batch_ids),
-                    std::mem::take(batch_groups),
-                )
-            };
-
-            for g in &selected_groups {
-                if !batch_ids.is_empty() && batch_ids.len() + g.trash_asset_ids.len() > 500 {
-                    let (ids_to_trash, grp_ids) = flush_batch(&mut batch_ids, &mut batch_groups);
-                    match engine.immich.trash_assets(&ids_to_trash).await {
-                        Ok(()) => {
-                            trashed_ids_ok.extend(ids_to_trash);
-                            done_group_ids.extend(grp_ids);
-                        }
-                        Err(e) => {
-                            let msg = format!("批量移入回收站失败: {e}");
-                            engine.record_warn(&msg);
-                            failed_count += ids_to_trash.len();
-                            last_error = Some(msg);
-                        }
-                    }
-                    if let Ok(mut st) = engine.dedup_job_status.write() {
-                        st.trashed_count = trashed_ids_ok.len();
-                        st.processed_groups = done_group_ids.len();
-                        st.failed_count = failed_count;
-                        st.last_error = last_error.clone();
-                    }
-                }
-                batch_ids.extend(g.trash_asset_ids.iter().cloned());
-                batch_groups.push(g.group_id.clone());
-            }
-
-            if !batch_ids.is_empty() {
-                let (ids_to_trash, grp_ids) = flush_batch(&mut batch_ids, &mut batch_groups);
-                match engine.immich.trash_assets(&ids_to_trash).await {
-                    Ok(()) => {
-                        trashed_ids_ok.extend(ids_to_trash);
-                        done_group_ids.extend(grp_ids);
-                    }
-                    Err(e) => {
-                        let msg = format!("批量移入回收站失败: {e}");
-                        engine.record_warn(&msg);
-                        failed_count += ids_to_trash.len();
-                        last_error = Some(msg);
-                    }
-                }
-            }
-
-            // Phase 3: Update local Coordinator SQLite and prune cache
-            if !trashed_ids_ok.is_empty() {
-                let store = engine.store.clone();
-                let ids_for_db = trashed_ids_ok.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    store.set_global_status_batch(&ids_for_db, GlobalStatus::DeletedPermanent)
-                })
-                .await;
-            }
-
-            if !done_group_ids.is_empty()
-                && let Ok(mut guard) = engine.dedup_cache.write()
-                && let Some(ref mut c) = *guard
-            {
-                c.groups.retain(|g| !done_group_ids.contains(&g.group_id));
-            }
-
-            let finished = Utc::now().timestamp();
+            let _lock = lock;
+            let worker = engine.clone();
+            let result =
+                tokio::spawn(async move { worker.run_dedup(&scan, selected_groups).await }).await;
             if let Ok(mut st) = engine.dedup_job_status.write() {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => st.last_error = Some(e.to_string()),
+                    Err(e) => st.last_error = Some(e.to_string()),
+                }
                 st.running = false;
-                st.processed_groups = done_group_ids.len();
-                st.trashed_count = trashed_ids_ok.len();
-                st.albums_migrated_count = migrated_albums;
-                st.failed_count = failed_count;
-                st.last_error = last_error;
-                st.finished_at = Some(finished);
+                st.paused = false;
+                st.finished_at = Some(Utc::now().timestamp());
+                engine.record_info(format!(
+                    "去重结束：移入回收站 {}，失败 {}，{}",
+                    st.trashed_count,
+                    st.failed_count,
+                    st.last_error.as_deref().unwrap_or("无错误")
+                ));
             }
-            engine.record_info(format!(
-                "安全去重任务完成：已移入 Immich 回收站 {} 项（迁移相册 {} 次，失败 {} 项）",
-                trashed_ids_ok.len(),
-                migrated_albums,
-                failed_count
-            ));
         });
 
         Ok(initial_status)
+    }
+
+    async fn run_dedup(&self, scan: &str, groups: Vec<DedupGroup>) -> AppResult<()> {
+        let mut control = self.dedup_control.subscribe();
+        let mut albums = self.immich.fetch_full_asset_albums_map().await?;
+        for g in groups {
+            if *control.borrow() == Control::Pause {
+                let resumed = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+                    control.wait_for(|c| *c != Control::Pause).await.map(|c| *c)
+                })
+                .await;
+                match resumed {
+                    Ok(Ok(Control::Cancel)) => break,
+                    Ok(Ok(_)) => {}
+                    _ => {
+                        return Err(AppError::Conflict(
+                            "暂停超时，已停止剩余清理，请重新扫描".into(),
+                        ));
+                    }
+                }
+                albums = self.immich.fetch_full_asset_albums_map().await?;
+            }
+            if *control.borrow() == Control::Cancel {
+                break;
+            }
+            let record_id = self.store.begin_dedup(scan, &g)?;
+            let mut migration_error = false;
+            let mut migrated = 0;
+            let mut trashed = 0;
+            let result: AppResult<()> = async {
+                // Recheck the keep item, every target and the album snapshot before any write.
+                let mut raw = None;
+                for item in &g.items {
+                    let id = &item.immich_asset_id;
+                    let asset = self
+                        .immich
+                        .get_asset_info(id)
+                        .await?
+                        .ok_or_else(|| AppError::Conflict(format!("资产 {id} 不存在")))?;
+                    let current: HashSet<_> = albums
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .map(|a| &a.id)
+                        .collect();
+                    if asset.id != *id
+                        || asset.global_status != GlobalStatus::Active
+                        || asset.live_photo_video_id.is_some()
+                        || current != item.albums.iter().map(|a| &a.id).collect()
+                    {
+                        return Err(AppError::Conflict(format!(
+                            "资产 {id} 或相册已变化，请重新扫描"
+                        )));
+                    }
+                    if g.tier == "T0" {
+                        if asset.raw_sha1.len() != 40
+                            || self
+                                .store
+                                .get_asset(id)?
+                                .is_none_or(|current| current.raw_sha1 != asset.raw_sha1)
+                            || raw.as_ref().is_some_and(|r| r != &asset.raw_sha1)
+                        {
+                            return Err(AppError::Conflict("原始哈希不匹配".into()));
+                        }
+                        raw = Some(asset.raw_sha1);
+                    }
+                }
+                let mut seen = HashSet::new();
+                for album in &g.albums_to_migrate {
+                    if !seen.insert(&album.id) {
+                        continue;
+                    }
+                    migration_error = true;
+                    self.immich
+                        .add_assets_to_album(&album.id, std::slice::from_ref(&g.keep_asset_id))
+                        .await?;
+                    migration_error = false;
+                    migrated += 1;
+                }
+                for chunk in g.trash_asset_ids.chunks(500) {
+                    self.immich.trash_assets(chunk).await?;
+                    trashed += chunk.len();
+                    let store = self.store.clone();
+                    let ids = chunk.to_vec();
+                    tokio::task::spawn_blocking(move || {
+                        store.set_global_status_batch(&ids, GlobalStatus::Trashed)
+                    })
+                    .await
+                    .map_err(|e| AppError::Internal(e.to_string()))?
+                    .map_err(|e| AppError::Internal(format!("回收站已更新，SQLite 需对账: {e}")))?;
+                }
+                Ok(())
+            }
+            .await;
+            self.store
+                .finish_dedup(record_id, result.is_ok(), trashed)?;
+            let mut st = self
+                .dedup_job_status
+                .write()
+                .map_err(|_| AppError::Internal("job lock".into()))?;
+            st.processed_groups += 1;
+            st.trashed_count += trashed;
+            st.albums_migrated_count += migrated;
+            st.migration_failed_count += usize::from(migration_error);
+            if let Err(e) = result {
+                st.failed_count += g.trash_asset_ids.len() - trashed;
+                st.last_error = Some(e.to_string());
+                self.record_warn(e.to_string());
+                if matches!(e, AppError::Internal(_) | AppError::Database(_)) {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn time_fix_bulk_status(&self) -> TimeFixBulkJobStatus {
@@ -871,18 +1010,11 @@ impl SyncEngine {
         self: &Arc<Self>,
         req: TimeFixBulkApplyRequest,
     ) -> AppResult<TimeFixBulkJobStatus> {
-        {
-            let guard = self
-                .time_fix_bulk_status
-                .read()
-                .map_err(|_| AppError::Internal("time-fix bulk status lock poisoned".to_string()))?;
-            if guard.running {
-                return Err(AppError::BadRequest(
-                    "已有批量时间修复任务正在后台运行，请等待完成".to_string(),
-                ));
-            }
-        }
-
+        let lock = self
+            .maintenance_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
         let scan_query = TimeFixScanQuery {
             category: req.category.clone(),
             min_delta_secs: req.min_delta_secs,
@@ -921,9 +1053,10 @@ impl SyncEngine {
         }
 
         let total_items = apply_items.len();
+        let batch_id = super::operation_id("tf");
         let initial = TimeFixBulkJobStatus {
             running: true,
-            batch_id: None,
+            batch_id: Some(batch_id.clone()),
             total_items,
             processed_items: 0,
             updated_count: 0,
@@ -948,21 +1081,21 @@ impl SyncEngine {
             let mut failed_total = 0usize;
             let mut processed_total = 0usize;
             let mut last_error: Option<String> = None;
-            let mut first_batch_id: Option<String> = None;
+            let _lock = lock;
 
             // Process in chunks of 100 so progress updates smoothly and memory stays tiny
             for chunk in apply_items.chunks(100) {
                 match engine
-                    .apply_time_fixes(TimeFixApplyRequest {
-                        items: chunk.to_vec(),
-                        batch_note: Some(batch_note.clone()),
-                    })
+                    .apply_time_chunk(
+                        TimeFixApplyRequest {
+                            items: chunk.to_vec(),
+                            batch_note: Some(batch_note.clone()),
+                        },
+                        batch_id.clone(),
+                    )
                     .await
                 {
                     Ok(res) => {
-                        if first_batch_id.is_none() {
-                            first_batch_id = Some(res.batch_id);
-                        }
                         updated_total += res.updated_count;
                         companion_total += res.companion_updated_count;
                         failed_total += res.failed_count;
@@ -977,7 +1110,6 @@ impl SyncEngine {
                 }
                 processed_total += chunk.len();
                 if let Ok(mut st) = engine.time_fix_bulk_status.write() {
-                    st.batch_id = first_batch_id.clone();
                     st.processed_items = processed_total;
                     st.updated_count = updated_total;
                     st.companion_updated_count = companion_total;

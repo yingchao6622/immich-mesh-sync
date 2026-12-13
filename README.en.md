@@ -12,6 +12,13 @@
 
 Cross-platform (**Android / HarmonyOS 5·6·7 / iOS**) full-mirror photo & video sync system designed for **100k+ media assets**, built on top of an existing **Immich** server.
 
+## Upgrade notes
+
+- Set a distinct `ADMIN_TOKEN` for the dashboard. If blank, `SYNC_TOKEN` retains admin access. After separation, phones use only `SYNC_TOKEN`. Bootstrap the library from the dashboard.
+- Back up the coordinator and Immich media separately. Upgrade the server and clients and refresh previews. Older clients can still transfer media. They cannot propagate deletions without reporting a complete scan.
+- Only T0 groups with matching original SHA-1 values allow batch cleanup. Review other groups individually. Album migration failure blocks cleanup of that group. Recovery depends on Immich trash settings.
+- [Verification scope and remaining work](docs/implementation-status.md) · [Protocol](docs/protocol.md)
+
 ## Table of Contents
 
 - [Key Features](#key-features)
@@ -34,7 +41,7 @@ Cross-platform (**Android / HarmonyOS 5·6·7 / iOS**) full-mirror photo & video
 
 - **Immich as the Single Source of Truth**: Reuses your existing Immich deployment for original media storage, SHA-1 deduplication, thumbnails, transcoding, search, and Web UI review.
 - **Lightweight Coordinator (`server/`, Rust + Axum + SQLite WAL)**: Companion server-side brain running alongside Immich:
-  - Tracks global asset lifecycle (`ACTIVE`, `ARCHIVED_RETENTION`, `DELETED_PERMANENT`) and per-device mappings (`(device_id, local_id) <-> immich_asset_id`).
+  - Tracks global asset lifecycle (`ACTIVE`, `ARCHIVED_RETENTION`, `TRASHED`, `DELETED_PERMANENT`) and per-device mappings (`(device_id, local_id) <-> immich_asset_id`).
   - Supports Gzip-compressed manifests up to 64 MB and completes **100k-asset manifest diffs in under 1 second**.
   - **Non-Destructive Retention + Deletion Circuit Breaker**: Local deletions on a phone never hard-delete originals; assets are archived into a dedicated Immich retention album (default `本地已删-待复核`). Exceeding the safety threshold (`> 50` items or `> 5%`, or an empty manifest) forces explicit user confirmation. Unarchiving in Immich Web UI automatically restores assets back to `ACTIVE`.
   - **Immich Version Auto-Adaptation**: Automatically detects server version — fully tested against Immich v1 / v2 / v3.4+.
@@ -118,6 +125,7 @@ Requires latest stable Rust (`edition = "2024"`, recommended Rust `1.89+`):
 
 ```bash
 export SYNC_TOKEN="replace-with-strong-secret"
+export ADMIN_TOKEN="replace-with-different-strong-secret"
 export IMMICH_BASE_URL="http://127.0.0.1:2283"
 export IMMICH_API_KEY="your-immich-api-key"
 
@@ -127,7 +135,7 @@ cargo run --release
 
 ### 4. Web Admin Dashboard & bootstrapping existing Immich library
 
-Open **`http://<HOST_IP>:8090/`** in your browser and sign in with your `SYNC_TOKEN` to access the embedded **Web Admin Dashboard** (zero extra containers):
+Open **`http://<HOST_IP>:8090/`** in your browser and sign in with `ADMIN_TOKEN` (or `SYNC_TOKEN` if unset) to access the embedded **Web Admin Dashboard** (zero extra containers):
 - Inspect Immich connectivity/version, active/retention/pruned asset counters, metadata-stripped image payload dedup index coverage, and connected devices;
 - One-click **Bootstrap Immich** (automatically prunes merged/deleted ghost records) and **Build Image Payload Dedup Index** (`payload_sha1`) with live progress bar;
   - The indexer lets you pick **1 worker (low-load, default, NAS-friendly) / 2 (balanced) / 4 (fast)** and can be **stopped** anytime: in-flight files finish, written index entries are kept, and the next run resumes incrementally;
@@ -142,7 +150,7 @@ curl http://127.0.0.1:8090/api/v1/health \
 
 # Import existing Immich library (timeline + archive) and prune vanished ghost assets
 curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
-  -H "Authorization: Bearer $SYNC_TOKEN"
+  -H "Authorization: Bearer ${ADMIN_TOKEN:-$SYNC_TOKEN}"
 ```
 
 > **Deduplication guide for existing phones** (if you previously used Immich's official mobile backup across devices or have EXIF-stripped copies on an older Android phone):
@@ -168,7 +176,8 @@ curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `SYNC_TOKEN` | Yes | — | Bearer token required for all `/api/v1/*` endpoints |
+| `SYNC_TOKEN` | Yes | — | Mobile sync token |
+| `ADMIN_TOKEN` | No | Falls back to `SYNC_TOKEN` | Separate token for administration. Must differ from the sync token when set. |
 | `IMMICH_BASE_URL` | Yes | — | Base URL of your Immich server (`http://host.docker.internal:2283` on same Docker host) |
 | `IMMICH_API_KEY` | Yes | — | Immich API key with asset, album, and timeline permissions |
 | `BIND_ADDR` | No | `0.0.0.0:8090` | Listen address for the coordinator server |

@@ -46,6 +46,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      - name: Check embedded dashboard JavaScript
+        run: |
+          sed -n '/^  <script>$/,/^  <\/script>$/p' server/src/web/index.html | sed '1d;$d' | node --check
+
       - name: Run cargo clippy (0 warnings enforced)
         working-directory: server
         run: cargo clippy --locked --all-targets -- -D warnings

@@ -2,7 +2,15 @@ package com.immichmeshsync.android
 
 import android.content.Context
 import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
 import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 enum class ThemeMode(val label: String) {
     SYSTEM("跟随系统"),
@@ -39,6 +47,45 @@ data class SyncSettings(
 class SettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("immich_mesh_sync", Context.MODE_PRIVATE)
 
+    private val alias = "mesh.sync.v1"
+
+    private fun secretKey(): SecretKey {
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey(alias, null) as? SecretKey)?.let { return it }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        generator.init(
+            KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build()
+        )
+        return generator.generateKey()
+    }
+
+    private fun encrypt(token: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+        check(cipher.iv.size == 12)
+        return Base64.encodeToString(cipher.iv + cipher.doFinal(token.toByteArray()), Base64.NO_WRAP)
+    }
+
+    private fun loadToken(): String {
+        val encoded = prefs.getString("encrypted_token", null)
+        if (encoded == null) {
+            val old = prefs.getString("sync_token", null) ?: return ""
+            runCatching {
+                prefs.edit().putString("encrypted_token", encrypt(old)).remove("sync_token").commit()
+            }
+            return old
+        }
+        return runCatching {
+            val bytes = Base64.decode(encoded, Base64.NO_WRAP)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, bytes, 0, 12))
+            String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8)
+        }.getOrDefault("")
+    }
+
     fun load(): SyncSettings {
         val deviceId = prefs.getString("device_id", null) ?: run {
             val id = "android-${UUID.randomUUID().toString().take(8)}"
@@ -50,7 +97,7 @@ class SettingsStore(context: Context) {
 
         return SyncSettings(
             serverUrl = prefs.getString("server_url", "http://192.168.1.100:8090")!!,
-            syncToken = prefs.getString("sync_token", "")!!,
+            syncToken = loadToken(),
             deviceId = deviceId,
             deviceName = prefs.getString("device_name", Build.MODEL) ?: "Android",
             hashConcurrency = prefs.getInt("hash_concurrency", 6).coerceIn(2, 12),
@@ -69,10 +116,13 @@ class SettingsStore(context: Context) {
         )
     }
 
-    fun save(s: SyncSettings) {
+    fun save(s: SyncSettings): Boolean {
+        val token = s.syncToken.trim()
+        val encrypted = if (token.isEmpty()) null else runCatching { encrypt(token) }.getOrNull() ?: return false
         prefs.edit()
             .putString("server_url", s.serverUrl.trim())
-            .putString("sync_token", s.syncToken.trim())
+            .putString("encrypted_token", encrypted)
+            .remove("sync_token")
             .putString("device_id", s.deviceId)
             .putString("device_name", s.deviceName.trim())
             .putInt("hash_concurrency", s.hashConcurrency.coerceIn(2, 12))
@@ -89,5 +139,6 @@ class SettingsStore(context: Context) {
             .putBoolean("dynamic_color", s.dynamicColor)
             .putString("theme_mode", s.themeMode.name)
             .apply()
+        return true
     }
 }

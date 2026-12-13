@@ -15,6 +15,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::error::{AppError, AppResult};
 use crate::exifnorm::{inject_jpeg_exif_lossless, inject_png_exif_lossless};
+use crate::immich::bounded_body;
 use crate::models::{
     AckCleanedRequest, AckPulledRequest, AdminOverviewResponse, AutoBootstrapStatus,
     CheckHashesRequest, ConfirmDeletesRequest, DeleteDeviceResponse, ExifStatus, HealthResponse,
@@ -81,6 +82,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/admin/time-fix/history", get(handle_time_fix_history))
         .route("/api/v1/admin/time-fix/undo", post(handle_time_fix_undo))
+        .route("/api/v1/admin/dedup/ignored", get(handle_ignored_groups).post(handle_set_ignored))
+        .route("/api/v1/admin/dedup/control", post(handle_dedup_control))
+        .route("/api/v1/admin/dedup/history", get(handle_dedup_history))
         .route("/api/v1/admin/dedup/scan", get(handle_dedup_scan))
         .route("/api/v1/admin/dedup/execute", post(handle_dedup_execute))
         .route("/api/v1/admin/dedup/job-status", get(handle_dedup_job_status))
@@ -159,15 +163,30 @@ async fn bearer_auth_middleware(
     req: Request,
     next: Next,
 ) -> Result<Response, AppError> {
-    let expected = format!("Bearer {}", state.engine.config.sync_token);
+    let cfg = &state.engine.config;
+    let path = req.uri().path();
     let provided = req
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-
-    let authorized = provided
-        .map(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()))
-        .unwrap_or(false);
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    let admin = constant_time_eq(
+        provided.as_bytes(),
+        cfg.admin_token
+            .as_ref()
+            .unwrap_or(&cfg.sync_token)
+            .as_bytes(),
+    );
+    let sync = constant_time_eq(provided.as_bytes(), cfg.sync_token.as_bytes());
+    let authorized = if path.starts_with("/api/v1/admin/") {
+        admin
+    } else {
+        sync || (admin
+            && (path == "/api/v1/health"
+                || path.starts_with("/api/v1/sync/thumbnail/")
+                || path.starts_with("/api/v1/sync/download/")))
+    };
     if !authorized {
         tracing::warn!(
             "unauthorized API request rejected: {} {}",
@@ -281,43 +300,32 @@ async fn handle_admin_retention_trash(
 }
 
 async fn handle_admin_backup(State(state): State<AppState>) -> AppResult<Response> {
-    static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
-    let seq = BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    use futures_util::StreamExt;
+    use tokio_util::io::ReaderStream;
+
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let filename = format!("coordinator-backup-{stamp}.db");
-    let tmp_path = state
-        .engine
-        .config
-        .temp_dir()
-        .join(format!("backup-{stamp}-{}-{seq}.db", std::process::id()));
+    let dir = state.engine.config.temp_dir();
     let store = state.engine.store.clone();
-    let dest_for_task = tmp_path.clone();
-
-    let backup_res =
-        tokio::task::spawn_blocking(move || store.backup_to_file(&dest_for_task)).await;
-    match backup_res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(e);
-        }
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(AppError::Internal(format!("backup join error: {e}")));
-        }
-    }
-
-    let bytes = tokio::fs::read(&tmp_path).await;
-    let _ = tokio::fs::remove_file(&tmp_path).await;
-    let bytes = bytes.map_err(|e| AppError::Internal(format!("failed to read backup file: {e}")))?;
-
-    tracing::info!(
-        "admin downloaded SQLite online backup: {} ({} bytes)",
-        filename,
-        bytes.len()
-    );
-
-    let mut resp = Response::new(Body::from(bytes));
+    let snapshot = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        std::fs::create_dir_all(&dir)?;
+        let snapshot = tempfile::Builder::new().prefix("backup-").tempfile_in(dir)?;
+        store.backup_to_file(snapshot.path())?;
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("backup join error: {e}")))??;
+    let (file, path) = snapshot.into_parts();
+    let size = file.metadata()?.len();
+    // The stream owns the private TempPath until EOF or client disconnect.
+    let stream = ReaderStream::with_capacity(tokio::fs::File::from_std(file), 128 * 1024)
+        .map(move |chunk| {
+            let _keep_alive = &path;
+            chunk
+        });
+    tracing::info!("prepared SQLite backup: {filename} ({size} bytes)");
+    let mut resp = Response::new(Body::from_stream(stream));
+    resp.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -349,10 +357,19 @@ async fn handle_time_fix_apply(
     Ok(Json(res))
 }
 
+#[derive(Deserialize)]
+struct HistoryPage {
+    offset: Option<usize>,
+}
+
 async fn handle_time_fix_history(
     State(state): State<AppState>,
+    Query(page): Query<HistoryPage>,
 ) -> AppResult<Json<crate::models::TimeFixHistoryResponse>> {
-    let res = state.engine.list_time_fix_history(30).await?;
+    let res = state
+        .engine
+        .list_time_fix_history(30, page.offset.unwrap_or_default())
+        .await?;
     Ok(Json(res))
 }
 
@@ -378,12 +395,65 @@ async fn handle_time_fix_job_status(
     Ok(Json(state.engine.time_fix_bulk_status()))
 }
 
+#[derive(Deserialize)]
+struct DedupHistoryPage {
+    before: Option<i64>,
+}
+
+async fn handle_dedup_history(
+    State(state): State<AppState>,
+    Query(query): Query<DedupHistoryPage>,
+) -> AppResult<Json<Vec<serde_json::Value>>> {
+    let store = state.engine.store.clone();
+    let rows =
+        tokio::task::spawn_blocking(move || store.dedup_history(query.before.unwrap_or(i64::MAX)))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(Json(rows))
+}
+
 async fn handle_dedup_scan(
     State(state): State<AppState>,
     Query(query): Query<crate::models::DedupScanQuery>,
 ) -> AppResult<Json<crate::models::DedupScanResponse>> {
     let res = state.engine.scan_dedup_candidates(query).await?;
     Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct IgnoreGroup {
+    scan_id: Option<String>,
+    group_id: String,
+    ignored: bool,
+}
+
+async fn handle_set_ignored(
+    State(state): State<AppState>,
+    Json(req): Json<IgnoreGroup>,
+) -> AppResult<StatusCode> {
+    state.engine.ignore_dedup_group(req.scan_id.as_deref(), &req.group_id, req.ignored)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn handle_ignored_groups(
+    State(state): State<AppState>,
+) -> AppResult<Json<std::collections::HashSet<String>>> {
+    Ok(Json(state.engine.store.ignored_dedup_groups()?))
+}
+
+#[derive(Deserialize)]
+struct DedupControl {
+    scan_id: String,
+    action: String,
+}
+
+async fn handle_dedup_control(
+    State(state): State<AppState>,
+    Json(body): Json<DedupControl>,
+) -> AppResult<Json<crate::models::DedupJobStatus>> {
+    Ok(Json(
+        state.engine.control_dedup(&body.scan_id, &body.action)?,
+    ))
 }
 
 async fn handle_dedup_execute(
@@ -494,6 +564,7 @@ async fn handle_upload(
     let mut raw_sha1 = String::new();
     let mut album_name: Option<String> = None;
     let mut temp_file_guard: Option<tempfile::NamedTempFile> = None;
+    let mut quicktime = false;
     let mut live_video_guard: Option<tempfile::NamedTempFile> = None;
 
     while let Some(mut field) = multipart
@@ -584,6 +655,7 @@ async fn handle_upload(
                 temp_file_guard = Some(named);
             }
             "live_photo_video" => {
+                quicktime = field.content_type() == Some("video/quicktime");
                 let named = tempfile::NamedTempFile::new_in(&temp_dir)?;
                 let mut async_file = tokio::fs::File::from_std(named.reopen()?);
                 let mut lv_total: usize = 0;
@@ -601,9 +673,10 @@ async fn handle_upload(
                     async_file.write_all(&chunk).await?;
                 }
                 async_file.flush().await?;
-                if lv_total > 0 {
-                    live_video_guard = Some(named);
+                if lv_total == 0 || live_video_guard.is_some() {
+                    return Err(AppError::BadRequest("伴生视频为空或重复".into()));
                 }
+                live_video_guard = Some(named);
             }
             _ => {}
         }
@@ -641,7 +714,7 @@ async fn handle_upload(
             raw_sha1,
             album_name,
             temp_file.path(),
-            live_video_guard.as_ref().map(|f| f.path()),
+            live_video_guard.as_ref().map(|f| (f.path(), quicktime)),
         )
         .await?;
 
@@ -699,21 +772,14 @@ async fn handle_download(
             )
                 .into_response());
         }
-        let bytes = upstream
-            .bytes()
-            .await
-            .map_err(|e| AppError::Immich(format!("read upstream bytes failed: {e}")))?;
-        if bytes.len() > 80 * 1024 * 1024 {
-            return Err(AppError::BadRequest(
-                "file exceeds 80 MB HEIC transcode limit".to_string(),
-            ));
-        }
+        let _slot = state.engine.media_slot().await?;
+        let bytes = bounded_body(upstream, 80 * 1024 * 1024).await?;
         let default_tz = state.engine.config.default_tz_offset_seconds;
         let (taken_at, tz_offset) = asset_meta
             .as_ref()
             .map(|m| (m.canonical_taken_at, m.tz_offset_seconds.unwrap_or(default_tz)))
             .unwrap_or((0, default_tz));
-        let jpg_bytes = state
+        let (jpg_bytes, patched) = state
             .engine
             .transcode_heic_to_jpg_fullres(&bytes, query.patch_exif, taken_at, tz_offset)
             .await?;
@@ -722,8 +788,10 @@ async fn handle_download(
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
         resp.headers_mut()
             .insert("x-heic-transcoded", HeaderValue::from_static("true"));
-        resp.headers_mut()
-            .insert("x-exif-patched", HeaderValue::from_static("true"));
+        resp.headers_mut().insert(
+            "x-exif-patched",
+            HeaderValue::from_static(if patched { "true" } else { "false" }),
+        );
         return Ok(resp);
     }
 
@@ -743,10 +811,8 @@ async fn handle_download(
             && (is_jpeg || is_png)
             && meta.file_size <= 50 * 1024 * 1024
         {
-            let bytes = upstream
-                .bytes()
-                .await
-                .map_err(|e| AppError::Immich(format!("read upstream bytes failed: {e}")))?;
+            let _slot = state.engine.media_slot().await?;
+            let bytes = bounded_body(upstream, 50 * 1024 * 1024).await?;
             let tz_offset = meta
                 .tz_offset_seconds
                 .unwrap_or(state.engine.config.default_tz_offset_seconds);
@@ -789,19 +855,12 @@ async fn handle_live_video(
     Path(video_asset_id): Path<String>,
 ) -> AppResult<Response> {
     let upstream = state.engine.immich.download_original(&video_asset_id).await?;
-    let bytes = upstream
-        .bytes()
-        .await
-        .map_err(|e| AppError::Immich(format!("read live video bytes failed: {e}")))?;
+    let _slot = state.engine.media_slot().await?;
+    let bytes = bounded_body(upstream, 64 * 1024 * 1024).await?;
     if bytes.is_empty() {
         return Err(AppError::Immich(format!(
             "live video {video_asset_id} returned empty body"
         )));
-    }
-    if bytes.len() > 64 * 1024 * 1024 {
-        return Err(AppError::BadRequest(
-            "live video exceeds 64 MB limit".to_string(),
-        ));
     }
 
     let raw_vec = bytes.to_vec();

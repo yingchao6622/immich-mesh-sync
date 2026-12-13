@@ -89,12 +89,14 @@ struct ManifestItemDto: Codable {
 }
 
 struct ManifestRequest: Codable {
+    let scanComplete: Bool
     let deviceId: String
     let availableStorageBytes: Int64
     let items: [ManifestItemDto]
 
     enum CodingKeys: String, CodingKey {
         case deviceId = "device_id"
+        case scanComplete = "scan_complete"
         case availableStorageBytes = "available_storage_bytes"
         case items
     }
@@ -167,6 +169,7 @@ struct PullSummaryDto: Codable {
 }
 
 struct ManifestResponse: Codable {
+    let manifestId: String?
     let needHashLocalIds: [String]
     let deletedCandidates: [DeletedCandidateDto]
     let requiresDeleteConfirm: Bool
@@ -176,6 +179,7 @@ struct ManifestResponse: Codable {
     let restoredFromRetentionCount: Int
 
     enum CodingKeys: String, CodingKey {
+        case manifestId = "manifest_id"
         case needHashLocalIds = "need_hash_local_ids"
         case deletedCandidates = "deleted_candidates"
         case requiresDeleteConfirm = "requires_delete_confirm"
@@ -187,11 +191,13 @@ struct ManifestResponse: Codable {
 }
 
 struct ConfirmDeletesRequest: Codable {
+    let manifestId: String
     let deviceId: String
     let localIds: [String]
 
     enum CodingKeys: String, CodingKey {
         case deviceId = "device_id"
+        case manifestId = "manifest_id"
         case localIds = "local_ids"
     }
 }
@@ -239,12 +245,14 @@ struct CheckHashesResponse: Codable {
 }
 
 struct UploadResponse: Codable {
+    let livePhotoVideoId: String?
     let immichAssetId: String
     let rawSha1: String
     let canonicalTakenAt: Int64
     let duplicate: Bool
 
     enum CodingKeys: String, CodingKey {
+        case livePhotoVideoId = "live_photo_video_id"
         case immichAssetId = "immich_asset_id"
         case rawSha1 = "raw_sha1"
         case canonicalTakenAt = "canonical_taken_at"
@@ -253,6 +261,7 @@ struct UploadResponse: Codable {
 }
 
 struct PullAssetItemDto: Codable, Identifiable, Hashable {
+    let livePhotoVideoId: String?
     let immichAssetId: String
     let rawSha1: String
     let mediaType: String
@@ -267,6 +276,7 @@ struct PullAssetItemDto: Codable, Identifiable, Hashable {
     var id: String { immichAssetId }
 
     enum CodingKeys: String, CodingKey {
+        case livePhotoVideoId = "live_photo_video_id"
         case immichAssetId = "immich_asset_id"
         case rawSha1 = "raw_sha1"
         case mediaType = "media_type"

@@ -626,7 +626,7 @@ fn crc32_ieee(slices: &[&[u8]]) -> u32 {
 ///   metadata chunks, hashing image chunks (`IHDR`, `PLTE`, `IDAT`, `IEND`, etc.).
 ///
 /// Two copies of the same photo where one had EXIF stripped or losslessly repaired produce
-/// the exact same payload SHA-1 with cryptographic zero-false-positive precision.
+/// the same payload SHA-1. Metadata and companion resources can still differ.
 pub fn compute_image_payload_sha1(bytes: &[u8]) -> Option<String> {
     if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
         return compute_jpeg_payload_sha1(bytes);
@@ -671,6 +671,9 @@ fn compute_jpeg_payload_sha1(bytes: &[u8]) -> Option<String> {
 
         // EOI (End of Image)
         if marker == 0xD9 {
+            if pos != bytes.len() {
+                return None;
+            }
             hasher.update([0xFF, 0xD9]);
             hashed_any = true;
             break;
@@ -681,16 +684,12 @@ fn compute_jpeg_payload_sha1(bytes: &[u8]) -> Option<String> {
         }
         // SOS (Start of Scan): hash SOS header + entire entropy-coded scan stream to end
         if marker == 0xDA {
-            // Trim trailing garbage after final EOI if present
-            let mut end = bytes.len();
-            while end >= pos + 2 && !(bytes[end - 2] == 0xFF && bytes[end - 1] == 0xD9) {
-                end -= 1;
-            }
-            if end < pos + 2 {
-                end = bytes.len();
+            // A trailer may contain a Motion Photo video. Never match only the still.
+            if !bytes[pos..].ends_with(&[0xFF, 0xD9]) {
+                return None;
             }
             hasher.update([0xFF, 0xDA]);
-            hasher.update(&bytes[pos..end]);
+            hasher.update(&bytes[pos..]);
             hashed_any = true;
             break;
         }
@@ -771,6 +770,14 @@ fn compute_png_payload_sha1(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn motion_trailer_is_not_a_still_payload_match() {
+        let mut still = vec![0xff, 0xd8, 0xff, 0xda, 0, 2, 3, 0xff, 0xd9];
+        assert!(super::compute_image_payload_sha1(&still).is_some());
+        still.extend_from_slice(b"ftypisom");
+        assert!(super::compute_image_payload_sha1(&still).is_none());
+    }
 
     #[test]
     fn test_filename_timestamp_parsing() {

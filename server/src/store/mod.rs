@@ -36,6 +36,11 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA_SQL)?;
         Self::ensure_migrations(&conn)?;
+        // The coordinator owns this database. Never replay an interrupted remote delete.
+        conn.execute(
+            "UPDATE dedup_history SET state='needs_review' WHERE state='running'",
+            [],
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -224,7 +229,40 @@ impl Store {
         self.upsert_assets_batch_inner(assets, true, Some(sync_ts))
     }
 
-    fn upsert_assets_batch_inner(
+    // A missing search result is not proof that Immich permanently deleted a file.
+    // Stop before issuing an unbounded number of individual remote checks.
+    pub(crate) fn missing_before_import(
+        &self,
+        records: &[AssetRecord],
+        cutoff: i64,
+    ) -> AppResult<Vec<String>> {
+        let incoming: std::collections::HashSet<_> =
+            records.iter().map(|r| r.immich_asset_id.as_str()).collect();
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT immich_asset_id FROM assets WHERE updated_at < ?1
+             AND global_status IN ('ACTIVE','ARCHIVED_RETENTION')",
+        )?;
+        let mut missing = Vec::new();
+        let mut rows = stmt.query([cutoff])?;
+        while let Some(row) = rows.next()? {
+            let id = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            if !incoming.contains(id) {
+                missing.push(id.to_owned());
+                if missing.len() > 50 {
+                    return Err(AppError::Conflict(
+                        "远端清单缺失超过 50 项，已停止对账".into(),
+                    ));
+                }
+            }
+        }
+        Ok(missing)
+    }
+
+    pub(crate) fn upsert_assets_batch_inner(
         &self,
         assets: &[AssetRecord],
         overwrite_album: bool,
@@ -238,6 +276,8 @@ impl Store {
         {
             let album_update_expr = if overwrite_album {
                 "excluded.album_name"
+            } else if prune_before_ts.is_some() {
+                "COALESCE(assets.album_name, excluded.album_name)"
             } else {
                 "COALESCE(excluded.album_name, assets.album_name)"
             };
@@ -305,11 +345,19 @@ impl Store {
         }
 
         let pruned = if let Some(cutoff_ts) = prune_before_ts {
+            let (missing, total): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*) FILTER (WHERE updated_at < ?1), COUNT(*) FROM assets WHERE global_status IN ('ACTIVE','ARCHIVED_RETENTION')",
+                params![cutoff_ts], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if missing > 50 || (missing > 1 && missing * 20 > total) {
+                return Err(AppError::Conflict(format!(
+                    "远端清单缺失 {missing}/{total} 项，已回滚对账，请核对图库权限及清单完整性"
+                )));
+            }
             tx.execute(
                 r#"
                 UPDATE assets
                 SET global_status = 'DELETED_PERMANENT', updated_at = ?1
-                WHERE updated_at < ?1 AND global_status != 'DELETED_PERMANENT'
+                WHERE updated_at < ?1 AND global_status IN ('ACTIVE','ARCHIVED_RETENTION')
                 "#,
                 params![cutoff_ts],
             )?
@@ -363,10 +411,15 @@ impl Store {
         let row = conn
             .query_row(
                 r#"
+                SELECT * FROM (
                 SELECT a.immich_asset_id, a.global_status
                 FROM hash_aliases h
                 JOIN assets a ON a.immich_asset_id = h.immich_asset_id
                 WHERE h.sha1 = ?1
+                UNION
+                SELECT immich_asset_id, global_status FROM assets WHERE raw_sha1 = ?1 AND ?1 != ''
+                ) ORDER BY CASE global_status WHEN 'ACTIVE' THEN 0 WHEN 'ARCHIVED_RETENTION' THEN 1 ELSE 2 END, immich_asset_id
+                LIMIT 1
                 "#,
                 params![norm],
                 |r| {
@@ -399,7 +452,7 @@ impl Store {
                 FROM hash_aliases h
                 JOIN assets a ON a.immich_asset_id = h.immich_asset_id
                 WHERE (h.sha1 = ?1 OR (h.sha1 >= ?2 AND h.sha1 < ?3))
-                  AND a.global_status != 'DELETED_PERMANENT'
+                  AND a.global_status IN ('ACTIVE','ARCHIVED_RETENTION')
                 ORDER BY CASE WHEN a.global_status = 'ACTIVE' THEN 0 ELSE 1 END
                 LIMIT 1
                 "#,
@@ -447,7 +500,7 @@ impl Store {
             let slot_key = match existing {
                 None => base_key,
                 Some((ref eid, _)) if eid == immich_asset_id => base_key,
-                Some((_, ref gs)) if gs == "DELETED_PERMANENT" => base_key,
+                Some((_, ref gs)) if gs == "DELETED_PERMANENT" || gs == "TRASHED" => base_key,
                 Some(_) => format!("{base_key}#{immich_asset_id}"),
             };
 
@@ -585,14 +638,17 @@ impl Store {
         let tx = conn.transaction()?;
         let now = Utc::now().timestamp();
         for (local_id, immich_asset_id) in pairs {
-            tx.execute(
+            let updated = tx.execute(
                 r#"
                 UPDATE device_assets
                 SET state = 'REMOVED_BY_USER', last_seen_at = ?1
-                WHERE device_id = ?2 AND local_id = ?3
+                WHERE device_id = ?2 AND local_id = ?3 AND immich_asset_id = ?4 AND state = 'PRESENT'
                 "#,
-                params![now, device_id, local_id],
+                params![now, device_id, local_id, immich_asset_id],
             )?;
+            if updated != 1 {
+                return Err(AppError::Conflict("设备映射已改变，需重新对账".into()));
+            }
             tx.execute(
                 r#"
                 UPDATE assets
@@ -629,15 +685,88 @@ impl Store {
         Ok(changed)
     }
 
-    pub fn list_archived_retention_asset_ids(&self) -> AppResult<Vec<String>> {
+    pub fn ignored_dedup_groups(&self) -> AppResult<std::collections::HashSet<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT group_id FROM ignored_dedup_groups")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn set_dedup_ignored(&self, id: &str, ignored: bool) -> AppResult<()> {
+        let conn = self.lock()?;
+        if ignored {
+            conn.execute(
+                "INSERT OR IGNORE INTO ignored_dedup_groups VALUES (?1, ?2)",
+                params![id, Utc::now().timestamp()],
+            )?;
+        } else {
+            conn.execute("DELETE FROM ignored_dedup_groups WHERE group_id=?1", [id])?;
+        }
+        Ok(())
+    }
+
+    pub fn begin_dedup(&self, scan: &str, group: &crate::models::DedupGroup) -> AppResult<i64> {
+        let targets = serde_json::to_string(&group.trash_asset_ids)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO dedup_history(scan_id, group_id, keep_id, targets, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
+            params![
+                scan,
+                group.group_id,
+                group.keep_asset_id,
+                targets,
+                Utc::now().timestamp()
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn finish_dedup(&self, id: i64, complete: bool, count: usize) -> AppResult<()> {
+        let state = if complete {
+            "completed"
+        } else {
+            "needs_review"
+        };
+        if self.lock()?.execute(
+            "UPDATE dedup_history SET state=?2, trashed_count=?3 WHERE id=?1 AND state='running'",
+            params![id, state, count as i64],
+        )? != 1
+        {
+            return Err(AppError::Conflict("去重记录已变化，需核对回收站".into()));
+        }
+        Ok(())
+    }
+
+    pub fn dedup_history(&self, before: i64) -> AppResult<Vec<serde_json::Value>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT immich_asset_id FROM assets WHERE global_status = 'ARCHIVED_RETENTION'",
+            "SELECT id,scan_id,group_id,keep_id,targets,state,trashed_count,created_at
+             FROM dedup_history WHERE id < ?1 ORDER BY id DESC LIMIT 50",
         )?;
-        let ids = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<Vec<String>, _>>()?;
-        Ok(ids)
+        let rows = stmt.query_map([before], |r| {
+            let targets: String = r.get(4)?;
+            Ok(serde_json::json!({
+                "id": r.get::<_,i64>(0)?, "scan_id": r.get::<_,String>(1)?,
+                "group_id": r.get::<_,String>(2)?, "keep_id": r.get::<_,String>(3)?,
+                "planned_ids": serde_json::from_str::<Vec<String>>(&targets).ok(),
+                "state": r.get::<_,String>(5)?, "trashed_count": r.get::<_,i64>(6)?,
+                "created_at": r.get::<_,i64>(7)?,
+            }))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn retention_page(&self, after: &str) -> AppResult<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT immich_asset_id FROM assets WHERE global_status IN ('ARCHIVED_RETENTION','TRASHED')
+             AND immich_asset_id > ?1 ORDER BY immich_asset_id LIMIT 32",
+        )?;
+        Ok(stmt
+            .query_map([after], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn set_global_status_batch(
@@ -1067,7 +1196,26 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
+        let (trashed_count, active_bytes, missing_checksums) = conn.query_row(
+            "SELECT COUNT(*) FILTER (WHERE global_status='TRASHED'),
+                COALESCE(SUM(MAX(file_size,0)) FILTER (WHERE global_status='ACTIVE'),0),
+                COUNT(*) FILTER (WHERE global_status='ACTIVE' AND raw_sha1='') FROM assets",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let untracked_companions = conn.query_row(
+            "SELECT COUNT(*) FROM assets a WHERE a.global_status='ACTIVE' AND a.live_photo_video_id IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM assets v WHERE v.immich_asset_id=a.live_photo_video_id AND v.global_status='ACTIVE')",
+            [], |r| r.get(0))?;
+        let skipped_images = conn.query_row(
+            "SELECT COUNT(DISTINCT h.immich_asset_id) FROM hash_aliases h JOIN assets a USING (immich_asset_id)
+             WHERE h.kind='IMAGE_PAYLOAD_SKIP' AND a.global_status='ACTIVE'", [], |r| r.get(0))?;
         Ok(crate::models::AdminAssetStats {
+            trashed_count,
+            untracked_companions,
+            active_bytes,
+            missing_checksums,
+            skipped_images,
             active_count,
             archived_retention_count,
             deleted_permanent_count,
@@ -1160,9 +1308,7 @@ impl Store {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if dest.exists() {
-            let _ = std::fs::remove_file(dest);
-        }
+        // VACUUM INTO accepts an empty private tempfile and refuses non-empty files.
         let dest_str = dest
             .to_str()
             .ok_or_else(|| AppError::Internal("invalid backup destination path".to_string()))?;
@@ -1372,9 +1518,26 @@ impl Store {
         Ok(())
     }
 
+    pub fn can_undo(&self, row: &TimeFixHistoryRow) -> AppResult<bool> {
+        Ok(self.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assets a WHERE a.immich_asset_id=?1
+             AND canonical_taken_at=?2 AND tz_offset_seconds=?3 AND global_status='ACTIVE'
+             AND NOT EXISTS(SELECT 1 FROM time_fix_history h WHERE h.immich_asset_id=?1
+             AND h.id>?4 AND h.reverted_at IS NULL))",
+            params![
+                row.immich_asset_id,
+                row.new_taken_at,
+                row.new_tz_offset,
+                row.id
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn list_time_fix_batches(
         &self,
         limit: usize,
+        offset: usize,
     ) -> AppResult<Vec<crate::models::TimeFixBatchSummary>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
@@ -1387,12 +1550,12 @@ impl Store {
                    CASE WHEN COUNT(reverted_at) = COUNT(*) THEN MAX(reverted_at) ELSE NULL END AS reverted_at
             FROM time_fix_history
             GROUP BY batch_id
-            ORDER BY created_at DESC
-            LIMIT ?1
+            ORDER BY created_at DESC, MAX(id) DESC
+            LIMIT ?1 OFFSET ?2
             "#,
         )?;
         let rows = stmt
-            .query_map(params![limit as i64], |r| {
+            .query_map(params![limit as i64, offset as i64], |r| {
                 Ok(crate::models::TimeFixBatchSummary {
                     batch_id: r.get(0)?,
                     item_count: r.get::<_, i64>(1)? as usize,
@@ -1452,7 +1615,7 @@ impl Store {
                        LIMIT 1
                    ) AS payload_key,
                    a.canonical_taken_at, a.tz_offset_seconds,
-                   a.exif_status, a.album_name, a.live_photo_video_id
+                   a.exif_status, a.album_name, a.live_photo_video_id, a.raw_sha1
             FROM assets a
             WHERE a.global_status = 'ACTIVE'
               AND NOT EXISTS (
@@ -1484,6 +1647,7 @@ impl Store {
                     media_type: MediaType::from_db(&mt),
                     file_size: r.get(3)?,
                     payload_sha1,
+                    raw_sha1: r.get(10)?,
                     canonical_taken_at: r.get(5)?,
                     tz_offset_explicit: tz_opt,
                     exif_status: ExifStatus::from_db(&es),
@@ -1498,6 +1662,7 @@ impl Store {
 
 #[derive(Debug, Clone)]
 pub struct DedupAssetRow {
+    pub raw_sha1: String,
     pub immich_asset_id: String,
     pub original_filename: String,
     pub media_type: MediaType,

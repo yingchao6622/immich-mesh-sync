@@ -1,9 +1,11 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import {
   AckPulledItemDto,
   AckPulledRequest,
+  AckPulledResponse,
   albumKeyOf,
   albumNameFromKey,
   CheckHashesResponse,
@@ -30,6 +32,11 @@ import {
 import { clampInt, formatBytes, sanitizeExtension, toErrorMessage } from '../utils/Formatters';
 import { CoordinatorApi } from './CoordinatorApi';
 import { GalleryRepository, HdrHeicConvertResult, PreparedImageResult, RawAndPayloadSha1 } from './GalleryRepository';
+
+interface PendingReceipt {
+  server: string;
+  request: AckPulledRequest;
+}
 
 class SyncCancelledError extends Error {
   constructor() {
@@ -264,8 +271,56 @@ export class SyncRunner {
     }
   }
 
+  private async saveReceipt(settings: SyncSettings, req: AckPulledRequest): Promise<string> {
+    const path: string = this.context.filesDir + '/pull-ack-' + util.generateRandomUUID(true) + '.json';
+    const staging: string = path + '.partial';
+    const receipt: PendingReceipt = { server: settings.serverUrl.trim(), request: req };
+    const output: fileIo.File = await fileIo.open(staging, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE);
+    try {
+      const bytes: Uint8Array = new util.TextEncoder().encodeInto(JSON.stringify(receipt));
+      if (await fileIo.write(output.fd, bytes.buffer) !== bytes.byteLength) {
+        throw new Error('落盘确认记录写入不完整');
+      }
+      await fileIo.fsync(output.fd);
+    } finally {
+      await fileIo.close(output);
+    }
+    await fileIo.rename(staging, path);
+    return path;
+  }
+
+  private async recoverReceipts(settings: SyncSettings, api: CoordinatorApi,
+    local: Map<string, LocalMediaItem>, onLog: (msg: string) => void): Promise<void> {
+    const names: string[] = await fileIo.listFile(this.context.filesDir);
+    for (let i: number = 0; i < names.length; i++) {
+      if (!names[i].startsWith('pull-ack-') || !names[i].endsWith('.json')) continue;
+      const path: string = this.context.filesDir + '/' + names[i];
+      const receipt: PendingReceipt = JSON.parse(await fileIo.readText(path)) as PendingReceipt;
+      if (receipt.server !== settings.serverUrl.trim() || receipt.request.device_id !== settings.deviceId.trim()) continue;
+      const valid: AckPulledItemDto[] = [];
+      for (let j: number = 0; j < receipt.request.items.length; j++) {
+        await this.controller.checkPauseOrCancel();
+        const row: AckPulledItemDto = receipt.request.items[j];
+        const item: LocalMediaItem | undefined = local.get(row.local_id);
+        if (item !== undefined && item.fileSize === row.file_size &&
+          await this.gallery.computeSha1Hex(item.uri) === row.local_sha1) {
+          valid.push(row);
+        }
+      }
+      if (valid.length > 0) {
+        const replay: AckPulledRequest = {
+          device_id: settings.deviceId.trim(), items: valid, cursor_taken_at: null, cursor_asset_id: null
+        };
+        const result: AckPulledResponse = await api.ackPulled(replay);
+        if (result.acknowledged !== valid.length) throw new Error('落盘确认数量不一致');
+        onLog('已核验补报 ' + String(valid.length) + ' 项');
+      }
+      await fileIo.unlink(path);
+    }
+  }
+
   /**
-   * Read-only dry-run scan: registers HarmonyOS device, scans PhotoAccessHelper metadata,
+   * Preview registers the HarmonyOS device, recovers verified receipts, scans PhotoAccessHelper metadata,
    * submits manifest diff, groups local upload albums, and fetches initial pull preview.
    */
   async scanAndPreview(
@@ -307,7 +362,11 @@ export class SyncRunner {
       const availBytes: number = await this.gallery.availableStorageBytes();
       onLog(`扫描完成：本机 ${localItems.length} 项，可用空间 ${formatBytes(availBytes)}`);
 
+      const complete: boolean = this.gallery.scanComplete && localItems.length > 0 && await this.gallery.hasGalleryPermissions();
+      if (!complete) onLog('⚠️ 权限或扫描不完整，本次禁止删除传播');
+      if (complete) await this.recoverReceipts(settings, api, localById, onLog);
       const manifest: ManifestResponse = await api.submitManifest({
+        scan_complete: complete,
         device_id: settings.deviceId.trim(),
         available_storage_bytes: availBytes,
         items: manifestItems
@@ -491,7 +550,9 @@ export class SyncRunner {
       }
 
       // 1. Archive confirmed local deletions (with circuit breaker)
-      if (options.enableArchiveDeletes && plan.manifest.deleted_candidates.length > 0) {
+      const manifestId: string = plan.manifest.manifest_id || '';
+      if (options.enableArchiveDeletes && manifestId.length > 0 && plan.manifest.deleted_candidates.length > 0 &&
+        await this.gallery.hasGalleryPermissions()) {
         await gate('处理删除留存', 0, plan.manifest.deleted_candidates.length);
         let proceed: boolean = true;
         if (plan.manifest.requires_delete_confirm) {
@@ -507,7 +568,7 @@ export class SyncRunner {
             deleteIds.push(plan.manifest.deleted_candidates[i].local_id);
           }
           const res: ConfirmDeletesResponse = await this.withRetry(settings.maxRetries, '归档留存', onLog, async () => {
-            return await api.confirmDeletes(settings.deviceId.trim(), deleteIds);
+            return await api.confirmDeletes(settings.deviceId.trim(), deleteIds, manifestId);
           });
           archivedCount = res.archived_count;
           onLog(`📦 已将 ${res.archived_count} 张本地删除照片移入 Immich 留存相册`);
@@ -590,6 +651,10 @@ export class SyncRunner {
           for (let i: number = 0; i < settled.length; i++) {
             const p: HashResultPair | null = settled[i];
             if (p !== null) {
+              if (p.item.isMovingPhoto) {
+                toUpload.push(p.item);
+                continue;
+              }
               validPairs.push(p);
               dtoList.push(p.dto);
             }
@@ -662,6 +727,9 @@ export class SyncRunner {
                     lvTmpPath = candidatePath;
                   }
                 }
+                if (item.isMovingPhoto && lvTmpPath === null) throw new Error('动态视频导出失败，未标记备份成功');
+                const free: number = await this.gallery.availableStorageBytes();
+                if (free > 0 && free < item.fileSize) throw new Error('上传临时空间不足');
                 await this.withRetry(settings.maxRetries, `上传 ${item.displayName}`, onLog, async () => {
                   return await api.uploadStreaming(
                     this.context.cacheDir,
@@ -915,9 +983,15 @@ export class SyncRunner {
             };
             inFlightAck = inFlightAck.then(async () => {
               try {
-                await api.ackPulled(req);
+                const receiptPath: string = await this.saveReceipt(settings, req);
+                const response: AckPulledResponse = await this.withRetry(settings.maxRetries, '落盘确认', onLog, async () => {
+                  return await api.ackPulled(req);
+                });
+                if (response.acknowledged !== toSend.length) throw new Error('落盘确认数量不一致');
+                await fileIo.unlink(receiptPath);
               } catch (err) {
-                onLog(`⚠️ 确认断点上报失败（下次同步会自动去重关联）：${toErrorMessage(err as Object)}`);
+                failedList.push(new FailedSyncItem('落盘确认', String(toSend.length), toErrorMessage(err as Object)));
+                onLog(`⚠️ 落盘确认失败，待下次完整扫描复核：${toErrorMessage(err as Object)}`);
               }
             });
           };
@@ -928,6 +1002,7 @@ export class SyncRunner {
             await inFlightAck;
           };
 
+          let pendingDownloads: Promise<DownloadTaskOutcome>[] = [];
           let prefetchedBatchPromise: Promise<PullBatchResponse | null> | null = null;
 
           try {
@@ -1082,14 +1157,13 @@ export class SyncRunner {
                       : '';
                     if (!isVideo && liveVidId.length > 0) {
                       const lvTarget: string = `${dlDir}/${asset.immich_asset_id}_live.mp4`;
-                      const lvOk: boolean = await api.downloadLiveVideoToFile(
-                        liveVidId,
-                        lvTarget,
-                        (delta: number) => speedTracker.add(delta)
-                      );
-                      if (lvOk) {
-                        liveVideoPath = lvTarget;
-                      }
+                      await this.withRetry(settings.maxRetries, '下载动态视频', onLog, async () => {
+                        const ok: boolean = await api.downloadLiveVideoToFile(liveVidId, lvTarget,
+                          (delta: number) => speedTracker.add(delta));
+                        if (!ok) throw new Error('伴生视频下载失败');
+                        return ok;
+                      });
+                      liveVideoPath = lvTarget;
                     }
 
                     return {
@@ -1132,6 +1206,7 @@ export class SyncRunner {
                 });
               });
 
+              pendingDownloads = downloadTasks;
               // Prefetch next batch metadata while current batch downloads & writes
               if (batch.has_more) {
                 const nextTs: number | null = batch.next_cursor_taken_at;
@@ -1264,6 +1339,10 @@ export class SyncRunner {
               }
             }
           } finally {
+            for (let i: number = 0; i < pendingDownloads.length; i++) {
+              try { await pendingDownloads[i]; } catch (_) { /* cancellation */ }
+            }
+            if (prefetchedBatchPromise !== null) await prefetchedBatchPromise;
             await flushAllBeforeStop();
             cleanDirectoryFiles(dlDir);
           }

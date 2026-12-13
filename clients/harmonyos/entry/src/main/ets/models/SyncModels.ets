@@ -56,6 +56,7 @@ export interface ManifestItemDto {
 }
 
 export interface ManifestRequest {
+  scan_complete: boolean;
   device_id: string;
   available_storage_bytes: number;
   items: ManifestItemDto[];
@@ -89,6 +90,7 @@ export interface PullSummaryDto {
 }
 
 export interface ManifestResponse {
+  manifest_id?: string | null;
   need_hash_local_ids: string[];
   deleted_candidates: DeletedCandidateDto[];
   requires_delete_confirm: boolean;
@@ -99,6 +101,7 @@ export interface ManifestResponse {
 }
 
 export interface ConfirmDeletesRequest {
+  manifest_id?: string | null;
   device_id: string;
   local_ids: string[];
 }

@@ -108,10 +108,10 @@ final class CoordinatorApi {
         return try await performJSON(req)
     }
 
-    func confirmDeletes(deviceId: String, localIds: [String]) async throws -> ConfirmDeletesResponse {
+    func confirmDeletes(manifestId: String, deviceId: String, localIds: [String]) async throws -> ConfirmDeletesResponse {
         var req = try makeRequest(path: "/api/v1/sync/confirm-deletes", method: "POST")
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try encoder.encode(ConfirmDeletesRequest(deviceId: deviceId, localIds: localIds))
+        req.httpBody = try encoder.encode(ConfirmDeletesRequest(manifestId: manifestId, deviceId: deviceId, localIds: localIds))
         return try await performJSON(req)
     }
 
@@ -127,6 +127,7 @@ final class CoordinatorApi {
         deviceId: String,
         item: LocalMediaItem,
         fileURL: URL,
+        companionURL: URL?,
         syncAlbumName: Bool,
         onBytesTransferred: ((Int64) -> Void)? = nil
     ) async throws -> UploadResponse {
@@ -154,6 +155,21 @@ final class CoordinatorApi {
             try appendTextField(name: "album_name", value: album)
         }
 
+        if let video = companionURL {
+            let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"live_photo_video\"; filename=\"paired.mov\"\r\nContent-Type: video/quicktime\r\n\r\n"
+            try outHandle.write(contentsOf: Data(header.utf8))
+            let input = try FileHandle(forReadingFrom: video)
+            defer { try? input.close() }
+            var size = 0
+            while let chunk = try input.read(upToCount: 256 * 1024), !chunk.isEmpty {
+                try Task.checkCancellation()
+                size += chunk.count
+                guard size <= 64 * 1024 * 1024 else { throw CoordinatorApiError.integrityError("伴生视频超过 64 MiB") }
+                try outHandle.write(contentsOf: chunk)
+            }
+            guard size > 0 else { throw CoordinatorApiError.integrityError("伴生视频为空") }
+            try outHandle.write(contentsOf: Data("\r\n".utf8))
+        }
         let safeFilename = item.displayName.replacingOccurrences(of: "\"", with: "_")
         let fileHeader = "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(safeFilename)\"\r\nContent-Type: \(item.mimeType)\r\n\r\n"
         try outHandle.write(contentsOf: Data(fileHeader.utf8))
@@ -185,7 +201,11 @@ final class CoordinatorApi {
             throw CoordinatorApiError.httpError(http.statusCode, text)
         }
         onBytesTransferred?(totalFileBytes)
-        return try decoder.decode(UploadResponse.self, from: data)
+        let responseBody = try decoder.decode(UploadResponse.self, from: data)
+        if item.isLive && responseBody.livePhotoVideoId?.isEmpty != false {
+            throw CoordinatorApiError.integrityError("服务端未确认实况配对")
+        }
+        return responseBody
     }
 
     func pullBatch(

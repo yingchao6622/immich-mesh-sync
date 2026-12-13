@@ -767,7 +767,10 @@ export class GalleryRepository {
   /**
    * Scans all local gallery images and videos with explicit PhotoKeys projection.
    */
+  scanComplete: boolean = false;
+
   async scanAllMedia(): Promise<LocalMediaItem[]> {
+    this.scanComplete = false;
     const helper: photoAccessHelper.PhotoAccessHelper = this.getHelper();
     const uriToAlbum: Map<string, string> = await this.buildAlbumMap(helper);
 
@@ -797,10 +800,12 @@ export class GalleryRepository {
       }
 
       const assets: photoAccessHelper.PhotoAsset[] = await fetchResult.getAllObjects();
+      this.scanComplete = assets.length === count;
       for (let i: number = 0; i < assets.length; i++) {
         const asset: photoAccessHelper.PhotoAsset = assets[i];
         const uri: string = asset.uri;
         if (!uri || uri.length === 0) {
+          this.scanComplete = false;
           continue;
         }
         const isVideo: boolean = asset.photoType === photoAccessHelper.PhotoType.VIDEO;
@@ -810,7 +815,8 @@ export class GalleryRepository {
             const sub: number = Number(asset.get(photoAccessHelper.PhotoKeys.PHOTO_SUBTYPE)) || 0;
             isMovingPhoto = sub === photoAccessHelper.PhotoSubtype.MOVING_PHOTO;
           } catch (_) {
-            isMovingPhoto = false;
+            this.scanComplete = false;
+            continue;
           }
         }
         const displayName: string = asset.displayName && asset.displayName.length > 0
@@ -818,6 +824,7 @@ export class GalleryRepository {
           : `${extractBaseTitle(uri)}.${isVideo ? 'mp4' : 'jpg'}`;
         const fileSize: number = Number(asset.get(photoAccessHelper.PhotoKeys.SIZE)) || 0;
         if (fileSize <= 0) {
+          this.scanComplete = false;
           continue;
         }
         const rawTaken: number = Number(asset.get(photoAccessHelper.PhotoKeys.DATE_TAKEN)) || 0;
@@ -1389,8 +1396,8 @@ export class GalleryRepository {
   /**
    * Inserts a downloaded & verified asset into the HarmonyOS Media Library via MediaAssetChangeRequest.
    * When [liveVideoFilePath] is provided for an image, creates a native HarmonyOS Moving Photo
-   * (`PhotoSubtype.MOVING_PHOTO` with both `IMAGE_RESOURCE` and `VIDEO_RESOURCE`), gracefully
-   * falling back to a standard still photo if the system rejects the companion video.
+   * (`PhotoSubtype.MOVING_PHOTO` with both `IMAGE_RESOURCE` and `VIDEO_RESOURCE`).
+   * If the system rejects the companion, fail the transfer without acknowledging a still.
    * When [deferAlbumLink] is true, returns the created PhotoAsset handle and matching target album name
    * without issuing a per-item MediaAlbumChangeRequest IPC, so SyncRunner can batch addAssets() per album.
    */
@@ -1438,10 +1445,11 @@ export class GalleryRepository {
           createdAsset = movingRequest.getAsset();
           movingPhotoCreated = true;
         }
-      } catch (_) {
-        // Fallback cleanly to standard still photo if HarmonyOS rejects the companion video (e.g. >10s)
-        createdAsset = null;
-        movingPhotoCreated = false;
+      } catch (err) {
+        throw new Error('实况照片写入失败: ' + String(err));
+      }
+      if (createdAsset === null) {
+        throw new Error('实况照片伴生视频无效或写入失败');
       }
     }
 

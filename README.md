@@ -12,6 +12,13 @@
 
 基于已有 **Immich** 服务端构建的跨平台（**Android / HarmonyOS 5·6·7 / iOS**）全量镜像相册同步系统，面向 **10 万+ 照片与视频资产**设计。
 
+## 升级前请检查
+
+- 建议为 Web 设置独立的 `ADMIN_TOKEN`。留空时管理接口仍接受 `SYNC_TOKEN`。分离后手机只填 `SYNC_TOKEN`，首次导入和全量对账请在 Web 操作。
+- 先备份协调库和 Immich 原始数据，再升级服务端和客户端。旧客户端仍可上传和拉取，缺少完整扫描声明时不会产生归档候选。升级后请重新预览。
+- 去重只允许批量处理原文件 SHA-1 一致的 T0。其他分组需逐组确认。相册迁移失败会阻止该组清理。回收站保留期限取决于 Immich 设置。
+- [分项进度和验证范围](docs/implementation-status.md) · [同步协议](docs/protocol.md)
+
 ## 目录
 
 - [核心特性](#核心特性)
@@ -34,7 +41,7 @@
 
 - **以 Immich 为唯一事实源**：复用现有 Immich 负责原图存储、SHA-1 去重、缩略图、转码、搜索与 Web 端管理。
 - **轻量协调服务（`server/`，Rust + Axum + SQLite WAL）**：与 Immich 并行部署的服务端大脑：
-  - 维护全局资产状态（`ACTIVE`、`ARCHIVED_RETENTION`、`DELETED_PERMANENT`）与逐设备本地映射（`(device_id, local_id) <-> immich_asset_id`）。
+  - 维护全局资产状态（`ACTIVE`、`ARCHIVED_RETENTION`、`TRASHED`、`DELETED_PERMANENT`）与逐设备本地映射（`(device_id, local_id) <-> immich_asset_id`）。
   - 支持 Gzip 压缩清单与 64 MB 超大图库清单体，**10 万级清单 Diff 亚秒级完成**。
   - **非破坏性删除留存 + 删除熔断**：手机本地删图不会物理删除原图，而是归档到 Immich 留存相册（默认 `本地已删-待复核`）；单次删除超过绝对值或比例阈值（默认 `> 50` 张或 `> 5%`）或空清单时强制触发熔断确认；在 Immich Web 取消归档后自动恢复为 `ACTIVE`。
   - **兼容新旧版 Immich API**：自动探测服务器版本，完整兼容 Immich v1 / v2 / v3.4+。
@@ -118,6 +125,7 @@ cp .env.example .env
 
 ```bash
 export SYNC_TOKEN="replace-with-strong-secret"
+export ADMIN_TOKEN="replace-with-different-strong-secret"
 export IMMICH_BASE_URL="http://127.0.0.1:2283"
 export IMMICH_API_KEY="your-immich-api-key"
 
@@ -127,7 +135,7 @@ cargo run --release
 
 ### 4. Web 管理控制台与初始化已有 Immich 图库
 
-启动后直接用浏览器打开 **`http://<宿主机IP>:8090/`**，输入 `.env` 中的 `SYNC_TOKEN` 即可进入内置 **Web 管理控制台**（零额外容器）：
+启动后直接用浏览器打开 **`http://<宿主机IP>:8090/`**，输入 `ADMIN_TOKEN`（未配置时用 `SYNC_TOKEN`） 即可进入内置 **Web 管理控制台**（零额外容器）：
 - 查看 Immich 连通状态、活跃 / 留存 / 已清理资产统计、去 EXIF 图像流索引覆盖率与已接入设备列表；
 - 一键触发 **「引导导入 Immich（含自动清理已合并/删除的幽灵资产）」** 与 **「构建去 EXIF 图像流去重索引（`payload_sha1`）」**；
   - 索引支持选择 **1 路（低负载静音，默认，推荐 NAS）/ 2 路（均衡）/ 4 路（高速）** 并发，并可随时 **「停止索引」**：正在处理的文件会完成后再停，已写入的索引永久保留，下次点击即从断点增量继续；
@@ -142,7 +150,7 @@ curl http://127.0.0.1:8090/api/v1/health \
 
 # 扫描已有 Immich 图库（timeline + archive）写入 SQLite，并自动清理已合并/删除的幽灵记录
 curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
-  -H "Authorization: Bearer $SYNC_TOKEN"
+  -H "Authorization: Bearer ${ADMIN_TOKEN:-$SYNC_TOKEN}"
 ```
 
 > **存量旧机防重复同步指南**（此前在多台手机开过 Immich 官方 App 自动备份，或旧安卓里存有无 EXIF 原图）：
@@ -168,7 +176,8 @@ curl -X POST http://127.0.0.1:8090/api/v1/admin/bootstrap-immich \
 
 | 变量名 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `SYNC_TOKEN` | 是 | — | 客户端访问 `/api/v1/*` 的 Bearer 鉴权密钥 |
+| `SYNC_TOKEN` | 是 | — | 手机同步令牌 |
+| `ADMIN_TOKEN` | 否 | 回退到 `SYNC_TOKEN` | 独立管理令牌，设置后必须与同步令牌不同 |
 | `IMMICH_BASE_URL` | 是 | — | Immich 服务地址（Docker 同宿主机推荐 `http://host.docker.internal:2283`） |
 | `IMMICH_API_KEY` | 是 | — | Immich API Key（需资产、相册与时间线权限） |
 | `BIND_ADDR` | 否 | `0.0.0.0:8090` | 协调服务监听地址 |

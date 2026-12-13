@@ -6,6 +6,7 @@ pub struct Config {
     pub bind_addr: String,
     pub data_dir: PathBuf,
     pub sync_token: String,
+    pub admin_token: Option<String>,
     pub immich_base_url: String,
     pub immich_api_key: String,
     pub retention_album_name: String,
@@ -59,10 +60,18 @@ impl Config {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
 
+        let admin_token = env::var("ADMIN_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if admin_token.as_deref() == Some(sync_token.trim()) {
+            return Err("ADMIN_TOKEN must differ from SYNC_TOKEN".into());
+        }
         Ok(Self {
             bind_addr,
             data_dir,
             sync_token,
+            admin_token,
             immich_base_url,
             immich_api_key,
             retention_album_name,

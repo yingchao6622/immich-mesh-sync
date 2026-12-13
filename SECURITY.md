@@ -19,6 +19,7 @@ Please **do not** report security vulnerabilities (such as authentication bypass
 
 ## Deployment Security Best Practices / 自托管安全建议
 
+- Generate a separate `ADMIN_TOKEN` for the Web dashboard. An empty value gives the sync token administrator privileges. Keep database backups and exported reports private.
 - Always generate a high-entropy random `SYNC_TOKEN` (e.g. `openssl rand -hex 32`).
 - Keep the Coordinator port (`8090`) on your private LAN / VPN (e.g. Tailscale / WireGuard), or place it behind an HTTPS reverse proxy when accessed remotely.
 - Use a dedicated scoped Immich API Key rather than sharing admin credentials across unrelated services.
