@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Photos
 import SwiftUI
 import UIKit
@@ -224,8 +225,11 @@ final class SyncRunner: ObservableObject {
     }
 
     func saveSettings(_ updated: SyncSettings) {
+        guard settingsStore.save(updated) else {
+            appendLog("无法将令牌保存到钥匙串，设置未更改")
+            return
+        }
         settings = updated
-        settingsStore.save(updated)
     }
 
     func refreshPhotoAuthStatus() {
@@ -378,6 +382,48 @@ final class SyncRunner: ObservableObject {
 
     // MARK: - Core Dry-Run Scan
 
+    private func pendingAckFolder(_ settings: SyncSettings) throws -> URL {
+        let scope = settings.serverUrl + "\n" + settings.deviceId
+        let digest = SHA256.hash(data: Data(scope.utf8)).map { String(format: "%02x", $0) }.joined()
+        let appData = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                  appropriateFor: nil, create: true)
+        var folder = appData.appendingPathComponent("pull-ack-" + digest, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try folder.setResourceValues(values)
+        return folder
+    }
+
+    private func ackFile(_ folder: URL, _ row: AckPulledItemDto) -> URL {
+        let key = SHA256.hash(data: Data(row.localId.utf8)).map { String(format: "%02x", $0) }.joined()
+        return folder.appendingPathComponent(key + ".json")
+    }
+
+    private func recoverAcks(_ settings: SyncSettings, _ api: CoordinatorApi,
+                             _ local: [String: LocalMediaItem]) async throws {
+        let folder = try pendingAckFolder(settings)
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        var restored = 0
+        for url in files where url.pathExtension == "json" {
+            try Task.checkCancellation()
+            let item = try JSONDecoder().decode(AckPulledItemDto.self, from: Data(contentsOf: url))
+            guard let existing = local[item.localId] else { continue }
+            let actual = try await gallery.computeSha1Hex(for: item.localId)
+            if existing.fileSize == item.fileSize && actual.lowercased() == item.localSha1.lowercased() {
+                let request = AckPulledRequest(deviceId: settings.deviceId, items: [item],
+                                               cursorTakenAt: nil, cursorAssetId: nil)
+                let response = try await api.ackPulled(request)
+                guard response.acknowledged == 1 else {
+                    throw CoordinatorApiError.integrityError("服务端未确认落盘项")
+                }
+                restored += 1
+            }
+            try FileManager.default.removeItem(at: url)
+        }
+        if restored > 0 { appendLog("已校验并补报 \(restored) 个落盘项") }
+    }
+
     private func runScanAndPreview(settings: SyncSettings) async throws -> SyncPlan {
         await controller.reset()
         progress = SyncProgress(runState: .scanning, phase: "正在扫描本机相册并生成预览...")
@@ -400,10 +446,10 @@ final class SyncRunner: ObservableObject {
 
             appendLog("🔍 扫描本机 PhotoKit 轻量清单...")
             let repo = gallery
-            let (localItems, availBytes): ([LocalMediaItem], Int64) = try await Task.detached(priority: .userInitiated) {
-                let items = try repo.scanAllMedia()
+            let (localItems, availBytes, complete): ([LocalMediaItem], Int64, Bool) = try await Task.detached(priority: .userInitiated) {
+                let (items, complete) = try repo.scanAllMedia()
                 let freeBytes = repo.availableStorageBytes()
-                return (items, freeBytes)
+                return (items, freeBytes, complete)
             }.value
 
             var localById: [String: LocalMediaItem] = [:]
@@ -414,6 +460,7 @@ final class SyncRunner: ObservableObject {
 
             appendLog("扫描完成：本机 \(localItems.count) 项，可用空间 \(Formatters.formatBytes(availBytes))")
 
+            try await recoverAcks(settings, api, localById)
             let manifestItems = localItems.map {
                 ManifestItemDto(
                     localId: $0.localId,
@@ -422,8 +469,10 @@ final class SyncRunner: ObservableObject {
                     takenAt: $0.takenAtSeconds
                 )
             }
+            if !complete { appendLog("⚠️ 权限受限、云端占位或扫描不完整，本次禁止删除传播") }
             let manifest = try await api.submitManifestGzip(
                 ManifestRequest(
+                    scanComplete: complete,
                     deviceId: settings.deviceId,
                     availableStorageBytes: availBytes,
                     items: manifestItems
@@ -581,7 +630,7 @@ final class SyncRunner: ObservableObject {
             }
 
             // 1. Archive confirmed local deletions (with circuit breaker)
-            if options.enableArchiveDeletes && !plan.manifest.deletedCandidates.isEmpty {
+            if options.enableArchiveDeletes, let manifestId = plan.manifest.manifestId, gallery.authorizationStatus() == .authorized, !plan.manifest.deletedCandidates.isEmpty {
                 try await gate(phaseBefore: "处理删除留存", current: 0, total: plan.manifest.deletedCandidates.count)
                 let proceed: Bool
                 if plan.manifest.requiresDeleteConfirm {
@@ -597,6 +646,7 @@ final class SyncRunner: ObservableObject {
                 if proceed {
                     let res = try await withRetry(maxRetries: settings.maxRetries, label: "归档留存") {
                         try await api.confirmDeletes(
+                            manifestId: manifestId,
                             deviceId: settings.deviceId,
                             localIds: plan.manifest.deletedCandidates.map(\.localId)
                         )
@@ -632,6 +682,11 @@ final class SyncRunner: ObservableObject {
                     var hashedPairs: [(LocalMediaItem, HashCheckItemDto)] = []
                     try await withThrowingTaskGroup(of: (LocalMediaItem, HashCheckItemDto?, String?).self) { group in
                         for item in chunk {
+                            if item.isLive {
+                                toUpload.append(item)
+                                hashedDone += 1
+                                continue
+                            }
                             group.addTask {
                                 try await hashSem.withPermit {
                                     try await self.controller.checkGate()
@@ -709,11 +764,14 @@ final class SyncRunner: ObservableObject {
                                             filename: item.displayName
                                         )
                                         defer { try? FileManager.default.removeItem(at: exported) }
+                                        let companion = item.isLive ? try await repo.exportCompanion(item.localId) : nil
+                                        defer { if let video = companion { try? FileManager.default.removeItem(at: video) } }
                                         _ = try await self.withRetry(maxRetries: settings.maxRetries, label: "上传 \(item.displayName)") {
                                             try await api.uploadFile(
                                                 deviceId: settings.deviceId,
                                                 item: item,
                                                 fileURL: exported,
+                                                companionURL: companion,
                                                 syncAlbumName: settings.syncAlbumsOnUpload,
                                                 onBytesTransferred: { delta in
                                                     Task { await recordBytes(delta) }
@@ -743,11 +801,14 @@ final class SyncRunner: ObservableObject {
                                             filename: big.displayName
                                         )
                                         defer { try? FileManager.default.removeItem(at: exported) }
+                                        let companion = big.isLive ? try await repo.exportCompanion(big.localId) : nil
+                                        defer { if let video = companion { try? FileManager.default.removeItem(at: video) } }
                                         _ = try await self.withRetry(maxRetries: settings.maxRetries, label: "上传 \(big.displayName)") {
                                             try await api.uploadFile(
                                                 deviceId: settings.deviceId,
                                                 item: big,
                                                 fileURL: exported,
+                                                companionURL: companion,
                                                 syncAlbumName: settings.syncAlbumsOnUpload,
                                                 onBytesTransferred: { delta in
                                                     Task { await recordBytes(delta) }
@@ -829,6 +890,7 @@ final class SyncRunner: ObservableObject {
                     let dlSem = AsyncSemaphore(value: settings.downloadConcurrency)
                     var cursorTakenAt: Int64? = nil
                     var cursorAssetId: String? = nil
+                    let pendingFolder = try pendingAckFolder(settings)
                     var ackBuffer: [AckPulledItemDto] = []
                     var lastAckedTakenAt: Int64? = nil
                     var lastAckedAssetId: String? = nil
@@ -840,7 +902,7 @@ final class SyncRunner: ObservableObject {
                         let ts = lastAckedTakenAt
                         let aid = lastAckedAssetId
                         do {
-                            _ = try await api.ackPulled(
+                            let response = try await api.ackPulled(
                                 AckPulledRequest(
                                     deviceId: settings.deviceId,
                                     items: toSend,
@@ -848,6 +910,12 @@ final class SyncRunner: ObservableObject {
                                     cursorAssetId: aid
                                 )
                             )
+                            guard response.acknowledged == toSend.count else {
+                                throw CoordinatorApiError.integrityError("落盘确认数量不一致")
+                            }
+                            for item in toSend {
+                                try? FileManager.default.removeItem(at: ackFile(pendingFolder, item))
+                            }
                             ackBuffer.removeAll()
                         } catch {
                             appendLog("⚠️ 确认断点上报失败（下次同步会自动去重关联）：\(error.localizedDescription)")
@@ -858,6 +926,7 @@ final class SyncRunner: ObservableObject {
                         try? FileManager.default.removeItem(at: dlDir)
                     }
 
+                    do {
                     while true {
                         try await gate(phaseBefore: "流水线拉取中", current: pulledCount, total: pullTotal) {
                             await flushAckBuffer()
@@ -888,7 +957,7 @@ final class SyncRunner: ObservableObject {
                                             let dl = try await self.withRetry(maxRetries: settings.maxRetries, label: "下载 \(asset.originalFilename)") {
                                                 try await api.downloadToTempFile(
                                                     assetId: asset.immichAssetId,
-                                                    patchExif: settings.patchExifForNonExifJpeg,
+                                                    patchExif: asset.livePhotoVideoId == nil && settings.patchExifForNonExifJpeg,
                                                     targetURL: targetURL,
                                                     expectedRawSha1: asset.rawSha1,
                                                     onBytesTransferred: { delta in
@@ -896,17 +965,28 @@ final class SyncRunner: ObservableObject {
                                                     }
                                                 )
                                             }
-                                            let prepared = await repo.preparePulledImageIfNeeded(
+                                            var prepared = await repo.preparePulledImageIfNeeded(
                                                 item: asset,
                                                 downloadedURL: dl.fileURL,
                                                 downloadedSha1: dl.sha1Hex,
                                                 downloadedSize: dl.fileSize,
                                                 alreadyExifPatched: dl.exifPatched,
-                                                patchExif: settings.patchExifForNonExifJpeg,
+                                                patchExif: asset.livePhotoVideoId == nil && settings.patchExifForNonExifJpeg,
                                                 fetchServerPreview: {
                                                     await api.fetchThumbnailBytes(assetId: asset.immichAssetId, size: "preview")
                                                 }
                                             )
+                                            if let id = asset.livePhotoVideoId, !id.isEmpty {
+                                                // Keep the original pair and identifiers intact for PhotoKit.
+                                                let videoURL = dlDir.appendingPathComponent(UUID().uuidString + ".mov")
+                                                let video = try await self.withRetry(maxRetries: settings.maxRetries, label: "下载实况视频") {
+                                                    try await api.downloadToTempFile(assetId: id, patchExif: false, targetURL: videoURL)
+                                                }
+                                                prepared = PreparedPullFile(fileURL: dl.fileURL, filename: asset.originalFilename,
+                                                    mimeType: asset.mimeType, sha1Hex: dl.sha1Hex, fileSize: dl.fileSize,
+                                                    exifPatched: false, extOrExifRepaired: false, extraTempURLToDelete: nil,
+                                                    pairedVideo: video.fileURL)
+                                            }
                                             return (idx, .success((dl, prepared)))
                                         } catch is CancellationError {
                                             throw CancellationError()
@@ -935,6 +1015,7 @@ final class SyncRunner: ObservableObject {
                                 appendLog("❌ 拉取跳过（已防坏图落盘）：\(asset.originalFilename) - \(err.localizedDescription)")
                             case .success(let (dl, prepared)):
                                 defer {
+                                    if let video = prepared.pairedVideo { try? FileManager.default.removeItem(at: video) }
                                     if let extra = prepared.extraTempURLToDelete {
                                         try? FileManager.default.removeItem(at: extra)
                                     }
@@ -956,6 +1037,9 @@ final class SyncRunner: ObservableObject {
                                             exifPatched: prepared.exifPatched
                                         )
                                     )
+                                    if let row = ackBuffer.last {
+                                        try JSONEncoder().encode(row).write(to: ackFile(pendingFolder, row), options: .atomic)
+                                    }
                                     lastAckedTakenAt = asset.canonicalTakenAt
                                     lastAckedAssetId = asset.immichAssetId
                                     pulledCount += 1
@@ -981,12 +1065,19 @@ final class SyncRunner: ObservableObject {
                         await flushAckBuffer()
                         cursorTakenAt = batch.nextCursorTakenAt
                         cursorAssetId = batch.nextCursorAssetId
-                        appendLog("✓ 已按拍摄时间升序入库并归册确认：\(pulledCount) 项")
+                        if ackBuffer.isEmpty { appendLog("✓ 已按拍摄时间升序入库并归册确认：\(pulledCount) 项") }
 
                         if !batch.hasMore { break }
                     }
 
+                    } catch {
+                        await flushAckBuffer()
+                        throw error
+                    }
                     await flushAckBuffer()
+                    if !ackBuffer.isEmpty {
+                        throw NSError(domain: "Sync", code: 1, userInfo: [NSLocalizedDescriptionKey: "存在未确认的落盘项，请重新对账"])
+                    }
                     if extOrExifRepairedTotal > 0 {
                         appendLog("🔧 魔数扩展名 / 缺失 EXIF 拍摄时间修补：\(extOrExifRepairedTotal) 项")
                     }
@@ -1007,7 +1098,7 @@ final class SyncRunner: ObservableObject {
             let totalBytes = await speedTracker.resetSpeed()
             progress.bytesTransferred = totalBytes
             progress.speedBytesPerSec = 0
-            appendLog("🛑 同步已手动停止（已落盘项均已安全确认）")
+            appendLog("🛑 同步已手动停止（请检查日志中是否存在未确认项）")
             updateProgress(phase: "已停止（已完成项已安全保存）", current: progress.current, total: progress.total, state: .cancelled)
         } catch {
             let totalBytes = await speedTracker.resetSpeed()

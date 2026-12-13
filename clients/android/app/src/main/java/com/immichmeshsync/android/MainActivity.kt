@@ -146,8 +146,11 @@ class MainActivity : ComponentActivity() {
                 ImmichMeshSyncApp(
                     settings = settings,
                     onSettingsChange = { updated ->
-                        settings = updated
-                        settingsStore.save(updated)
+                        if (settingsStore.save(updated)) {
+                            settings = updated
+                        } else {
+                            android.widget.Toast.makeText(applicationContext, "无法安全保存令牌，设置未更改", android.widget.Toast.LENGTH_LONG).show()
+                        }
                     },
                     onKeepScreenOn = { keepOn ->
                         runOnUiThread {
@@ -243,6 +246,7 @@ private fun ImmichMeshSyncApp(
             arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.READ_MEDIA_VIDEO,
+                *(if (Build.VERSION.SDK_INT >= 34) arrayOf(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) else emptyArray<String>()),
                 Manifest.permission.POST_NOTIFICATIONS,
             )
         } else {

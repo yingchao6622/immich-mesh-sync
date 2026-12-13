@@ -15,6 +15,7 @@ services:
     environment:
       BIND_ADDR: "0.0.0.0:8090"
       DATA_DIR: "/data"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
       SYNC_TOKEN: "${SYNC_TOKEN:?SYNC_TOKEN is required}"
       IMMICH_BASE_URL: "${IMMICH_BASE_URL:?IMMICH_BASE_URL is required}"
       IMMICH_API_KEY: "${IMMICH_API_KEY:?IMMICH_API_KEY is required}"

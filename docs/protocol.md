@@ -1,12 +1,7 @@
 # Sync Protocol Specification (`v1`)
 
-All endpoints under `/api/v1/*` require:
+All `/api/v1/*` requests use `Authorization: Bearer <token>`. Mobile clients use `SYNC_TOKEN`. The dashboard at `GET /` and all `/api/v1/admin/*` routes use `ADMIN_TOKEN`. When it is blank, the coordinator accepts `SYNC_TOKEN` for administration. A configured `ADMIN_TOKEN` must differ from `SYNC_TOKEN`. Administrators can also access health, thumbnails and downloads. The dashboard keeps its token in session storage. Use HTTPS outside a trusted network.
 
-```http
-Authorization: Bearer <SYNC_TOKEN>
-```
-
-`GET /` serves the embedded Web Admin Dashboard (HTML/JS); all dashboard API calls authenticate with the same `Authorization: Bearer <SYNC_TOKEN>` header.
 `GET /healthz` provides a lightweight unauthenticated liveness probe (`{ "status": "ok", "version": "..." }`) used by Docker `HEALTHCHECK` (`coordinator --healthcheck`).
 
 Request bodies support optional `Content-Encoding: gzip` (recommended for `/api/v1/sync/manifest` when uploading ~100k items; gzip compresses 100k items to ~1.5–2.5 MB, max body limit 64 MB).
@@ -25,7 +20,7 @@ Verifies coordinator health, SQLite availability, Immich reachability, detected 
 Returns coordinator version, Immich connectivity, `heic_transcode_available`, asset counts (`active_count`, `archived_retention_count`, `deleted_permanent_count`, `indexable_image_count`, `payload_indexed_count`, `live_photo_pair_count`), registered device summaries, current background payload-index status, and `auto_bootstrap` scheduler status.
 
 ### `POST /api/v1/admin/bootstrap-immich`
-Authoritative full-library sync from Immich (uses paginated `POST /api/search/metadata` with `/api/timeline/buckets` fallback, plus album mapping). Updates active/archived assets and automatically marks vanished assets (e.g., merged duplicates or emptied trash) as `DELETED_PERMANENT`, returning `{ imported_or_updated, active_count, archived_count, pruned_count }`.
+Imports timeline and archive metadata, preferring `POST /api/search/metadata` with a timeline fallback. Missing records older than the scan start are checked individually. A missing detail response (404) permits marking a stale entry `DELETED_PERMANENT`. A trashed result stays `TRASHED`. Unexpected omissions, invalid pagination or an empty listing over an existing library stop the import. More than 50 missing entries or more than one missing entry exceeding 5% of the tracked active and archived population can also stop the import. Partial album results preserve existing assignments. Returns `{ imported_or_updated, active_count, archived_count, pruned_count }`.
 
 ### `POST /api/v1/admin/auto-bootstrap`
 Configures the periodic background Auto-Bootstrap scheduler (persisted in SQLite `coordinator_meta`, initialized from `AUTO_BOOTSTRAP_INTERVAL_MINS`).
@@ -50,7 +45,7 @@ Returns paginated assets currently in `ARCHIVED_RETENTION` (`{ total, items }`, 
 Request: `{ "asset_ids": ["uuid-..."] }`. Unarchives the specified assets in Immich (restoring back to timeline), removes them from the retention album, and transitions their coordinator status back to `ACTIVE`.
 
 ### `POST /api/v1/admin/retention/trash`
-Request: `{ "asset_ids": ["uuid-..."] }`. Soft-deletes the specified `ARCHIVED_RETENTION` assets to **Immich Trash** (`DELETE /api/assets` with `force: false`, reversible for 30 days in Immich Web), removes them from the retention album, and transitions their coordinator status to `DELETED_PERMANENT`. Returns `{ trashed_count }`.
+Request body `{ "asset_ids": ["uuid-..."] }`. Requests soft deletion of retained assets with `force: false` and marks them `TRASHED`. Returns `{ trashed_count }`. Recovery and expiry depend on Immich settings. Each manifest rotates through up to 32 retained or trashed records to detect restoration or removal.
 
 ### `DELETE /api/v1/admin/devices/{device_id}`
 Removes an obsolete device record and its `device_assets` mappings from coordinator SQLite without touching global `assets` or Immich media. Returns `{ device_id, removed_device_assets }`.
@@ -97,6 +92,7 @@ Request:
 ```json
 {
   "device_id": "pixel-9-pro",
+  "scan_complete": true,
   "available_storage_bytes": 429496729600,
   "items": [
     {
@@ -112,6 +108,7 @@ Request:
 Response:
 ```json
 {
+  "manifest_id": "manifest-example",
   "need_hash_local_ids": ["100004521"],
   "deleted_candidates": [
     {
@@ -147,11 +144,15 @@ Response:
 }
 ```
 
-**Circuit Breaker Rule**:
+Set `scan_complete` only after verifying full permission and a successful inventory. Unavailable media, missing volumes, partial permission or unreadable rows must disable deletion propagation. Missing or false defaults to no deletion candidates. Another present local copy of the same asset suppresses a candidate. `manifest_id` is nullable when there are no candidates.
+
+**Circuit Breaker Rule**
 - If `deleted_candidates.len() > DELETE_CIRCUIT_BREAKER_ABS` (default `50`) OR `deleted_candidates.len() / present_count > DELETE_CIRCUIT_BREAKER_RATIO` (default `0.05`), `requires_delete_confirm` is `true` and the client MUST prompt the user before calling `/api/v1/sync/confirm-deletes`.
 - Even when `requires_delete_confirm` is `false`, archival is executed explicitly via `/api/v1/sync/confirm-deletes` so dry-run inspection is always safe.
 
 ### Step B — `POST /api/v1/sync/confirm-deletes`
+Send `{"device_id":"pixel-9-pro","manifest_id":"manifest-example","local_ids":["100001100"]}`. The one-use plan expires in 15 minutes, on a new device scan or on restart. Supply the exact candidate set without duplicates. Refresh the manifest after rejection or an ambiguous response. Never retry against a different plan without a fresh review.
+
 Transitions confirmed deleted assets to `ARCHIVED_RETENTION` in coordinator SQLite, updates Immich (`visibility: "archive"` on modern Immich or `isArchived: true` on legacy versions), and adds them to the configured retention album.
 
 ### Step C — `POST /api/v1/sync/check-hashes`
@@ -171,7 +172,7 @@ Fields:
 - `media_type` (text, `"IMAGE"` or `"VIDEO"`)
 - `album_name` (text, optional; adds asset to matching Immich album)
 - `file` (binary file stream)
-- `live_photo_video` (binary MP4 stream, optional; used by HarmonyOS `MOVING_PHOTO` uploads — server uploads the companion video to Immich first and links `livePhotoVideoId` on the still image)
+- `live_photo_video` (binary MP4 or QuickTime stream, optional, used by iOS Live Photos and HarmonyOS `MOVING_PHOTO` uploads — server uploads the companion video to Immich first and links `livePhotoVideoId` on the still image)
 
 Server streams upload to a temp file while computing SHA-1, checks both raw SHA-1 and `payload_sha1` aliases for dedup, runs `exifnorm` to compute `canonical_taken_at` & `exif_status`, forwards to Immich `POST /api/assets`, and records `assets` + `hash_aliases` (including `IMAGE_PAYLOAD`) + `device_assets`.
 
@@ -200,3 +201,13 @@ After writing a batch strictly in ascending order into the native gallery, phone
 
 ### Step I — `POST /api/v1/sync/ack-cleaned`
 Phone confirms removal of `pending_local_cleanup` local files (assets already moved to retention by another device).
+
+## Administrative review
+
+- `GET /api/v1/admin/dedup/scan?refresh=true` creates a shared 15-minute snapshot. Subsequent pages use `offset`, `limit`, `tier`, `media_type` and `q`. A new scan replaces the snapshot. Stable group IDs describe the tier and sorted membership.
+- `POST /api/v1/admin/dedup/execute` accepts `{"scan_id":"…","group_ids":["…"],"keep_asset_id":"…","migrate_albums":true}`. A manual keep is optional and limited to a single group. Only T0 original checksum matches allow multiple groups or `apply_all_filtered`. T1 payload, T2 filename and T3 similarity candidates require individual review. Live pairs block cleanup. Only album membership is migrated. Review metadata separately.
+- `GET /api/v1/admin/dedup/ignored` lists ignored IDs. POST `{"group_id":"…","scan_id":"…","ignored":true}` to the same path to exclude a group across sessions. Send `ignored: false` to restore it. Either change invalidates the snapshot.
+- `GET /api/v1/admin/dedup/job-status` reports progress. Send `{"scan_id":"…","action":"pause"}` to `POST /api/v1/admin/dedup/control`. Actions `pause`, `resume` and `cancel` take effect between groups. A five-minute pause stops remaining work. Completed work remains in effect.
+- `GET /api/v1/admin/dedup/history` returns up to 50 records, newest first. Use `before=<last_id>` for older records. `planned_ids` is the intended set. Check `needs_review` and interrupted operations in Immich before acting. No automatic replay occurs after restart.
+- `GET /api/v1/admin/time-fix/history?offset=0` returns 30 batch summaries. `POST /api/v1/admin/time-fix/undo` takes `{"batch_id":"…"}`. The coordinator checks later edits and current timestamps before reverting each item. Partial results require review.
+- `GET /api/v1/admin/backup` returns a SQLite snapshot containing private metadata. It does not include Immich media.

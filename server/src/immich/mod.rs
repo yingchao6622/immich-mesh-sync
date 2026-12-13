@@ -375,6 +375,21 @@ impl ImmichClient {
                     "PUT /api/albums/{album_id}/assets returned {status}: {body}"
                 )));
             }
+            let results: Vec<serde_json::Value> = resp
+                .json()
+                .await
+                .map_err(|e| AppError::Immich(format!("相册迁移未确认: {e}")))?;
+            if results.len() != chunk.len()
+                || chunk.iter().any(|id| {
+                    !results.iter().any(|r| {
+                        r["id"].as_str() == Some(id) && r["success"].as_bool() == Some(true)
+                    })
+                })
+            {
+                return Err(AppError::Conflict(format!(
+                    "相册 {album_id} 未确认全部迁移"
+                )));
+            }
         }
         Ok(())
     }
@@ -507,21 +522,17 @@ impl ImmichClient {
     /// (e.g. `Camera`, `Recents`), and smaller albums take priority over larger catch-all albums.
     pub async fn fetch_asset_album_map(
         &self,
-    ) -> AppResult<std::collections::HashMap<String, String>> {
+    ) -> AppResult<(std::collections::HashMap<String, String>, bool)> {
+        let mut complete = true;
         let mut map = std::collections::HashMap::new();
         let url = format!("{}/api/albums", self.base_url);
-        let resp = match self.http.get(&url).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                tracing::warn!("GET /api/albums returned {}, skipping album mapping", r.status());
-                return Ok(map);
-            }
-            Err(e) => {
-                tracing::warn!("GET /api/albums failed ({e}), skipping album mapping");
-                return Ok(map);
-            }
-        };
-
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| AppError::Immich(format!("相册列表不可用: {e}")))?;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct AlbumListItem {
@@ -530,13 +541,10 @@ impl ImmichClient {
             #[serde(default)]
             asset_count: usize,
         }
-        let mut albums: Vec<AlbumListItem> = match resp.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("failed to parse /api/albums response: {e}");
-                return Ok(map);
-            }
-        };
+        let mut albums: Vec<AlbumListItem> = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Immich(format!("相册列表解析失败: {e}")))?;
 
         fn is_generic_album(name: &str) -> bool {
             let lower = name.trim().to_lowercase();
@@ -570,6 +578,15 @@ impl ImmichClient {
                 .fetch_album_asset_ids(&album.id, &album.album_name)
                 .await;
 
+            if asset_ids
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != album.asset_count
+            {
+                complete = false;
+                tracing::warn!("相册 {} 成员不完整，保留已有映射", album.id);
+            }
             let mut assigned = 0usize;
             let total_in_album = asset_ids.len();
             for aid in asset_ids {
@@ -593,7 +610,7 @@ impl ImmichClient {
             album_count,
             map.len()
         );
-        Ok(map)
+        Ok((map, complete))
     }
 
     /// Build a full `immich_asset_id -> Vec<DedupAlbumRef>` mapping containing EVERY non-retention
@@ -605,32 +622,24 @@ impl ImmichClient {
         let mut map: std::collections::HashMap<String, Vec<crate::models::DedupAlbumRef>> =
             std::collections::HashMap::new();
         let url = format!("{}/api/albums", self.base_url);
-        let resp = match self.http.get(&url).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                tracing::warn!("GET /api/albums returned {}, skipping full album mapping", r.status());
-                return Ok(map);
-            }
-            Err(e) => {
-                tracing::warn!("GET /api/albums failed ({e}), skipping full album mapping");
-                return Ok(map);
-            }
-        };
-
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| AppError::Immich(format!("相册列表不可用，停止去重: {e}")))?;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct AlbumListItem {
             id: String,
             album_name: String,
+            asset_count: usize,
         }
-        let albums: Vec<AlbumListItem> = match resp.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("failed to parse /api/albums response: {e}");
-                return Ok(map);
-            }
-        };
-
+        let albums: Vec<AlbumListItem> = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Immich(format!("无法验证相册数量: {e}")))?;
         let ret_id = self.cached_retention_album_id();
         for album in albums {
             if album.album_name == self.retention_album_name
@@ -641,6 +650,17 @@ impl ImmichClient {
             let asset_ids = self
                 .fetch_album_asset_ids(&album.id, &album.album_name)
                 .await;
+            if asset_ids
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != album.asset_count
+            {
+                return Err(AppError::Conflict(format!(
+                    "相册 {} 成员不完整，停止去重",
+                    album.id
+                )));
+            }
             let album_ref = crate::models::DedupAlbumRef {
                 id: album.id.clone(),
                 name: album.album_name.clone(),
@@ -1101,10 +1121,7 @@ impl ImmichClient {
         let file_part = multipart::Part::stream_with_length(body, file_len)
             .file_name(filename.to_string())
             .mime_str(mime_type)
-            .unwrap_or_else(|_| {
-                multipart::Part::stream_with_length(Body::from(Vec::new()), 0)
-                    .file_name(filename.to_string())
-            });
+            .map_err(|e| AppError::BadRequest(format!("无效文件类型: {e}")))?;
 
         let is_v3 = self
             .detect_server_info()
@@ -1240,7 +1257,7 @@ impl ImmichClient {
             .or(dto.is_archived)
             .unwrap_or(false);
         let global_status = if dto.is_trashed.unwrap_or(false) {
-            GlobalStatus::DeletedPermanent
+            GlobalStatus::Trashed
         } else if is_archived {
             GlobalStatus::ArchivedRetention
         } else {
@@ -1324,23 +1341,26 @@ impl ImmichClient {
 
     /// Bootstrap all existing assets from Immich with full metadata (filename, MIME, size, SHA-1, EXIF, album_name).
     /// Uses paginated `POST /api/search/metadata`, falling back to `/api/timeline/buckets` if unsupported.
-    pub async fn fetch_all_timeline_assets(&self) -> AppResult<Vec<ImmichAssetSummary>> {
+    pub async fn fetch_all_timeline_assets(&self) -> AppResult<(Vec<ImmichAssetSummary>, bool)> {
         let mut assets = match self.fetch_all_assets_via_search_metadata().await {
             Ok(Some(list)) => list,
             Ok(None) => self.fetch_all_assets_via_timeline_buckets().await?,
             Err(e) => return Err(e),
         };
 
-        if let Ok(album_map) = self.fetch_asset_album_map().await
-            && !album_map.is_empty() {
+        let complete = match self.fetch_asset_album_map().await {
+            Ok((album_map, complete)) => {
                 for a in &mut assets {
-                    if let Some(name) = album_map.get(&a.id) {
-                        a.album_name = Some(name.clone());
-                    }
+                    a.album_name = album_map.get(&a.id).cloned();
                 }
+                complete
             }
-
-        Ok(assets)
+            Err(e) => {
+                tracing::warn!("保留原有相册映射: {e}");
+                false
+            }
+        };
+        Ok((assets, complete))
     }
 
     async fn fetch_all_assets_via_search_metadata(
@@ -1497,6 +1517,7 @@ impl ImmichClient {
                     });
                 }
 
+                let has_next = parsed.assets.next_page.is_some();
                 let next = parsed.assets.next_page.and_then(|v| match v {
                     serde_json::Value::Number(n) => n.as_u64(),
                     serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
@@ -1504,10 +1525,11 @@ impl ImmichClient {
                 });
 
                 match next {
-                    Some(next_p) if next_p > page && item_count > 0 && page < 10_000 => {
+                    Some(next_p) if next_p == page + 1 && item_count > 0 && page < 10_000 => {
                         page = next_p;
                     }
-                    _ => break,
+                    None if !has_next => break,
+                    _ => return Err(AppError::Immich("对账分页异常，已停止更新".into())),
                 }
             }
         }
@@ -1869,4 +1891,29 @@ pub fn normalize_immich_checksum(raw: &str) -> String {
             return hex::encode(bytes);
         }
     trimmed.to_lowercase()
+}
+
+pub(crate) async fn bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> AppResult<bytes::Bytes> {
+    let too_large = || AppError::BadRequest(format!("转换文件超过 {} MiB", limit / 1024 / 1024));
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err(too_large());
+    }
+    let mut buf = bytes::BytesMut::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| AppError::Immich(e.to_string()))?
+    {
+        if chunk.len() > limit - buf.len() {
+            return Err(too_large());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.freeze())
 }

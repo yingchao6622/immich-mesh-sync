@@ -67,6 +67,7 @@ data class ManifestItemDto(
 
 @Serializable
 data class ManifestRequest(
+    @SerialName("scan_complete") val scanComplete: Boolean,
     @SerialName("device_id") val deviceId: String,
     @SerialName("available_storage_bytes") val availableStorageBytes: Long,
     val items: List<ManifestItemDto>,
@@ -105,6 +106,7 @@ data class PullSummaryDto(
 
 @Serializable
 data class ManifestResponse(
+    @SerialName("manifest_id") val manifestId: String? = null,
     @SerialName("need_hash_local_ids") val needHashLocalIds: List<String>,
     @SerialName("deleted_candidates") val deletedCandidates: List<DeletedCandidateDto>,
     @SerialName("requires_delete_confirm") val requiresDeleteConfirm: Boolean,
@@ -118,6 +120,7 @@ data class ManifestResponse(
 data class ConfirmDeletesRequest(
     @SerialName("device_id") val deviceId: String,
     @SerialName("local_ids") val localIds: List<String>,
+    @SerialName("manifest_id") val manifestId: String? = null,
 )
 
 @Serializable
@@ -257,6 +260,8 @@ class CoordinatorApi(
             .build()
     }
 
+    fun cancelTransfers() = client.dispatcher.cancelAll()
+
     private fun authBuilder(url: String): Request.Builder =
         Request.Builder()
             .url(url)
@@ -308,8 +313,8 @@ class CoordinatorApi(
         }
     }
 
-    fun confirmDeletes(deviceId: String, localIds: List<String>): ConfirmDeletesResponse {
-        val body = json.encodeToString(ConfirmDeletesRequest(deviceId, localIds))
+    fun confirmDeletes(deviceId: String, localIds: List<String>, manifestId: String): ConfirmDeletesResponse {
+        val body = json.encodeToString(ConfirmDeletesRequest(deviceId, localIds, manifestId))
             .toRequestBody(jsonMediaType)
         val httpReq = authBuilder("$base/api/v1/sync/confirm-deletes").post(body).build()
         client.newCall(httpReq).execute().use { resp ->

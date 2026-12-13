@@ -45,7 +45,27 @@ fn detect_heif_converter() -> Option<&'static str> {
     })
 }
 
+struct DeletePlan {
+    id: String,
+    created: std::time::Instant,
+    pairs: HashMap<String, String>,
+}
+
+fn operation_id(prefix: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "{prefix}-{}-{}",
+        Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 pub struct SyncEngine {
+    delete_plans: Arc<std::sync::Mutex<HashMap<String, DeletePlan>>>,
+    deletion_lock: tokio::sync::Mutex<()>,
+    retention_cursor: tokio::sync::Mutex<String>,
+    maintenance_lock: Arc<tokio::sync::Mutex<()>>,
+
     pub config: Config,
     pub store: Arc<Store>,
     pub immich: Arc<ImmichClient>,
@@ -57,7 +77,8 @@ pub struct SyncEngine {
     pub log_buffer: LogBuffer,
     log_mirrored_via_tracing: bool,
     heic_transcode_sem: Arc<tokio::sync::Semaphore>,
-    pub(crate) dedup_cache: Arc<RwLock<Option<dedup::DedupScanCache>>>,
+    dedup_control: tokio::sync::watch::Sender<dedup::Control>,
+    pub(crate) dedup_cache: Arc<RwLock<Option<Arc<dedup::DedupScanCache>>>>,
     pub(crate) dedup_job_status: Arc<RwLock<crate::models::DedupJobStatus>>,
     pub(crate) time_fix_bulk_status: Arc<RwLock<crate::models::TimeFixBulkJobStatus>>,
 }
@@ -88,6 +109,11 @@ impl SyncEngine {
         };
 
         Self {
+            delete_plans: Default::default(),
+            deletion_lock: Default::default(),
+            retention_cursor: Default::default(),
+            maintenance_lock: Default::default(),
+
             config,
             store,
             immich,
@@ -107,6 +133,7 @@ impl SyncEngine {
             log_buffer,
             log_mirrored_via_tracing,
             heic_transcode_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+            dedup_control: tokio::sync::watch::channel(dedup::Control::Run).0,
             dedup_cache: Arc::new(RwLock::new(None)),
             dedup_job_status: Arc::new(RwLock::new(crate::models::DedupJobStatus::default())),
             time_fix_bulk_status: Arc::new(RwLock::new(
@@ -140,8 +167,12 @@ impl SyncEngine {
     }
 
     pub async fn bootstrap_from_immich(&self) -> AppResult<BootstrapResponse> {
-        let summaries = self.immich.fetch_all_timeline_assets().await?;
+        let _guard = self
+            .maintenance_lock
+            .try_lock()
+            .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
         let now = Utc::now().timestamp();
+        let (summaries, albums_complete) = self.immich.fetch_all_timeline_assets().await?;
         let mut active_count = 0usize;
         let mut archived_count = 0usize;
 
@@ -151,7 +182,7 @@ impl SyncEngine {
                 match s.global_status {
                     GlobalStatus::Active => active_count += 1,
                     GlobalStatus::ArchivedRetention => archived_count += 1,
-                    GlobalStatus::DeletedPermanent => {}
+                    GlobalStatus::Trashed | GlobalStatus::DeletedPermanent => {}
                 }
                 AssetRecord {
                     immich_asset_id: s.id,
@@ -172,8 +203,33 @@ impl SyncEngine {
             .collect();
 
         let store = self.store.clone();
+        let _retention = self.retention_cursor.lock().await;
+        let (mut records, missing) = tokio::task::spawn_blocking(move || {
+            let missing = store.missing_before_import(&records, now)?;
+            Ok::<_, AppError>((records, missing))
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+        if records.is_empty() && !missing.is_empty() {
+            return Err(AppError::Conflict("远端清单为空，保留现有索引".into()));
+        }
+        for id in missing {
+            if let Some(remote) = self.immich.get_asset_info(&id).await? {
+                if remote.id != id || remote.global_status != GlobalStatus::Trashed {
+                    return Err(AppError::Conflict(
+                        "远端清单遗漏仍存在的资产，已停止对账".into(),
+                    ));
+                }
+                if let Some(mut row) = self.store.get_asset(&id)? {
+                    row.global_status = GlobalStatus::Trashed;
+                    row.updated_at = now;
+                    records.push(row);
+                }
+            }
+        }
+        let store = self.store.clone();
         let (imported, pruned) = tokio::task::spawn_blocking(move || {
-            store.upsert_assets_batch_authoritative(&records, now)
+            store.upsert_assets_batch_inner(&records, albums_complete, Some(now))
         })
         .await
         .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
@@ -197,11 +253,17 @@ impl SyncEngine {
     /// Runs with bounded concurrency (8 parallel Immich lookups) and tolerates transient
     /// per-asset errors so a momentary Immich hiccup never aborts phone manifest sync.
     pub async fn reconcile_retention_status(&self) -> AppResult<usize> {
+        let mut cursor = self.retention_cursor.lock().await;
+        let after = cursor.clone();
         let store = self.store.clone();
-        let archived_ids =
-            tokio::task::spawn_blocking(move || store.list_archived_retention_asset_ids())
-                .await
-                .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+        let archived_ids = tokio::task::spawn_blocking(move || store.retention_page(&after))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))??;
+        *cursor = if archived_ids.len() == 32 {
+            archived_ids.last().cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         if archived_ids.is_empty() {
             return Ok(0);
@@ -218,7 +280,7 @@ impl SyncEngine {
                     Ok(None) => Some((id, GlobalStatus::DeletedPermanent)),
                     Ok(Some(info)) => match info.global_status {
                         GlobalStatus::Active => Some((id, GlobalStatus::Active)),
-                        GlobalStatus::DeletedPermanent => Some((id, GlobalStatus::DeletedPermanent)),
+                        gs @ (GlobalStatus::Trashed | GlobalStatus::DeletedPermanent) => Some((id, gs)),
                         GlobalStatus::ArchivedRetention => None,
                     },
                     Err(e) => {
@@ -235,21 +297,24 @@ impl SyncEngine {
 
         let mut restored = Vec::new();
         let mut deleted = Vec::new();
+        let mut trashed = Vec::new();
         for h in handles {
             if let Ok(Some((id, target))) = h.await {
                 match target {
                     GlobalStatus::Active => restored.push(id),
                     GlobalStatus::DeletedPermanent => deleted.push(id),
+                    GlobalStatus::Trashed => trashed.push(id),
                     GlobalStatus::ArchivedRetention => {}
                 }
             }
         }
 
         let restored_count = restored.len();
-        if !restored.is_empty() || !deleted.is_empty() {
+        if !restored.is_empty() || !deleted.is_empty() || !trashed.is_empty() {
             let store = self.store.clone();
             tokio::task::spawn_blocking(move || -> AppResult<()> {
                 store.set_global_status_batch(&restored, GlobalStatus::Active)?;
+                store.set_global_status_batch(&trashed, GlobalStatus::Trashed)?;
                 store.set_global_status_batch(&deleted, GlobalStatus::DeletedPermanent)?;
                 Ok(())
             })
@@ -262,6 +327,12 @@ impl SyncEngine {
 
     /// Core 100k-scale manifest diff with deletion circuit breaker.
     pub async fn process_manifest(&self, req: ManifestRequest) -> AppResult<ManifestResponse> {
+        let _guard = self.deletion_lock.lock().await;
+        let plans = self.delete_plans.clone();
+        plans
+            .lock()
+            .map_err(|_| AppError::Internal("plan lock".into()))?
+            .remove(&req.device_id);
         let device_id = req.device_id.clone();
         let store_check = self.store.clone();
         let exists = tokio::task::spawn_blocking({
@@ -297,13 +368,21 @@ impl SyncEngine {
             let mut need_hash_local_ids = Vec::new();
             let mut pending_local_cleanup = Vec::new();
 
+            let mut still_present = std::collections::HashSet::new();
             for item in &req.items {
                 match present_map.remove(&item.local_id) {
                     None => {
                         need_hash_local_ids.push(item.local_id.clone());
                     }
                     Some(known) => {
+                        still_present.insert(known.immich_asset_id.clone());
+                        // MediaStore can reuse local IDs. Never offer a changed file for cleanup.
+                        if known.file_size != item.file_size || known.modified_at != item.modified_at {
+                            need_hash_local_ids.push(item.local_id.clone());
+                            continue;
+                        }
                         match known.global_status {
+                            GlobalStatus::Trashed => continue,
                             GlobalStatus::ArchivedRetention | GlobalStatus::DeletedPermanent => {
                                 // Already archived/deleted by another device -> never re-upload;
                                 // instruct this device to optionally clean its local copy.
@@ -313,14 +392,7 @@ impl SyncEngine {
                                     original_filename: known.original_filename,
                                 });
                             }
-                            GlobalStatus::Active => {
-                                // Only re-hash if the local file itself was edited (size or mtime changed)
-                                if known.file_size != item.file_size
-                                    || known.modified_at != item.modified_at
-                                {
-                                    need_hash_local_ids.push(item.local_id.clone());
-                                }
-                            }
+                            GlobalStatus::Active => {}
                         }
                     }
                 }
@@ -330,7 +402,8 @@ impl SyncEngine {
             // and are no longer in the gallery -> deletion candidates (only for ACTIVE assets).
             let mut deleted_candidates: Vec<DeletedCandidate> = present_map
                 .into_values()
-                .filter(|row| row.global_status == GlobalStatus::Active)
+                .filter(|row| req.scan_complete && row.global_status == GlobalStatus::Active
+                    && !still_present.contains(&row.immich_asset_id))
                 .map(|row| DeletedCandidate {
                     local_id: row.local_id,
                     immich_asset_id: row.immich_asset_id,
@@ -383,7 +456,17 @@ impl SyncEngine {
 
             store.touch_device_sync(&req.device_id)?;
 
+            let manifest_id = if del_count > 0 {
+                let id = operation_id("manifest");
+                let plan = DeletePlan {
+                    id: id.clone(), created: std::time::Instant::now(),
+                    pairs: deleted_candidates.iter().map(|c| (c.local_id.clone(), c.immich_asset_id.clone())).collect(),
+                };
+                plans.lock().map_err(|_| AppError::Internal("plan lock".into()))?.insert(req.device_id.clone(), plan);
+                Some(id)
+            } else { None };
             Ok(ManifestResponse {
+                manifest_id,
                 need_hash_local_ids,
                 deleted_candidates,
                 requires_delete_confirm,
@@ -406,17 +489,52 @@ impl SyncEngine {
         &self,
         req: ConfirmDeletesRequest,
     ) -> AppResult<ConfirmDeletesResponse> {
+        let _guard = self.deletion_lock.lock().await;
+        let _maintenance = self
+            .maintenance_lock
+            .try_lock()
+            .map_err(|_| AppError::Conflict("后台维护任务运行中，请稍后重试".into()))?;
+        let stale = || AppError::Conflict("删除预览已失效或设备映射改变，请重新扫描".into());
+        let plan = {
+            let mut plans = self.delete_plans.lock().map_err(|_| stale())?;
+            let plan = plans.get(&req.device_id).ok_or_else(stale)?;
+            if Some(&plan.id) != req.manifest_id.as_ref()
+                || plan.created.elapsed() > Duration::from_secs(900)
+            {
+                return Err(stale());
+            }
+            plans.remove(&req.device_id).ok_or_else(stale)?
+        };
         let store = self.store.clone();
         let did = req.device_id.clone();
-        let lids = req.local_ids.clone();
-
+        let lids = req.local_ids;
         let pairs = tokio::task::spawn_blocking(move || {
-            store.resolve_device_local_ids_to_assets(&did, &lids)
+            let pairs = store.resolve_device_local_ids_to_assets(&did, &lids)?;
+            let selected: std::collections::HashSet<_> = lids.iter().collect();
+            if selected.len() != plan.pairs.len()
+                || pairs.len() != lids.len()
+                || lids.len() != selected.len()
+                || pairs
+                    .iter()
+                    .any(|(lid, aid)| plan.pairs.get(lid) != Some(aid))
+            {
+                return Err(stale());
+            }
+            let targets: std::collections::HashSet<_> = plan.pairs.values().collect();
+            if store.list_device_present_assets(&did)?.iter().any(|row| {
+                targets.contains(&row.immich_asset_id)
+                    && (row.global_status != GlobalStatus::Active
+                        || !selected.contains(&row.local_id))
+            }) {
+                return Err(stale());
+            }
+            Ok(pairs)
         })
         .await
-        .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
-
-        let asset_ids: Vec<String> = pairs.iter().map(|(_, aid)| aid.clone()).collect();
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+        let mut asset_ids: Vec<_> = pairs.iter().map(|(_, aid)| aid.clone()).collect();
+        asset_ids.sort();
+        asset_ids.dedup();
         let album_id = self.immich.archive_and_add_to_retention(&asset_ids).await?;
 
         let store = self.store.clone();
@@ -450,19 +568,23 @@ impl SyncEngine {
             let store = self.store.clone();
             let sha_clone = norm_sha1.clone();
             let payload_clone = norm_payload.clone();
-            let found = tokio::task::spawn_blocking(move || -> AppResult<Option<(String, GlobalStatus)>> {
-                if let Some((aid, gs)) = store.lookup_asset_by_sha1(&sha_clone)? {
-                    if gs != GlobalStatus::DeletedPermanent {
-                        return Ok(Some((aid, gs)));
-                    }
-                    if let Some(ref psha) = payload_clone
-                        && let Some(live) = store.lookup_active_or_archived_by_payload_sha1(psha)? {
+            let found = tokio::task::spawn_blocking(
+                move || -> AppResult<Option<(String, GlobalStatus)>> {
+                    if let Some((aid, gs)) = store.lookup_asset_by_sha1(&sha_clone)? {
+                        if matches!(gs, GlobalStatus::Active | GlobalStatus::ArchivedRetention) {
+                            return Ok(Some((aid, gs)));
+                        }
+                        if let Some(ref psha) = payload_clone
+                            && let Some(live) =
+                                store.lookup_active_or_archived_by_payload_sha1(psha)?
+                        {
                             return Ok(Some(live));
                         }
-                    return Ok(Some((aid, gs)));
-                }
-                if let Some(ref psha) = payload_clone
-                    && let Some(live) = store.lookup_active_or_archived_by_payload_sha1(psha)? {
+                        return Ok(None);
+                    }
+                    if let Some(ref psha) = payload_clone
+                        && let Some(live) = store.lookup_active_or_archived_by_payload_sha1(psha)?
+                    {
                         return Ok(Some(live));
                     }
                 Ok(None)
@@ -565,10 +687,16 @@ impl SyncEngine {
                         .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
                     gs
                 } else {
-                    existing
-                        .map(|a| a.global_status)
-                        .unwrap_or(GlobalStatus::Active)
+                    missing_local_ids.push(item.local_id);
+                    continue;
                 };
+                if matches!(
+                    global_status,
+                    GlobalStatus::Trashed | GlobalStatus::DeletedPermanent
+                ) {
+                    missing_local_ids.push(item.local_id);
+                    continue;
+                }
 
                 let rec = DeviceAssetRecord {
                     device_id: req.device_id.clone(),
@@ -616,7 +744,7 @@ impl SyncEngine {
         raw_sha1: String,
         album_name: Option<String>,
         temp_file_path: &Path,
-        live_video_path: Option<&Path>,
+        live_video_path: Option<(&Path, bool)>,
     ) -> AppResult<UploadResponse> {
         let now = Utc::now().timestamp();
         let norm_sha1 = raw_sha1.to_lowercase();
@@ -625,7 +753,11 @@ impl SyncEngine {
             .filter(|s| !s.is_empty());
 
         let payload_sha1 = if media_type == MediaType::Image {
-            compute_image_payload_sha1_file(temp_file_path)
+            let _permit = self.media_slot().await?;
+            let source = temp_file_path.to_owned();
+            tokio::task::spawn_blocking(move || compute_image_payload_sha1_file(&source))
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?
         } else {
             None
         };
@@ -634,12 +766,17 @@ impl SyncEngine {
         let alias_hit = {
             let store = self.store.clone();
             let sha = norm_sha1.clone();
-            let psha = payload_sha1.clone();
+            let psha = if live_video_path.is_none() {
+                payload_sha1.clone()
+            } else {
+                None
+            };
             tokio::task::spawn_blocking(move || -> AppResult<Option<(String, GlobalStatus)>> {
                 if let Some((aid, gs)) = store.lookup_asset_by_sha1(&sha)?
-                    && gs != GlobalStatus::DeletedPermanent {
-                        return Ok(Some((aid, gs)));
-                    }
+                    && matches!(gs, GlobalStatus::Active | GlobalStatus::ArchivedRetention)
+                {
+                    return Ok(Some((aid, gs)));
+                }
                 if let Some(ref p) = psha
                     && let Some(live) = store.lookup_active_or_archived_by_payload_sha1(p)? {
                         return Ok(Some(live));
@@ -659,6 +796,39 @@ impl SyncEngine {
                     .map_err(|e| AppError::Internal(format!("join error: {e}")))??
             };
 
+            if let Some((video, _)) = live_video_path {
+                use sha1::{Digest, Sha1};
+                use tokio::io::AsyncReadExt;
+                let remote = self
+                    .immich
+                    .get_asset_info(&existing_id)
+                    .await?
+                    .filter(|a| a.raw_sha1 == norm_sha1 && a.global_status == GlobalStatus::Active)
+                    .and_then(|a| a.live_photo_video_id)
+                    .ok_or_else(|| {
+                        AppError::Conflict("静态图已存在，实况关系缺失，未标记备份成功".into())
+                    })?;
+                let mut input = tokio::fs::File::open(video).await?;
+                let mut buf = vec![0; 128 * 1024];
+                let mut hash = Sha1::new();
+                loop {
+                    let n = input.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buf[..n]);
+                }
+                let digest = hex::encode(hash.finalize());
+                if !self.immich.get_asset_info(&remote).await?.is_some_and(|v| {
+                    v.global_status == GlobalStatus::Active && v.raw_sha1 == digest
+                }) || existing
+                    .as_ref()
+                    .and_then(|r| r.live_photo_video_id.as_ref())
+                    != Some(&remote)
+                {
+                    return Err(AppError::Conflict("实况视频有冲突，未标记备份成功".into()));
+                }
+            }
             let rec = DeviceAssetRecord {
                 device_id,
                 local_id,
@@ -720,20 +890,28 @@ impl SyncEngine {
         // upload the companion video to Immich first so the still image links to it via livePhotoVideoId.
         let mut uploaded_live_video_id: Option<String> = None;
         if media_type == MediaType::Image
-            && let Some(lv_path) = live_video_path
+            && let Some((lv_path, quicktime)) = live_video_path
         {
             let stem = std::path::Path::new(&original_filename)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("live_photo");
-            let video_filename = format!("{stem}.mp4");
+            let video_filename = if quicktime {
+                format!("{stem}.mov")
+            } else {
+                format!("{stem}.mp4")
+            };
             let video_device_asset_id = format!("{device_asset_id}:live");
             match self
                 .immich
                 .upload_asset_file(
                     lv_path,
                     &video_filename,
-                    "video/mp4",
+                    if quicktime {
+                        "video/quicktime"
+                    } else {
+                        "video/mp4"
+                    },
                     &device_id,
                     &video_device_asset_id,
                     created_dt,
@@ -745,13 +923,7 @@ impl SyncEngine {
                 Ok(vid_out) => {
                     uploaded_live_video_id = Some(vid_out.id);
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        "companion live photo video upload failed for '{}': {} (continuing with still image)",
-                        original_filename,
-                        e
-                    );
-                }
+                Err(e) => return Err(e),
             }
         }
 
@@ -769,6 +941,12 @@ impl SyncEngine {
             )
             .await?;
 
+        if let Some(expected) = &uploaded_live_video_id {
+            let confirmed = self.immich.get_asset_info(&outcome.id).await?;
+            if confirmed.and_then(|a| a.live_photo_video_id).as_ref() != Some(expected) {
+                return Err(AppError::Conflict("实况视频关联未确认，请重试".into()));
+            }
+        }
         if let Some(ref album) = clean_album
             && let Err(e) = self.immich.ensure_album_and_add_asset(album, &outcome.id).await
         {
@@ -955,6 +1133,7 @@ impl SyncEngine {
             };
 
         Ok(AdminOverviewResponse {
+            separate_admin: self.config.admin_token.is_some(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             immich_base_url: self.config.immich_base_url.clone(),
             immich_reachable,
@@ -1080,6 +1259,20 @@ impl SyncEngine {
         &self,
         asset_ids: Vec<String>,
     ) -> AppResult<RestoreRetentionResponse> {
+        let _guard = self
+            .maintenance_lock
+            .try_lock()
+            .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
+        let _retention = self.retention_cursor.lock().await;
+        for id in &asset_ids {
+            if self
+                .store
+                .get_asset(id)?
+                .is_none_or(|a| a.global_status != GlobalStatus::ArchivedRetention)
+            {
+                return Err(AppError::Conflict("留存状态已变化，请刷新列表".into()));
+            }
+        }
         if asset_ids.is_empty() {
             return Ok(RestoreRetentionResponse { restored_count: 0 });
         }
@@ -1099,11 +1292,25 @@ impl SyncEngine {
     }
 
     /// Soft-deletes retention assets into Immich Trash (`force: false`) and marks them
-    /// `DELETED_PERMANENT` in the coordinator state machine.
+    /// `TRASHED` in the coordinator state machine.
     pub async fn trash_retention_assets(
         &self,
         asset_ids: Vec<String>,
     ) -> AppResult<TrashRetentionResponse> {
+        let _guard = self
+            .maintenance_lock
+            .try_lock()
+            .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
+        let _retention = self.retention_cursor.lock().await;
+        for id in &asset_ids {
+            if self
+                .store
+                .get_asset(id)?
+                .is_none_or(|a| a.global_status != GlobalStatus::ArchivedRetention)
+            {
+                return Err(AppError::Conflict("留存状态已变化，请刷新列表".into()));
+            }
+        }
         if asset_ids.is_empty() {
             return Ok(TrashRetentionResponse { trashed_count: 0 });
         }
@@ -1111,7 +1318,7 @@ impl SyncEngine {
         let count = asset_ids.len();
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
-            store.set_global_status_batch(&asset_ids, GlobalStatus::DeletedPermanent)
+            store.set_global_status_batch(&asset_ids, GlobalStatus::Trashed)
         })
         .await
         .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
@@ -1123,11 +1330,16 @@ impl SyncEngine {
     }
 
     pub async fn delete_device(&self, device_id: &str) -> AppResult<DeleteDeviceResponse> {
+        let _guard = self.deletion_lock.lock().await;
         let did = device_id.trim().to_string();
         if did.is_empty() {
             return Err(AppError::BadRequest("device_id cannot be empty".to_string()));
         }
         let store = self.store.clone();
+        self.delete_plans
+            .lock()
+            .map_err(|_| AppError::Internal("plan lock".into()))?
+            .remove(&did);
         let did_for_db = did.clone();
         let (removed_dev, removed_links) =
             tokio::task::spawn_blocking(move || store.delete_device(&did_for_db))
@@ -1146,6 +1358,14 @@ impl SyncEngine {
         })
     }
 
+    pub async fn media_slot(&self) -> AppResult<tokio::sync::OwnedSemaphorePermit> {
+        self.heic_transcode_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AppError::Internal("media semaphore closed".into()))
+    }
+
     /// Opt-in full-resolution HEIC -> high-quality JPG conversion powered by `heif-convert` /
     /// `heif-dec` (bounded to 2 concurrent transcodes). Preserves existing EXIF or losslessly
     /// injects `canonical_taken_at` when missing.
@@ -1155,17 +1375,10 @@ impl SyncEngine {
         patch_exif: bool,
         canonical_taken_at: i64,
         tz_offset_seconds: i32,
-    ) -> AppResult<Vec<u8>> {
+    ) -> AppResult<(Vec<u8>, bool)> {
         let bin = detect_heif_converter().ok_or_else(|| {
             AppError::Internal("heif-convert is not installed on this coordinator".to_string())
         })?;
-
-        let _permit = self
-            .heic_transcode_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| AppError::Internal("transcode semaphore closed".to_string()))?;
 
         let temp_root = self.config.temp_dir();
         tokio::fs::create_dir_all(&temp_root).await?;
@@ -1177,6 +1390,7 @@ impl SyncEngine {
         let status = tokio::time::timeout(
             Duration::from_secs(60),
             tokio::process::Command::new(bin)
+                .kill_on_drop(true)
                 .arg("-q")
                 .arg("95")
                 .arg(&in_path)
@@ -1221,7 +1435,10 @@ impl SyncEngine {
             }
         };
 
-        let mut jpg_bytes = tokio::fs::read(&resolved_out).await?;
+        if tokio::fs::metadata(&resolved_out).await?.len() > 80 * 1024 * 1024 {
+            return Err(AppError::BadRequest("转码输出超过 80 MiB".into()));
+        }
+        let jpg_bytes = tokio::fs::read(&resolved_out).await?;
         if jpg_bytes.len() < 4 || jpg_bytes[0] != 0xFF || jpg_bytes[1] != 0xD8 {
             return Err(AppError::Internal(
                 "HEIC transcode output is not a valid JPEG".to_string(),
@@ -1231,11 +1448,11 @@ impl SyncEngine {
         if patch_exif && canonical_taken_at > 0
             && let Some(patched) =
                 inject_jpeg_exif_lossless(&jpg_bytes, canonical_taken_at, tz_offset_seconds)
-            {
-                jpg_bytes = patched;
-            }
+        {
+            return Ok((patched, true));
+        }
 
-        Ok(jpg_bytes)
+        Ok((jpg_bytes, false))
     }
 
     /// Starts an incremental background task that streams unindexed active JPEG/PNG assets from
@@ -1319,6 +1536,7 @@ impl SyncEngine {
         let cancel_flag = self.payload_index_cancel.clone();
         let immich = self.immich.clone();
         let store_bg = self.store.clone();
+        let media = self.heic_transcode_sem.clone();
 
         tokio::spawn(async move {
             let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
@@ -1338,6 +1556,7 @@ impl SyncEngine {
                 }
                 let immich = immich.clone();
                 let store = store_bg.clone();
+                let media = media.clone();
                 let status_arc = status_arc.clone();
                 let cancel_flag = cancel_flag.clone();
 
@@ -1352,8 +1571,12 @@ impl SyncEngine {
                         Failed,
                     }
 
+                    let Ok(_slot) = media.acquire().await else {
+                        return;
+                    };
                     let outcome = match immich.download_original(&asset_id).await {
-                        Ok(resp) => match resp.bytes().await {
+                        Ok(resp) => match crate::immich::bounded_body(resp, 80 * 1024 * 1024).await
+                        {
                             Ok(bytes) => {
                                 let psha = tokio::task::spawn_blocking(move || {
                                     compute_image_payload_sha1(&bytes)
@@ -1381,11 +1604,14 @@ impl SyncEngine {
                                 } else {
                                     let aid = asset_id.clone();
                                     let ts = Utc::now().timestamp();
-                                    let _ = tokio::task::spawn_blocking(move || {
+                                    match tokio::task::spawn_blocking(move || {
                                         store.mark_payload_skipped(&aid, ts)
                                     })
-                                    .await;
-                                    Outcome::Skipped
+                                    .await
+                                    {
+                                        Ok(Ok(())) => Outcome::Skipped,
+                                        _ => Outcome::Failed,
+                                    }
                                 }
                             }
                             Err(_) => Outcome::Failed,
@@ -1421,7 +1647,12 @@ impl SyncEngine {
             }
 
             for h in handles {
-                let _ = h.await;
+                if h.await.is_err()
+                    && let Ok(mut st) = status_arc.write()
+                {
+                    st.failed += 1;
+                    st.processed += 1;
+                }
             }
 
             let stopped = cancel_flag.load(Ordering::SeqCst);
@@ -1737,12 +1968,25 @@ impl SyncEngine {
         &self,
         req: crate::models::TimeFixApplyRequest,
     ) -> AppResult<crate::models::TimeFixApplyResponse> {
-        static BATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let _lock = self
+            .maintenance_lock
+            .try_lock()
+            .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
+        self.apply_time_chunk(req, operation_id("tf")).await
+    }
+
+    async fn apply_time_chunk(
+        &self,
+        req: crate::models::TimeFixApplyRequest,
+        batch_id: String,
+    ) -> AppResult<crate::models::TimeFixApplyResponse> {
         if req.items.is_empty() {
             return Err(AppError::BadRequest("items must not be empty".to_string()));
         }
-        let seq = BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let batch_id = format!("tf-{}-{seq}", Utc::now().format("%Y%m%d%H%M%S"));
+        let mut ids = std::collections::HashSet::new();
+        if req.items.iter().any(|it| !ids.insert(&it.immich_asset_id)) {
+            return Err(AppError::BadRequest("重复的修复资产".into()));
+        }
         let batch_note = req
             .batch_note
             .as_deref()
@@ -1792,6 +2036,19 @@ impl SyncEngine {
                     return ApplyOutcome::Failed(format!("{}: 资产不存在", item.immich_asset_id));
                 };
 
+                let companion = if let Some(vid) = &row.live_photo_video_id {
+                    match store.get_asset_for_time_fix(vid) {
+                        Ok(Some(video)) => Some(video),
+                        _ => {
+                            return ApplyOutcome::Failed(format!(
+                                "{}: 缺少伴生视频原始时间，请先对账",
+                                row.original_filename
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
                 let new_tz = item.new_tz_offset.unwrap_or(row.tz_offset_seconds);
                 let Some(iso_str) =
                     crate::exifnorm::format_rfc3339_with_offset(item.new_taken_at, new_tz)
@@ -1851,34 +2108,31 @@ impl SyncEngine {
                     }
                 }
 
-                // Keep companion Live Photo video timestamp aligned in Immich as well
                 let mut companion_updated = false;
-                if let Some(ref vid_id) = row.live_photo_video_id {
-                    match immich.update_asset_datetime(vid_id, &iso_str).await {
-                        Ok(()) => {
-                            companion_updated = true;
-                            let store_v = store.clone();
-                            let vid_clone = vid_id.clone();
-                            if let Err(e) = tokio::task::spawn_blocking(move || {
-                                store_v.update_asset_taken_at(
-                                    &vid_clone,
-                                    new_ts,
-                                    new_tz,
-                                    Some(new_tz),
-                                    ExifStatus::Ok,
-                                )
-                            })
-                            .await
-                            {
-                                tracing::warn!("companion live video SQLite update failed for {vid_id}: {e}");
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!("companion live video Immich update failed for {vid_id}: {e}");
-                        }
+                if let Some(video) = companion {
+                    if let Err(e) = immich
+                        .update_asset_datetime(&video.immich_asset_id, &iso_str)
+                        .await
+                    {
+                        return ApplyOutcome::Failed(format!("主图已更新，伴生视频失败: {e}"));
                     }
+                    if let Err(e) = store.apply_asset_time_fix_and_record_history(
+                        &batch_id,
+                        &video.immich_asset_id,
+                        &video.original_filename,
+                        video.canonical_taken_at,
+                        video.tz_offset_seconds,
+                        video.tz_offset_explicit,
+                        video.exif_status,
+                        new_ts,
+                        new_tz,
+                        ExifStatus::Ok,
+                        "实况伴生视频",
+                    ) {
+                        return ApplyOutcome::Failed(format!("伴生视频已更新，本地记录失败: {e}"));
+                    }
+                    companion_updated = true;
                 }
-
                 ApplyOutcome::Updated { companion_updated }
             }));
         }
@@ -1923,11 +2177,13 @@ impl SyncEngine {
     pub async fn list_time_fix_history(
         &self,
         limit: usize,
+        offset: usize,
     ) -> AppResult<crate::models::TimeFixHistoryResponse> {
         let store = self.store.clone();
-        let batches = tokio::task::spawn_blocking(move || store.list_time_fix_batches(limit))
-            .await
-            .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+        let batches =
+            tokio::task::spawn_blocking(move || store.list_time_fix_batches(limit, offset))
+                .await
+                .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
         Ok(crate::models::TimeFixHistoryResponse { batches })
     }
 
@@ -1935,6 +2191,10 @@ impl SyncEngine {
         &self,
         batch_id: &str,
     ) -> AppResult<crate::models::TimeFixUndoResponse> {
+        let _lock = self
+            .maintenance_lock
+            .try_lock()
+            .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
         let bid = batch_id.trim().to_string();
         if bid.is_empty() {
             return Err(AppError::BadRequest("batch_id must not be empty".to_string()));
@@ -1971,6 +2231,25 @@ impl SyncEngine {
                     Err(_) => return UndoOutcome::Failed(format!("{}: semaphore closed", row.original_filename)),
                 };
 
+                match immich.get_asset_info(&row.immich_asset_id).await {
+                    Ok(Some(current)) if current.taken_at == row.new_taken_at => {}
+                    _ => {
+                        return UndoOutcome::Failed(format!(
+                            "{}: 无法验证远端当前时间或已发生修改",
+                            row.original_filename
+                        ));
+                    }
+                }
+                match store.can_undo(&row) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return UndoOutcome::Failed(format!(
+                            "{}: 已有后续修改，跳过撤销",
+                            row.original_filename
+                        ));
+                    }
+                    Err(e) => return UndoOutcome::Failed(e.to_string()),
+                }
                 let Some(iso_str) =
                     crate::exifnorm::format_rfc3339_with_offset(row.old_taken_at, row.old_tz_offset)
                 else {
@@ -2014,36 +2293,8 @@ impl SyncEngine {
                     }
                 }
 
-                // Also revert companion live video if present
-                let store_check = store.clone();
-                let aid_check = row.immich_asset_id.clone();
-                if let Ok(Ok(Some(asset_row))) = tokio::task::spawn_blocking(move || {
-                    store_check.get_asset_for_time_fix(&aid_check)
-                })
-                .await
-                    && let Some(ref vid_id) = asset_row.live_photo_video_id
-                {
-                    match immich.update_asset_datetime(vid_id, &iso_str).await {
-                        Ok(()) => {
-                            let store_v = store.clone();
-                            let vid_clone = vid_id.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                store_v.update_asset_taken_at(
-                                    &vid_clone,
-                                    old_ts,
-                                    old_tz,
-                                    old_exp,
-                                    ExifStatus::Ok,
-                                )
-                            })
-                            .await;
-                        }
-                        Err(e) => {
-                            tracing::warn!("companion live video revert failed for {vid_id}: {e}");
-                        }
-                    }
-                }
-
+                // Companion assets have their own before/after rows. Never infer an
+                // unknown historical video timestamp from its still.
                 UndoOutcome::Reverted
             }));
         }

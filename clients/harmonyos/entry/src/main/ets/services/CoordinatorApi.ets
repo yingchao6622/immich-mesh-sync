@@ -32,6 +32,30 @@ interface JsonRequestHeaders {
   'Accept': string;
 }
 
+@Concurrent
+function prepareUploadWorker(uri: string, destination: string, size: number): boolean {
+  const source: fileIo.File = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+  try {
+    const output: fileIo.File = fileIo.openSync(destination,
+      fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+    try {
+      const buffer: ArrayBuffer = new ArrayBuffer(256 * 1024);
+      let total: number = 0;
+      while (true) {
+        const read: number = fileIo.readSync(source.fd, buffer);
+        if (read <= 0) break;
+        if (fileIo.writeSync(output.fd, buffer, { length: read }) !== read) return false;
+        total += read;
+      }
+      return total === size && total > 0;
+    } finally {
+      fileIo.closeSync(output);
+    }
+  } finally {
+    fileIo.closeSync(source);
+  }
+}
+
 interface AuthOnlyHeaders {
   'Authorization': string;
 }
@@ -317,8 +341,9 @@ export class CoordinatorApi {
     );
   }
 
-  async confirmDeletes(deviceId: string, localIds: string[]): Promise<ConfirmDeletesResponse> {
+  async confirmDeletes(deviceId: string, localIds: string[], manifestId: string): Promise<ConfirmDeletesResponse> {
     const payload: ConfirmDeletesRequest = {
+      manifest_id: manifestId,
       device_id: deviceId,
       local_ids: localIds
     };
@@ -369,29 +394,10 @@ export class CoordinatorApi {
     const tempId: string = util.generateRandomUUID(true).replace(/-/g, '').substring(0, 12);
     const tmpPath: string = `${tmpDir}/${tempId}.upload`;
 
-    let srcFile: fileIo.File | null = null;
-    let dstFile: fileIo.File | null = null;
     const req: http.HttpRequest = http.createHttp();
-
     try {
-      srcFile = fileIo.openSync(item.uri, fileIo.OpenMode.READ_ONLY);
-      dstFile = fileIo.openSync(
-        tmpPath,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
-      );
-      const buf: ArrayBuffer = new ArrayBuffer(256 * 1024);
-      while (true) {
-        const readLen: number = fileIo.readSync(srcFile.fd, buf);
-        if (readLen <= 0) {
-          break;
-        }
-        fileIo.writeSync(dstFile.fd, buf, { length: readLen });
-      }
-      fileIo.closeSync(srcFile);
-      srcFile = null;
-      fileIo.closeSync(dstFile);
-      dstFile = null;
-
+      const ready: boolean = await taskpool.execute(prepareUploadWorker, item.uri, tmpPath, item.fileSize) as boolean;
+      if (!ready) throw new Error('上传临时文件长度不匹配');
       const formParts: http.MultiFormData[] = [
         { name: 'device_id', contentType: 'text/plain', data: deviceId },
         { name: 'local_id', contentType: 'text/plain', data: item.localId },
@@ -420,9 +426,11 @@ export class CoordinatorApi {
               filePath: liveVideoPath,
               remoteFileName: `${stem}.mp4`
             });
+          } else {
+            throw new Error("动态视频不存在");
           }
         } catch (_) {
-          // Proceed with still upload only
+          throw new Error("动态视频不可用，未上传静态图");
         }
       }
 
@@ -462,22 +470,10 @@ export class CoordinatorApi {
       if (onBytesTransferred !== undefined && item.fileSize > lastSent) {
         onBytesTransferred(item.fileSize - lastSent);
       }
-      return JSON.parse(text) as UploadResponse;
+      const result: UploadResponse = JSON.parse(text) as UploadResponse;
+      if (item.isMovingPhoto && !result.live_photo_video_id) throw new Error('动态视频未确认');
+      return result;
     } finally {
-      if (srcFile !== null) {
-        try {
-          fileIo.closeSync(srcFile);
-        } catch (_) {
-          // ignore
-        }
-      }
-      if (dstFile !== null) {
-        try {
-          fileIo.closeSync(dstFile);
-        } catch (_) {
-          // ignore
-        }
-      }
       req.off('dataSendProgress');
       req.destroy();
       safeUnlink(tmpPath);

@@ -89,3 +89,25 @@ CREATE INDEX IF NOT EXISTS idx_time_fix_history_batch
     ON time_fix_history(batch_id);
 
 
+
+CREATE INDEX IF NOT EXISTS idx_time_fix_asset_history ON time_fix_history(immich_asset_id, id) WHERE reverted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_assets_retention_check ON assets(immich_asset_id)
+    WHERE global_status IN ('ARCHIVED_RETENTION','TRASHED');
+
+CREATE TABLE IF NOT EXISTS dedup_history (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    scan_id         TEXT NOT NULL,
+    group_id        TEXT NOT NULL,
+    keep_id         TEXT NOT NULL,
+    targets         TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    trashed_count   INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL,
+    UNIQUE(scan_id, group_id)
+);
+
+CREATE TABLE IF NOT EXISTS ignored_dedup_groups (
+    group_id TEXT PRIMARY KEY,
+    ignored_at INTEGER NOT NULL
+);
