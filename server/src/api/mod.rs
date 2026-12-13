@@ -71,8 +71,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/admin/backup", get(handle_admin_backup))
         .route("/api/v1/admin/time-fix/scan", get(handle_time_fix_scan))
         .route("/api/v1/admin/time-fix/apply", post(handle_time_fix_apply))
+        .route(
+            "/api/v1/admin/time-fix/apply-filtered",
+            post(handle_time_fix_apply_filtered),
+        )
+        .route(
+            "/api/v1/admin/time-fix/job-status",
+            get(handle_time_fix_job_status),
+        )
         .route("/api/v1/admin/time-fix/history", get(handle_time_fix_history))
         .route("/api/v1/admin/time-fix/undo", post(handle_time_fix_undo))
+        .route("/api/v1/admin/dedup/scan", get(handle_dedup_scan))
+        .route("/api/v1/admin/dedup/execute", post(handle_dedup_execute))
+        .route("/api/v1/admin/dedup/job-status", get(handle_dedup_job_status))
         .route("/api/v1/devices/register", post(handle_register_device))
         .route(
             "/api/v1/sync/manifest",
@@ -351,6 +362,42 @@ async fn handle_time_fix_undo(
 ) -> AppResult<Json<crate::models::TimeFixUndoResponse>> {
     let res = state.engine.undo_time_fix_batch(&req.batch_id).await?;
     Ok(Json(res))
+}
+
+async fn handle_time_fix_apply_filtered(
+    State(state): State<AppState>,
+    Json(req): Json<crate::models::TimeFixBulkApplyRequest>,
+) -> AppResult<Json<crate::models::TimeFixBulkJobStatus>> {
+    let res = state.engine.start_time_fix_apply_filtered(req).await?;
+    Ok(Json(res))
+}
+
+async fn handle_time_fix_job_status(
+    State(state): State<AppState>,
+) -> AppResult<Json<crate::models::TimeFixBulkJobStatus>> {
+    Ok(Json(state.engine.time_fix_bulk_status()))
+}
+
+async fn handle_dedup_scan(
+    State(state): State<AppState>,
+    Query(query): Query<crate::models::DedupScanQuery>,
+) -> AppResult<Json<crate::models::DedupScanResponse>> {
+    let res = state.engine.scan_dedup_candidates(query).await?;
+    Ok(Json(res))
+}
+
+async fn handle_dedup_execute(
+    State(state): State<AppState>,
+    Json(req): Json<crate::models::DedupExecuteRequest>,
+) -> AppResult<Json<crate::models::DedupJobStatus>> {
+    let res = state.engine.start_dedup_execute(req).await?;
+    Ok(Json(res))
+}
+
+async fn handle_dedup_job_status(
+    State(state): State<AppState>,
+) -> AppResult<Json<crate::models::DedupJobStatus>> {
+    Ok(Json(state.engine.dedup_job_status()))
 }
 
 async fn handle_admin_delete_device(

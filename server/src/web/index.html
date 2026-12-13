@@ -262,6 +262,35 @@
       gap: 10px; padding: 12px 14px; border-radius: 12px;
       background: var(--surface-2); border: 1px solid var(--border); margin-bottom: 8px;
     }
+    .job-banner {
+      margin-bottom: 12px; padding: 12px 14px; border-radius: 12px;
+      background: rgba(59,130,246,0.12); border: 1px solid rgba(59,130,246,0.38);
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .job-banner-bar {
+      height: 8px; border-radius: 999px; background: rgba(148,163,184,0.2); overflow: hidden;
+    }
+    .job-banner-fill {
+      height: 100%; background: var(--primary); width: 0%; transition: width 0.25s ease;
+    }
+    .dedup-group {
+      background: var(--surface-2); border: 1px solid var(--border);
+      border-radius: 14px; padding: 12px 14px; margin-bottom: 10px;
+    }
+    .dedup-group.selected { border-color: var(--primary); background: rgba(59,130,246,0.08); }
+    .dedup-group-hd {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 8px; margin-bottom: 10px;
+    }
+    .dedup-members {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px;
+    }
+    .dedup-member {
+      display: flex; gap: 10px; padding: 10px; border-radius: 10px;
+      background: var(--surface); border: 1px solid var(--border); align-items: flex-start;
+    }
+    .dedup-member.keep { border-color: rgba(34,197,94,0.65); background: rgba(34,197,94,0.06); }
+    .dedup-member.trash { border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.05); }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -322,6 +351,9 @@
       </button>
       <button id="tabTimeFix" class="nav-tab" data-tab="timefix">
         时间与 EXIF 修复 <span id="navTfBadge" class="nav-badge">-</span>
+      </button>
+      <button id="tabDedup" class="nav-tab" data-tab="dedup">
+        安全去重 <span id="navDedupBadge" class="nav-badge">-</span>
       </button>
     </nav>
 
@@ -540,7 +572,16 @@
           </div>
           <div class="tf-tool-group">
             <button id="tfApplyBtn" class="btn primary" disabled>应用修复到 Immich（0）</button>
+            <button id="tfApplyAllBtn" class="btn" title="对当前筛选条件下的所有页资产批量套用文件名建议时间（后台限流执行，支持一键撤销）">对当前筛选全部应用</button>
           </div>
+        </div>
+
+        <div id="tfJobBanner" class="job-banner hidden">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;">
+            <strong id="tfJobText">批量时间修复进行中...</strong>
+            <span id="tfJobStats" class="mono muted">0 / 0</span>
+          </div>
+          <div class="job-banner-bar"><div id="tfJobFill" class="job-banner-fill"></div></div>
         </div>
 
         <div id="tfEmpty" class="muted hidden" style="padding: 24px 0; text-align:center;">
@@ -552,6 +593,95 @@
           <button id="tfPrevPageBtn" class="btn sm" disabled>← 上一页</button>
           <span id="tfPageInfo" class="muted mono">第 1 / 1 页</span>
           <button id="tfNextPageBtn" class="btn sm" disabled>下一页 →</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- Safe Deduplication Workbench Panel -->
+    <div id="panelDedup" class="hidden">
+      <div class="tf-stats">
+        <div class="tf-stat-card active" data-tier="all">
+          <div class="tf-stat-title">全部安全真重复</div>
+          <div id="ddCntAll" class="tf-stat-num" style="color:var(--primary);">-</div>
+          <div id="ddSubAll" class="tf-stat-desc">点击扫描预览（仅移入回收站）</div>
+        </div>
+        <div class="tf-stat-card" data-tier="t1">
+          <div class="tf-stat-title">T1 像素级完全一致</div>
+          <div id="ddCntT1" class="tf-stat-num" style="color:var(--green);">-</div>
+          <div class="tf-stat-desc">去 EXIF 纯像素 SHA-1 相同（零误判）</div>
+        </div>
+        <div class="tf-stat-card" data-tier="t2">
+          <div class="tf-stat-title">T2 同名真副本（含视频）</div>
+          <div id="ddCntT2" class="tf-stat-num" style="color:var(--amber);">-</div>
+          <div class="tf-stat-desc">完全同名 + 体积相近 / 重复组内同名</div>
+        </div>
+        <div class="tf-stat-card" data-tier="t3">
+          <div class="tf-stat-title">T3 AI 精确到秒严筛</div>
+          <div id="ddCntT3" class="tf-stat-num" style="color:#38bdf8;">-</div>
+          <div class="tf-stat-desc">AI 重复 + 拍摄秒一致 + 分辨率一致</div>
+        </div>
+        <div class="tf-stat-card" data-tier="info" style="cursor:default;opacity:0.9;">
+          <div class="tf-stat-title">已拦截疑似误判 AI 组</div>
+          <div id="ddCntSkipped" class="tf-stat-num" style="color:var(--muted);">-</div>
+          <div id="ddSubSkipped" class="tf-stat-desc">相似截图/不同日期地图已安全跳过</div>
+        </div>
+      </div>
+
+      <section class="card">
+        <div class="card-hd">
+          <div>
+            <h2>安全去重工作台（匹配 <span id="ddMatchedTotal">0</span> 组）</h2>
+            <p class="muted" style="margin:4px 0 0; font-size:12px;">
+              100% 走 Immich REST API · 优先保留「在相册中 / 时间正常 / 含 EXIF」原件 · 删前自动迁移相册 · 500 条/批移入回收站（30 天可恢复）。
+            </p>
+          </div>
+          <div class="actions-row">
+            <button id="ddRescanBtn" class="btn primary sm">重新扫描重复项</button>
+          </div>
+        </div>
+
+        <div class="tf-filters">
+          <select id="ddMediaFilter" class="select" title="按媒体类型过滤">
+            <option value="ALL">全部类型</option>
+            <option value="IMAGE">仅图片</option>
+            <option value="VIDEO">仅视频</option>
+          </select>
+          <input id="ddSearchInput" class="input" type="search" placeholder="搜索文件名或相册..." />
+        </div>
+
+        <div class="tf-batch-bar">
+          <div class="tf-tool-group">
+            <button id="ddSelectAllBtn" class="btn sm">全选当前页</button>
+            <button id="ddClearSelBtn" class="btn sm">取消选择</button>
+            <span id="ddSelCount" class="pill">已选 0 组</span>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;">
+              <input id="ddMigrateAlbumsChk" type="checkbox" checked style="accent-color:var(--primary);" />
+              删前自动迁移相册到保留项
+            </label>
+          </div>
+          <div class="tf-tool-group">
+            <button id="ddExecSelBtn" class="btn danger" disabled>移入回收站（0 组）</button>
+            <button id="ddExecAllBtn" class="btn" title="对当前筛选条件下的所有安全重复组按 500 条/批移入 Immich 回收站">按当前筛选全部安全清理</button>
+          </div>
+        </div>
+
+        <div id="ddJobBanner" class="job-banner hidden">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;">
+            <strong id="ddJobText">安全去重清理进行中...</strong>
+            <span id="ddJobStats" class="mono muted">0 / 0</span>
+          </div>
+          <div class="job-banner-bar"><div id="ddJobFill" class="job-banner-fill"></div></div>
+        </div>
+
+        <div id="ddEmpty" class="muted hidden" style="padding: 24px 0; text-align:center;">
+          当前筛选条件下未发现需要清理的安全重复组。
+        </div>
+        <div id="ddList"></div>
+
+        <div id="ddPager" class="actions-row" style="justify-content:center; margin-top:14px;">
+          <button id="ddPrevPageBtn" class="btn sm" disabled>← 上一页</button>
+          <span id="ddPageInfo" class="muted mono">第 1 / 1 页</span>
+          <button id="ddNextPageBtn" class="btn sm" disabled>下一页 →</button>
         </div>
       </section>
     </div>
@@ -608,6 +738,7 @@
     const selectedIds = new Set();
     const retBlobUrls = [];
     const tfBlobUrls = [];
+    const dedupBlobUrls = [];
     let lightboxBlobUrl = null;
     let currentLightboxItem = null;
 
@@ -659,6 +790,10 @@
       while (tfBlobUrls.length) URL.revokeObjectURL(tfBlobUrls.pop());
     }
 
+    function revokeDedupBlobs() {
+      while (dedupBlobUrls.length) URL.revokeObjectURL(dedupBlobUrls.pop());
+    }
+
     function revokeLightboxBlob() {
       if (lightboxBlobUrl) {
         URL.revokeObjectURL(lightboxBlobUrl);
@@ -672,6 +807,7 @@
         const blob = await resp.blob();
         const url = URL.createObjectURL(blob);
         if (bucket === "tf") tfBlobUrls.push(url);
+        else if (bucket === "dedup") dedupBlobUrls.push(url);
         else if (bucket === "lightbox") {
           revokeLightboxBlob();
           lightboxBlobUrl = url;
@@ -1235,8 +1371,11 @@
       $("panelOverview").classList.toggle("hidden", tabName !== "overview");
       $("panelRetention").classList.toggle("hidden", tabName !== "retention");
       $("panelTimeFix").classList.toggle("hidden", tabName !== "timefix");
+      $("panelDedup").classList.toggle("hidden", tabName !== "dedup");
       if (tabName === "timefix" && !tfLoadedOnce) {
         loadTimeFixScan(true);
+      } else if (tabName === "dedup" && !ddLoadedOnce) {
+        loadDedupScan(false, true);
       }
     }
     document.querySelectorAll(".nav-tab").forEach((btn) => {
@@ -1621,11 +1760,11 @@
       }
     }
 
-    document.querySelectorAll(".tf-stat-card").forEach((card) => {
+    document.querySelectorAll("#panelTimeFix .tf-stat-card").forEach((card) => {
       card.addEventListener("click", () => {
         tfCategory = card.dataset.cat;
         $("tfRuleFilter").value = "";
-        document.querySelectorAll(".tf-stat-card").forEach((c) => c.classList.toggle("active", c === card));
+        document.querySelectorAll("#panelTimeFix .tf-stat-card").forEach((c) => c.classList.toggle("active", c === card));
         loadTimeFixScan(true);
       });
     });
@@ -1834,6 +1973,378 @@
     $("tfHistoryBackdrop").addEventListener("click", (e) => {
       if (e.target === $("tfHistoryBackdrop")) $("tfHistoryBackdrop").style.display = "none";
     });
+
+    // ===== Time Fix Cross-Page Bulk Apply =====
+    let tfBulkTimer = null;
+    async function pollTfBulkJob() {
+      try {
+        const resp = await apiFetch("/api/v1/admin/time-fix/job-status");
+        const st = await resp.json();
+        const banner = $("tfJobBanner");
+        if (st.running || (st.total_items > 0 && st.finished_at)) {
+          banner.classList.remove("hidden");
+          const pct = st.total_items > 0 ? Math.min(100, Math.round((st.processed_items / st.total_items) * 100)) : 0;
+          $("tfJobFill").style.width = `${pct}%`;
+          $("tfJobStats").textContent = `${st.processed_items} / ${st.total_items}（成功 ${st.updated_count}，失败 ${st.failed_count}）`;
+          $("tfJobText").textContent = st.running
+            ? "批量时间修复后台执行中（安全限流，可随时按批次撤销）..."
+            : `✅ 批量时间修复完成：成功 ${st.updated_count} 项${st.companion_updated_count > 0 ? `（含实况 ${st.companion_updated_count} 项）` : ""}${st.failed_count > 0 ? `，失败 ${st.failed_count} 项` : ""}`;
+        }
+        if (st.running) {
+          clearTimeout(tfBulkTimer);
+          tfBulkTimer = setTimeout(pollTfBulkJob, 1500);
+        } else if (tfBulkTimer) {
+          clearTimeout(tfBulkTimer);
+          tfBulkTimer = null;
+          await Promise.all([loadTimeFixScan(true), loadLogs()]);
+        }
+      } catch (_) {}
+    }
+
+    $("tfApplyAllBtn").addEventListener("click", async () => {
+      if (tfTotalMatched <= 0) {
+        showToast("当前筛选条件下没有可修复的资产", true);
+        return;
+      }
+      if (!confirm(`确认对当前筛选条件下的全部 ${tfTotalMatched.toLocaleString()} 项资产批量应用「文件名建议时间」？\n\n· 仅修改有文件名建议且与当前时间不同的资产\n· 后台分批限流写入 Immich（不改原图字节），且全部写入「修复历史与撤销」支持一键恢复。`)) {
+        return;
+      }
+      const payload = {
+        category: tfCategory,
+        min_delta_secs: Number($("tfMinDelta").value || "3600"),
+        direction: $("tfDirection").value || "earlier",
+        album: $("tfAlbumFilter").value || null,
+        media_type: $("tfMediaFilter").value !== "ALL" ? $("tfMediaFilter").value : null,
+        rule: $("tfRuleFilter").value || null,
+        q: $("tfSearchInput").value.trim() || null,
+        date_from: $("tfDateFrom").value ? datetimeLocalToEpoch(`${$("tfDateFrom").value}T00:00:00`, tfDefaultTz) : null,
+        date_to: $("tfDateTo").value ? datetimeLocalToEpoch(`${$("tfDateTo").value}T23:59:59`, tfDefaultTz) : null,
+      };
+      try {
+        const resp = await apiFetch("/api/v1/admin/time-fix/apply-filtered", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const st = await resp.json();
+        showToast(`🚀 已启动跨页批量时间修复：共 ${st.total_items.toLocaleString()} 项`);
+        pollTfBulkJob();
+      } catch (err) {
+        showToast(`启动批量时间修复失败：${err.message}`, true);
+      }
+    });
+
+    // ===== Safe Deduplication Workbench =====
+    let ddLoadedOnce = false;
+    let ddTier = "all";
+    let ddPageOffset = 0;
+    const DD_PAGE_SIZE = 30;
+    let ddTotalMatched = 0;
+    let ddItems = [];
+    let ddSelected = new Set();
+    let ddSearchTimer = null;
+    let ddJobTimer = null;
+
+    function updateDdBatchBar() {
+      const cnt = ddSelected.size;
+      $("ddSelCount").textContent = `已选 ${cnt} 组`;
+      $("ddExecSelBtn").textContent = `移入回收站（${cnt} 组）`;
+      $("ddExecSelBtn").disabled = cnt === 0;
+    }
+
+    function renderDedupList() {
+      revokeDedupBlobs();
+      const box = $("ddList");
+      box.innerHTML = "";
+      $("ddMatchedTotal").textContent = ddTotalMatched.toLocaleString();
+      $("ddEmpty").classList.toggle("hidden", ddItems.length > 0);
+
+      const totalPages = Math.max(1, Math.ceil(ddTotalMatched / DD_PAGE_SIZE));
+      const curPage = Math.floor(ddPageOffset / DD_PAGE_SIZE) + 1;
+      $("ddPageInfo").textContent = `第 ${curPage} / ${totalPages} 页`;
+      $("ddPrevPageBtn").disabled = ddPageOffset <= 0;
+      $("ddNextPageBtn").disabled = ddPageOffset + DD_PAGE_SIZE >= ddTotalMatched;
+
+      for (const g of ddItems) {
+        const card = document.createElement("div");
+        card.className = "dedup-group" + (ddSelected.has(g.group_id) ? " selected" : "");
+        card.dataset.gid = g.group_id;
+
+        const hd = document.createElement("div");
+        hd.className = "dedup-group-hd";
+        const left = document.createElement("div");
+        left.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.style.cssText = "width:18px;height:18px;accent-color:var(--primary);cursor:pointer;";
+        cb.checked = ddSelected.has(g.group_id);
+        cb.addEventListener("change", () => {
+          if (cb.checked) ddSelected.add(g.group_id);
+          else ddSelected.delete(g.group_id);
+          card.classList.toggle("selected", cb.checked);
+          updateDdBatchBar();
+        });
+        const tierBadge = document.createElement("span");
+        tierBadge.className = "tf-tag " + (g.tier === "T1" ? "ok" : g.tier === "T2" ? "warn" : "info");
+        tierBadge.textContent = g.tier;
+        const reasonSpan = document.createElement("span");
+        reasonSpan.style.cssText = "font-size:13px;font-weight:700;";
+        reasonSpan.textContent = g.match_reason;
+        left.appendChild(cb);
+        left.appendChild(tierBadge);
+        left.appendChild(reasonSpan);
+
+        const right = document.createElement("div");
+        right.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+        const szTag = document.createElement("span");
+        szTag.className = "tf-tag ok mono";
+        szTag.textContent = `可释放 ${fmtBytes(g.reclaimable_bytes)}`;
+        right.appendChild(szTag);
+        if (g.albums_to_migrate && g.albums_to_migrate.length > 0) {
+          const migTag = document.createElement("span");
+          migTag.className = "tf-tag info";
+          migTag.textContent = `将迁移 ${g.albums_to_migrate.length} 个相册: ${g.albums_to_migrate.map((a) => a.name).join(", ")}`;
+          right.appendChild(migTag);
+        }
+        hd.appendChild(left);
+        hd.appendChild(right);
+        card.appendChild(hd);
+
+        const membersGrid = document.createElement("div");
+        membersGrid.className = "dedup-members";
+
+        for (const m of g.items) {
+          const mEl = document.createElement("div");
+          mEl.className = "dedup-member " + (m.keep ? "keep" : "trash");
+
+          const thumb = document.createElement("div");
+          thumb.className = "tf-thumb";
+          const ph = document.createElement("div");
+          ph.className = "ret-thumb-placeholder";
+          ph.textContent = "...";
+          thumb.appendChild(ph);
+          thumb.addEventListener("click", () => openLightbox({
+            immich_asset_id: m.immich_asset_id,
+            original_filename: m.original_filename,
+            media_type: m.media_type,
+            file_size: m.file_size,
+          }, "dedup"));
+
+          const meta = document.createElement("div");
+          meta.style.cssText = "min-width:0;flex:1;";
+          const topLine = document.createElement("div");
+          topLine.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+          const actBadge = document.createElement("span");
+          actBadge.className = "tf-tag " + (m.keep ? "ok" : "err");
+          actBadge.textContent = m.keep ? "保留" : "移入回收站";
+          const fname = document.createElement("span");
+          fname.className = "mono";
+          fname.style.cssText = "font-size:12px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px;";
+          fname.textContent = m.original_filename;
+          fname.title = m.original_filename;
+          topLine.appendChild(actBadge);
+          topLine.appendChild(fname);
+
+          const detail = document.createElement("div");
+          detail.className = "muted mono";
+          detail.style.cssText = "font-size:11px;margin-top:4px;";
+          const resStr = m.width > 0 && m.height > 0 ? ` · ${m.width}×${m.height}` : "";
+          detail.textContent = `${fmtBytes(m.file_size)}${resStr} · ${fmtTimeWithTz(m.taken_at, m.tz_offset_seconds)}`;
+
+          const tags = document.createElement("div");
+          tags.className = "tf-tags";
+          const decTag = document.createElement("span");
+          decTag.className = "tf-tag";
+          decTag.textContent = m.decision_reason;
+          tags.appendChild(decTag);
+          if (m.albums && m.albums.length > 0) {
+            const albTag = document.createElement("span");
+            albTag.className = "tf-tag info";
+            albTag.textContent = `相册(${m.albums.length}): ${m.albums.map((a) => a.name).join(", ")}`;
+            tags.appendChild(albTag);
+          } else {
+            const noAlb = document.createElement("span");
+            noAlb.className = "tf-tag";
+            noAlb.textContent = "0 个相册";
+            tags.appendChild(noAlb);
+          }
+          if (m.has_time_anomaly) {
+            const anom = document.createElement("span");
+            anom.className = "tf-tag warn";
+            anom.textContent = "时间异常";
+            tags.appendChild(anom);
+          }
+
+          meta.appendChild(topLine);
+          meta.appendChild(detail);
+          meta.appendChild(tags);
+          mEl.appendChild(thumb);
+          mEl.appendChild(meta);
+          membersGrid.appendChild(mEl);
+
+          fetchThumbBlobUrl(m.immich_asset_id, "thumbnail", "dedup").then((url) => {
+            if (url && ph.isConnected) {
+              const img = document.createElement("img");
+              img.src = url;
+              img.alt = m.original_filename;
+              ph.replaceWith(img);
+            } else if (ph.isConnected) {
+              ph.textContent = "无";
+            }
+          });
+        }
+
+        card.appendChild(membersGrid);
+        box.appendChild(card);
+      }
+      updateDdBatchBar();
+    }
+
+    async function loadDedupScan(forceRefresh = false, resetPage = true) {
+      if (resetPage) ddPageOffset = 0;
+      ddSelected.clear();
+      const params = new URLSearchParams();
+      params.set("tier", ddTier);
+      params.set("limit", String(DD_PAGE_SIZE));
+      params.set("offset", String(ddPageOffset));
+      if (forceRefresh) params.set("refresh", "true");
+      const mt = $("ddMediaFilter").value;
+      if (mt && mt !== "ALL") params.set("media_type", mt);
+      const q = $("ddSearchInput").value.trim();
+      if (q) params.set("q", q);
+
+      const rescanBtn = $("ddRescanBtn");
+      if (forceRefresh) {
+        rescanBtn.disabled = true;
+        rescanBtn.textContent = "正在扫描全库与 Immich...";
+      }
+      try {
+        const resp = await apiFetch(`/api/v1/admin/dedup/scan?${params.toString()}`);
+        const data = await resp.json();
+        ddLoadedOnce = true;
+        ddTotalMatched = data.total_matched;
+        ddItems = data.items || [];
+        const s = data.summary;
+        $("ddCntAll").textContent = s.total_groups.toLocaleString();
+        $("ddSubAll").textContent = `待清理 ${s.total_trash_candidates.toLocaleString()} 项 · 可释放 ${fmtBytes(s.reclaimable_bytes)}`;
+        $("ddCntT1").textContent = s.t1_groups.toLocaleString();
+        $("ddCntT2").textContent = s.t2_groups.toLocaleString();
+        $("ddCntT3").textContent = s.t3_groups.toLocaleString();
+        $("ddCntSkipped").textContent = s.immich_skipped_false_positive_groups.toLocaleString();
+        $("ddSubSkipped").textContent = `Immich 原始 ${s.immich_raw_groups.toLocaleString()} 组中已安全拦截`;
+        $("navDedupBadge").textContent = s.total_groups > 0 ? String(s.total_groups) : "OK";
+        renderDedupList();
+      } catch (err) {
+        showToast(`重复项扫描失败：${err.message}`, true);
+      } finally {
+        rescanBtn.disabled = false;
+        rescanBtn.textContent = "重新扫描重复项";
+      }
+    }
+
+    async function pollDedupJob() {
+      try {
+        const resp = await apiFetch("/api/v1/admin/dedup/job-status");
+        const st = await resp.json();
+        const banner = $("ddJobBanner");
+        if (st.running || (st.total_groups > 0 && st.finished_at)) {
+          banner.classList.remove("hidden");
+          const pct = st.total_trash_assets > 0 ? Math.min(100, Math.round(((st.trashed_count + st.failed_count) / st.total_trash_assets) * 100)) : 0;
+          $("ddJobFill").style.width = `${pct}%`;
+          $("ddJobStats").textContent = `已清理 ${st.trashed_count} / ${st.total_trash_assets} 项（迁移相册 ${st.albums_migrated_count} 次，失败 ${st.failed_count}）`;
+          $("ddJobText").textContent = st.running
+            ? "安全去重清理后台执行中（500 条/批移入 Immich 回收站）..."
+            : `✅ 安全去重完成：已移入 Immich 回收站 ${st.trashed_count} 项${st.albums_migrated_count > 0 ? `，自动迁移相册 ${st.albums_migrated_count} 次` : ""}${st.failed_count > 0 ? `，失败 ${st.failed_count} 项` : ""}`;
+        }
+        if (st.running) {
+          clearTimeout(ddJobTimer);
+          ddJobTimer = setTimeout(pollDedupJob, 1500);
+        } else if (ddJobTimer) {
+          clearTimeout(ddJobTimer);
+          ddJobTimer = null;
+          await Promise.all([loadDedupScan(false, true), loadLogs()]);
+        }
+      } catch (_) {}
+    }
+
+    document.querySelectorAll("#panelDedup .tf-stat-card").forEach((card) => {
+      if (card.dataset.tier === "info") return;
+      card.addEventListener("click", () => {
+        ddTier = card.dataset.tier;
+        document.querySelectorAll("#panelDedup .tf-stat-card").forEach((c) => {
+          if (c.dataset.tier !== "info") c.classList.toggle("active", c === card);
+        });
+        loadDedupScan(false, true);
+      });
+    });
+
+    $("ddRescanBtn").addEventListener("click", () => loadDedupScan(true, true));
+    $("ddMediaFilter").addEventListener("change", () => loadDedupScan(false, true));
+    $("ddSearchInput").addEventListener("input", () => {
+      clearTimeout(ddSearchTimer);
+      ddSearchTimer = setTimeout(() => loadDedupScan(false, true), 280);
+    });
+    $("ddPrevPageBtn").addEventListener("click", () => {
+      ddPageOffset = Math.max(0, ddPageOffset - DD_PAGE_SIZE);
+      loadDedupScan(false, false);
+    });
+    $("ddNextPageBtn").addEventListener("click", () => {
+      if (ddPageOffset + DD_PAGE_SIZE < ddTotalMatched) {
+        ddPageOffset += DD_PAGE_SIZE;
+        loadDedupScan(false, false);
+      }
+    });
+    $("ddSelectAllBtn").addEventListener("click", () => {
+      document.querySelectorAll(".dedup-group").forEach((el) => {
+        ddSelected.add(el.dataset.gid);
+        el.classList.add("selected");
+        const cb = el.querySelector('input[type="checkbox"]');
+        if (cb) cb.checked = true;
+      });
+      updateDdBatchBar();
+    });
+    $("ddClearSelBtn").addEventListener("click", () => {
+      ddSelected.clear();
+      document.querySelectorAll(".dedup-group").forEach((el) => {
+        el.classList.remove("selected");
+        const cb = el.querySelector('input[type="checkbox"]');
+        if (cb) cb.checked = false;
+      });
+      updateDdBatchBar();
+    });
+
+    async function runDedupExecute(applyAllFiltered) {
+      const migrateAlbums = $("ddMigrateAlbumsChk").checked;
+      const countText = applyAllFiltered
+        ? `当前筛选的全部 ${ddTotalMatched.toLocaleString()} 组`
+        : `已勾选的 ${ddSelected.size} 组`;
+      if (!confirm(`确认清理 ${countText} 重复项？\n\n· 仅移入 Immich 回收站（force: false，30 天内随时可恢复）\n· 后端自动按 500 条/批切片，避免 10MB 报错\n· ${migrateAlbums ? "删除前自动将被删副本的相册归属迁移到保留项" : "已关闭相册迁移"}`)) {
+        return;
+      }
+      const payload = {
+        group_ids: applyAllFiltered ? [] : [...ddSelected],
+        apply_all_filtered: applyAllFiltered,
+        tier: ddTier,
+        media_type: $("ddMediaFilter").value !== "ALL" ? $("ddMediaFilter").value : null,
+        q: $("ddSearchInput").value.trim() || null,
+        migrate_albums: migrateAlbums,
+      };
+      try {
+        const resp = await apiFetch("/api/v1/admin/dedup/execute", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const st = await resp.json();
+        showToast(`🚀 安全去重已启动：${st.total_groups} 组，待移入回收站 ${st.total_trash_assets} 项`);
+        pollDedupJob();
+      } catch (err) {
+        showToast(`启动安全去重失败：${err.message}`, true);
+      }
+    }
+
+    $("ddExecSelBtn").addEventListener("click", () => runDedupExecute(false));
+    $("ddExecAllBtn").addEventListener("click", () => runDedupExecute(true));
 
     if (authToken) {
       bootApp();

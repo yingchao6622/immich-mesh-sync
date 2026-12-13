@@ -2919,5 +2919,306 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     }
 }
 
+#[tokio::test]
+async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
+    use std::sync::Mutex;
+
+    type TrashBatchLog = Arc<Mutex<Vec<(Vec<String>, bool)>>>;
+    type AlbumMigLog = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+    let trashed_batches: TrashBatchLog = Arc::new(Mutex::new(Vec::new()));
+    let migrated_albums: AlbumMigLog = Arc::new(Mutex::new(Vec::new()));
+    let updated_times: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let tb_c = trashed_batches.clone();
+    let ma_c = migrated_albums.clone();
+    let ut_c = updated_times.clone();
+
+    let app_mock = Router::new()
+        .route("/api/server/version", get(|| async { Json(json!({"major": 3, "minor": 4, "patch": 0})) }))
+        .route(
+            "/api/albums",
+            get(|| async {
+                Json(json!([
+                    { "id": "alb-trip", "albumName": "Trip", "assetCount": 2 },
+                    { "id": "alb-maps", "albumName": "Maps", "assetCount": 1 },
+                    { "id": "alb-extra", "albumName": "Extra", "assetCount": 1 }
+                ]))
+            }),
+        )
+        .route(
+            "/api/albums/{id}",
+            get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+                let assets = match id.as_str() {
+                    "alb-trip" => json!([{"id": "amap-orig"}, {"id": "t1-a"}]),
+                    "alb-maps" => json!([{"id": "amap-orig"}]),
+                    "alb-extra" => json!([{"id": "t1-b"}]),
+                    _ => json!([]),
+                };
+                Json(json!({ "id": id, "albumName": id, "assets": assets }))
+            }),
+        )
+        .route(
+            "/api/albums/{id}/assets",
+            put(move |axum::extract::Path(id): axum::extract::Path<String>, Json(body): Json<Value>| {
+                let ma = ma_c.clone();
+                async move {
+                    let ids: Vec<String> = body["ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_string())
+                        .collect();
+                    ma.lock().unwrap().push((id, ids));
+                    Json(json!([]))
+                }
+            }),
+        )
+        .route(
+            "/api/duplicates",
+            get(|| async {
+                Json(json!([
+                    // Group 1 (AI FALSE POSITIVE): Hotel screenshots 21s apart -> MUST BE SKIPPED
+                    {
+                        "duplicateId": "dup-fp-hotel",
+                        "assets": [
+                            {
+                                "id": "fp-hotel-1",
+                                "type": "IMAGE",
+                                "originalFileName": "Screenshot_20250501-120000_Hotel.jpg",
+                                "fileCreatedAt": "2025-05-01T04:00:00Z",
+                                "exifInfo": { "fileSizeInByte": 300000, "exifImageWidth": 1080, "exifImageHeight": 2400, "dateTimeOriginal": "2025-05-01T12:00:00+08:00" }
+                            },
+                            {
+                                "id": "fp-hotel-2",
+                                "type": "IMAGE",
+                                "originalFileName": "Screenshot_20250501-120021_Hotel.jpg",
+                                "fileCreatedAt": "2025-05-01T04:00:21Z",
+                                "exifInfo": { "fileSizeInByte": 305000, "exifImageWidth": 1080, "exifImageHeight": 2400, "dateTimeOriginal": "2025-05-01T12:00:21+08:00" }
+                            }
+                        ]
+                    },
+                    // Group 2 (T2a): Same filename Amap screenshot where original is SMALLER (722 KiB) but in 2 albums,
+                    // while copy is LARGER (724 KiB) in 0 albums with broken date -> MUST KEEP amap-orig!
+                    {
+                        "duplicateId": "dup-amap",
+                        "assets": [
+                            {
+                                "id": "amap-orig",
+                                "type": "IMAGE",
+                                "originalFileName": "Screenshot_20220227-074408_Amap.jpg",
+                                "fileCreatedAt": "2022-02-26T23:44:08Z",
+                                "exifInfo": { "fileSizeInByte": 739448, "exifImageWidth": 1080, "exifImageHeight": 2400, "dateTimeOriginal": "2022-02-27T07:44:08+08:00" }
+                            },
+                            {
+                                "id": "amap-copy",
+                                "type": "IMAGE",
+                                "originalFileName": "Screenshot_20220227-074408_Amap.jpg",
+                                "fileCreatedAt": "2022-08-12T10:00:00Z",
+                                "exifInfo": { "fileSizeInByte": 742299, "exifImageWidth": 1080, "exifImageHeight": 2400, "dateTimeOriginal": "2022-08-12T18:00:00+08:00" }
+                            }
+                        ]
+                    },
+                    // Group 3 (T3): Different filenames, exact same second + exact same resolution
+                    {
+                        "duplicateId": "dup-t3",
+                        "assets": [
+                            {
+                                "id": "t3-a",
+                                "type": "IMAGE",
+                                "originalFileName": "IMG_20240101_100000.jpg",
+                                "fileCreatedAt": "2024-01-01T02:00:00Z",
+                                "exifInfo": { "fileSizeInByte": 4000000, "exifImageWidth": 4000, "exifImageHeight": 3000, "dateTimeOriginal": "2024-01-01T10:00:00+08:00", "make": "Xiaomi" }
+                            },
+                            {
+                                "id": "t3-b",
+                                "type": "IMAGE",
+                                "originalFileName": "renamed_copy.jpg",
+                                "fileCreatedAt": "2024-01-01T02:00:00Z",
+                                "exifInfo": { "fileSizeInByte": 2000000, "exifImageWidth": 4000, "exifImageHeight": 3000, "dateTimeOriginal": "2024-01-01T10:00:00+08:00" }
+                            }
+                        ]
+                    }
+                ]))
+            }),
+        )
+        .route(
+            "/api/assets",
+            axum::routing::delete(move |Json(body): Json<Value>| {
+                let tb = tb_c.clone();
+                async move {
+                    let ids: Vec<String> = body["ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_string())
+                        .collect();
+                    let force = body["force"].as_bool().unwrap_or(true);
+                    tb.lock().unwrap().push((ids, force));
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        )
+        .route(
+            "/api/assets/{id}",
+            put(move |axum::extract::Path(id): axum::extract::Path<String>, Json(body): Json<Value>| {
+                let ut = ut_c.clone();
+                async move {
+                    if let Some(dt) = body["dateTimeOriginal"].as_str() {
+                        ut.lock().unwrap().push((id, dt.to_string()));
+                    }
+                    Json(json!({ "ok": true }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app_mock).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(format!("http://{addr}"), &tmp);
+    let now = Utc::now().timestamp();
+
+    // Seed T1 pixel-identical pair (t1-a in alb-trip, t1-b in alb-extra -> alb-extra must migrate to t1-a!)
+    // Seed T2b global video duplicate (not in Immich /api/duplicates): vid-good (normal 19:30:17) vs vid-bad (+8h shifted)
+    let vid_normal = 1_707_478_217; // 2024-02-09 19:30:17 +08:00
+    for (id, fname, media, size, psha, taken, tz, es) in [
+        ("t1-a", "IMG_20240601_120000.jpg", MediaType::Image, 2_000_000, Some("payload:pixel-sha-identical"), 1_717_214_400, Some(28800), ExifStatus::Ok),
+        ("t1-b", "wx_saved_copy.jpg", MediaType::Image, 1_999_500, Some("payload:pixel-sha-identical#t1-b"), 1_717_214_400, Some(28800), ExifStatus::MissingExif),
+        ("vid-good", "VID_20240209_192905_DOLBY.mp4", MediaType::Video, 443_000_000, None, vid_normal, Some(28800), ExifStatus::Ok),
+        ("vid-bad", "VID_20240209_192905_DOLBY.mp4", MediaType::Video, 443_000_128, None, vid_normal + 28801, Some(0), ExifStatus::Ok),
+        ("bulk-tf-1", "VID_20240512_021303.mp4", MediaType::Video, 10_000_000, None, 1_751_330_087, Some(0), ExifStatus::Ok),
+    ] {
+        engine
+            .store
+            .upsert_asset(&AssetRecord {
+                immich_asset_id: id.to_string(),
+                raw_sha1: format!("raw-{id}"),
+                media_type: media,
+                mime_type: if media == MediaType::Video { "video/mp4".to_string() } else { "image/jpeg".to_string() },
+                original_filename: fname.to_string(),
+                file_size: size,
+                canonical_taken_at: taken,
+                tz_offset_seconds: tz,
+                exif_status: es,
+                global_status: GlobalStatus::Active,
+                live_photo_video_id: None,
+                album_name: None,
+                updated_at: now,
+            })
+            .unwrap();
+        if let Some(p) = psha {
+            engine
+                .store
+                .upsert_hash_alias(p, id, coordinator::models::HashAliasKind::ImagePayload, now)
+                .unwrap();
+        }
+    }
+
+    // 1. Scan duplicates
+    let (st, scan_val) = send_json(&app, "GET", "/api/v1/admin/dedup/scan?refresh=true", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let scan: coordinator::models::DedupScanResponse = serde_json::from_value(scan_val).unwrap();
+    assert_eq!(scan.summary.immich_raw_groups, 3);
+    assert_eq!(scan.summary.immich_skipped_false_positive_groups, 1, "hotel screenshots 21s apart must be skipped");
+    assert_eq!(scan.summary.t1_groups, 1);
+    assert_eq!(scan.summary.t2_groups, 2, "Amap T2a + 423 MiB video T2b");
+    assert_eq!(scan.summary.t3_groups, 1);
+    assert_eq!(scan.summary.total_groups, 4);
+
+    // Verify anti-largest-file retention on Amap: keeps 722 KiB amap-orig (2 albums), trashes 724 KiB amap-copy!
+    let amap_g = scan.items.iter().find(|g| g.keep_asset_id == "amap-orig").expect("must keep amap-orig");
+    assert_eq!(amap_g.trash_asset_ids, vec!["amap-copy".to_string()]);
+
+    // Verify 423 MiB video T2b: keeps normal-time vid-good, trashes +8h shifted vid-bad!
+    let vid_g = scan.items.iter().find(|g| g.keep_asset_id == "vid-good").expect("must keep vid-good");
+    assert_eq!(vid_g.trash_asset_ids, vec!["vid-bad".to_string()]);
+
+    // Verify T1 album migration: keeps t1-a (Ok EXIF + alb-trip), schedules alb-extra migration from t1-b!
+    let t1_g = scan.items.iter().find(|g| g.tier == "T1").unwrap();
+    assert_eq!(t1_g.keep_asset_id, "t1-a");
+    assert_eq!(t1_g.albums_to_migrate.len(), 1);
+    assert_eq!(t1_g.albums_to_migrate[0].id, "alb-extra");
+
+    // 2. Execute all filtered safe duplicates
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/dedup/execute",
+        json!({ "apply_all_filtered": true, "tier": "all", "migrate_albums": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Poll until background dedup job finishes
+    let mut final_dd = coordinator::models::DedupJobStatus::default();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let (st, v) = send_json(&app, "GET", "/api/v1/admin/dedup/job-status", json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        final_dd = serde_json::from_value(v).unwrap();
+        if !final_dd.running && final_dd.finished_at.is_some() {
+            break;
+        }
+    }
+    assert!(!final_dd.running);
+    assert_eq!(final_dd.trashed_count, 4);
+    assert_eq!(final_dd.albums_migrated_count, 1);
+    assert_eq!(final_dd.failed_count, 0);
+
+    // Confirm album migration called PUT /api/albums/alb-extra/assets with t1-a
+    {
+        let ma = migrated_albums.lock().unwrap();
+        assert_eq!(ma.len(), 1);
+        assert_eq!(ma[0].0, "alb-extra");
+        assert_eq!(ma[0].1, vec!["t1-a".to_string()]);
+    }
+    // Confirm soft-delete used force=false and NEVER touched fp-hotel-1/2
+    {
+        let tb = trashed_batches.lock().unwrap();
+        assert!(!tb.is_empty());
+        assert!(tb.iter().all(|(_, force)| !force));
+        let all_trashed: Vec<String> = tb.iter().flat_map(|(ids, _)| ids.clone()).collect();
+        assert!(all_trashed.contains(&"amap-copy".to_string()));
+        assert!(all_trashed.contains(&"vid-bad".to_string()));
+        assert!(all_trashed.contains(&"t1-b".to_string()));
+        assert!(all_trashed.contains(&"t3-b".to_string()));
+        assert!(!all_trashed.contains(&"fp-hotel-1".to_string()));
+        assert!(!all_trashed.contains(&"fp-hotel-2".to_string()));
+    }
+
+    // 3. Test Time Fix cross-page bulk apply on remaining bulk-tf-1
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/apply-filtered",
+        json!({ "category": "filename_mismatch", "min_delta_secs": 3600, "direction": "earlier" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mut final_tf = coordinator::models::TimeFixBulkJobStatus::default();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let (st, v) = send_json(&app, "GET", "/api/v1/admin/time-fix/job-status", json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        final_tf = serde_json::from_value(v).unwrap();
+        if !final_tf.running && final_tf.finished_at.is_some() {
+            break;
+        }
+    }
+    assert!(!final_tf.running);
+    assert_eq!(final_tf.updated_count, 1);
+    assert_eq!(final_tf.failed_count, 0);
+    {
+        let ut = updated_times.lock().unwrap();
+        assert_eq!(ut.len(), 1);
+        assert_eq!(ut[0].0, "bulk-tf-1");
+        assert!(ut[0].1.starts_with("2024-05-12T02:13:03+08:00"));
+    }
+}
+
 
 

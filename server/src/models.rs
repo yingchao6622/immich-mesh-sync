@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MediaType {
     Image,
@@ -723,6 +723,141 @@ pub struct TimeFixUndoResponse {
     pub reverted_count: usize,
     pub failed_count: usize,
     pub errors: Vec<String>,
+}
+
+/// Bulk-apply suggested filename timestamps across all pages matching the current filter.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TimeFixBulkApplyRequest {
+    pub category: Option<String>,
+    pub min_delta_secs: Option<i64>,
+    pub direction: Option<String>,
+    pub album: Option<String>,
+    pub media_type: Option<String>,
+    pub rule: Option<String>,
+    pub q: Option<String>,
+    pub date_from: Option<i64>,
+    pub date_to: Option<i64>,
+    pub batch_note: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct TimeFixBulkJobStatus {
+    pub running: bool,
+    pub batch_id: Option<String>,
+    pub total_items: usize,
+    pub processed_items: usize,
+    pub updated_count: usize,
+    pub companion_updated_count: usize,
+    pub failed_count: usize,
+    pub last_error: Option<String>,
+    pub finished_at: Option<i64>,
+}
+
+// ============================================================================
+// Safe Deduplication Workbench Models (T1 / T2 / T3 + Album Migration)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DedupAlbumRef {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DedupScanQuery {
+    /// Filter tier: `all` (default), `t1`, `t2`, `t3`
+    pub tier: Option<String>,
+    pub media_type: Option<String>,
+    pub q: Option<String>,
+    /// If `true`, re-fetches `GET /api/duplicates` and full album map from Immich
+    pub refresh: Option<bool>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct DedupScanSummary {
+    pub scanned_at: i64,
+    pub immich_raw_groups: usize,
+    pub immich_skipped_false_positive_groups: usize,
+    pub total_groups: usize,
+    pub total_trash_candidates: usize,
+    pub reclaimable_bytes: i64,
+    pub t1_groups: usize,
+    pub t2_groups: usize,
+    pub t3_groups: usize,
+    pub default_tz_offset_seconds: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DedupAssetItem {
+    pub immich_asset_id: String,
+    pub original_filename: String,
+    pub media_type: MediaType,
+    pub file_size: i64,
+    pub width: u32,
+    pub height: u32,
+    pub taken_at: i64,
+    pub tz_offset_seconds: i32,
+    pub exif_status: ExifStatus,
+    pub albums: Vec<DedupAlbumRef>,
+    pub has_time_anomaly: bool,
+    pub keep: bool,
+    pub decision_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DedupGroup {
+    pub group_id: String,
+    /// `T1` (pixel SHA-1), `T2` (exact filename + size / Immich group), `T3` (AI + exact second + resolution)
+    pub tier: String,
+    pub match_reason: String,
+    pub media_type: MediaType,
+    pub keep_asset_id: String,
+    pub trash_asset_ids: Vec<String>,
+    pub reclaimable_bytes: i64,
+    pub albums_to_migrate: Vec<DedupAlbumRef>,
+    pub items: Vec<DedupAssetItem>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DedupScanResponse {
+    pub summary: DedupScanSummary,
+    pub total_matched: usize,
+    pub items: Vec<DedupGroup>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DedupExecuteRequest {
+    /// Specific group IDs to execute (when `apply_all_filtered` is false)
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    /// If true, execute all currently cached groups matching `tier`/`media_type`/`q`
+    #[serde(default)]
+    pub apply_all_filtered: bool,
+    pub tier: Option<String>,
+    pub media_type: Option<String>,
+    pub q: Option<String>,
+    /// Migrate albums from trashed copies to kept asset before soft-deleting (default: true)
+    #[serde(default = "default_true")]
+    pub migrate_albums: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct DedupJobStatus {
+    pub running: bool,
+    pub total_groups: usize,
+    pub processed_groups: usize,
+    pub total_trash_assets: usize,
+    pub trashed_count: usize,
+    pub albums_migrated_count: usize,
+    pub failed_count: usize,
+    pub last_error: Option<String>,
+    pub finished_at: Option<i64>,
 }
 
 

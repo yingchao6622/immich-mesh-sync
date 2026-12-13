@@ -26,6 +26,8 @@ use crate::models::{
 };
 use crate::store::Store;
 
+mod dedup;
+
 const META_AUTO_BOOTSTRAP_MINS: &str = "auto_bootstrap_interval_mins";
 
 fn detect_heif_converter() -> Option<&'static str> {
@@ -55,6 +57,9 @@ pub struct SyncEngine {
     pub log_buffer: LogBuffer,
     log_mirrored_via_tracing: bool,
     heic_transcode_sem: Arc<tokio::sync::Semaphore>,
+    pub(crate) dedup_cache: Arc<RwLock<Option<dedup::DedupScanCache>>>,
+    pub(crate) dedup_job_status: Arc<RwLock<crate::models::DedupJobStatus>>,
+    pub(crate) time_fix_bulk_status: Arc<RwLock<crate::models::TimeFixBulkJobStatus>>,
 }
 
 impl SyncEngine {
@@ -102,6 +107,11 @@ impl SyncEngine {
             log_buffer,
             log_mirrored_via_tracing,
             heic_transcode_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+            dedup_cache: Arc::new(RwLock::new(None)),
+            dedup_job_status: Arc::new(RwLock::new(crate::models::DedupJobStatus::default())),
+            time_fix_bulk_status: Arc::new(RwLock::new(
+                crate::models::TimeFixBulkJobStatus::default(),
+            )),
         }
     }
 
@@ -1461,6 +1471,21 @@ impl SyncEngine {
         &self,
         query: crate::models::TimeFixScanQuery,
     ) -> AppResult<crate::models::TimeFixScanResponse> {
+        self.scan_time_fix_candidates_inner(query, 200).await
+    }
+
+    pub(crate) async fn scan_time_fix_candidates_unbounded(
+        &self,
+        query: crate::models::TimeFixScanQuery,
+    ) -> AppResult<crate::models::TimeFixScanResponse> {
+        self.scan_time_fix_candidates_inner(query, 200_000).await
+    }
+
+    async fn scan_time_fix_candidates_inner(
+        &self,
+        query: crate::models::TimeFixScanQuery,
+        max_limit: usize,
+    ) -> AppResult<crate::models::TimeFixScanResponse> {
         let store = self.store.clone();
         let default_tz = self.config.default_tz_offset_seconds;
         tokio::task::spawn_blocking(move || {
@@ -1498,7 +1523,7 @@ impl SyncEngine {
                 .as_deref()
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
-            let limit = query.limit.unwrap_or(50).clamp(1, 200);
+            let limit = query.limit.unwrap_or(50).clamp(1, max_limit);
             let offset = query.offset.unwrap_or(0);
 
             let mut summary = crate::models::TimeFixScanSummary {

@@ -1437,6 +1437,77 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    /// List all active non-companion assets with file_size & payload_sha1 (from `hash_aliases`)
+    /// for Safe Deduplication.
+    pub fn list_active_assets_for_dedup(&self) -> AppResult<Vec<DedupAssetRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT a.immich_asset_id, a.original_filename, a.media_type, a.file_size,
+                   (
+                       SELECT h.sha1 FROM hash_aliases h
+                       WHERE h.immich_asset_id = a.immich_asset_id
+                         AND h.sha1 LIKE 'payload:%'
+                       LIMIT 1
+                   ) AS payload_key,
+                   a.canonical_taken_at, a.tz_offset_seconds,
+                   a.exif_status, a.album_name, a.live_photo_video_id
+            FROM assets a
+            WHERE a.global_status = 'ACTIVE'
+              AND NOT EXISTS (
+                  SELECT 1 FROM assets p
+                  WHERE p.live_photo_video_id = a.immich_asset_id
+                    AND p.global_status = 'ACTIVE'
+              )
+            ORDER BY a.canonical_taken_at ASC, a.immich_asset_id ASC
+            "#,
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let mt: String = r.get(2)?;
+                let raw_pkey: Option<String> = r.get(4)?;
+                let payload_sha1 = raw_pkey.and_then(|s| {
+                    let body = s.strip_prefix("payload:")?;
+                    let hex = body.split('#').next().unwrap_or(body).trim();
+                    if hex.is_empty() {
+                        None
+                    } else {
+                        Some(hex.to_string())
+                    }
+                });
+                let es: String = r.get(7)?;
+                let tz_opt: Option<i32> = r.get(6)?;
+                Ok(DedupAssetRow {
+                    immich_asset_id: r.get(0)?,
+                    original_filename: r.get(1)?,
+                    media_type: MediaType::from_db(&mt),
+                    file_size: r.get(3)?,
+                    payload_sha1,
+                    canonical_taken_at: r.get(5)?,
+                    tz_offset_explicit: tz_opt,
+                    exif_status: ExifStatus::from_db(&es),
+                    album_name: r.get(8)?,
+                    live_photo_video_id: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DedupAssetRow {
+    pub immich_asset_id: String,
+    pub original_filename: String,
+    pub media_type: MediaType,
+    pub file_size: i64,
+    pub payload_sha1: Option<String>,
+    pub canonical_taken_at: i64,
+    pub tz_offset_explicit: Option<i32>,
+    pub exif_status: ExifStatus,
+    pub album_name: Option<String>,
+    pub live_photo_video_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]

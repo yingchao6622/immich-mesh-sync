@@ -307,39 +307,74 @@ impl ImmichClient {
     }
 
     /// Soft-deletes assets into Immich Trash (`force: false`, reversible in Immich Web for 30 days)
-    /// and removes them from the retention album.
+    /// and removes them from the retention album. Automatically chunks by 500 IDs per request to
+    /// avoid Immich's 10MB Express `PayloadTooLargeError` (Issue #29665).
     pub async fn trash_assets(&self, asset_ids: &[String]) -> AppResult<()> {
         if asset_ids.is_empty() {
             return Ok(());
         }
         let url = format!("{}/api/assets", self.base_url);
-        let resp = self
-            .http
-            .delete(&url)
-            .json(&json!({
-                "ids": asset_ids,
-                "force": false
-            }))
-            .send()
-            .await
-            .map_err(|e| AppError::Immich(format!("DELETE /api/assets trash failed: {e}")))?;
+        for chunk in asset_ids.chunks(500) {
+            let resp = self
+                .http
+                .delete(&url)
+                .json(&json!({
+                    "ids": chunk,
+                    "force": false
+                }))
+                .send()
+                .await
+                .map_err(|e| AppError::Immich(format!("DELETE /api/assets trash failed: {e}")))?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(AppError::Immich(format!(
-                "DELETE /api/assets trash failed ({status}): {body}"
-            )));
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(AppError::Immich(format!(
+                    "DELETE /api/assets trash failed ({status}): {body}"
+                )));
+            }
         }
 
         if let Ok(album_id) = self.ensure_retention_album().await {
             let album_url = format!("{}/api/albums/{}/assets", self.base_url, album_id);
-            let _ = self
+            for chunk in asset_ids.chunks(500) {
+                let _ = self
+                    .http
+                    .delete(&album_url)
+                    .json(&json!({ "ids": chunk }))
+                    .send()
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds assets to a specific Immich album in 500-ID chunks (`PUT /api/albums/{album_id}/assets`).
+    /// Used before soft-deleting duplicate copies so kept originals inherit all album memberships.
+    pub async fn add_assets_to_album(
+        &self,
+        album_id: &str,
+        asset_ids: &[String],
+    ) -> AppResult<()> {
+        if asset_ids.is_empty() {
+            return Ok(());
+        }
+        let url = format!("{}/api/albums/{}/assets", self.base_url, album_id);
+        for chunk in asset_ids.chunks(500) {
+            let resp = self
                 .http
-                .delete(&album_url)
-                .json(&json!({ "ids": asset_ids }))
+                .put(&url)
+                .json(&json!({ "ids": chunk }))
                 .send()
-                .await;
+                .await
+                .map_err(|e| AppError::Immich(format!("PUT /api/albums/{album_id}/assets failed: {e}")))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(AppError::Immich(format!(
+                    "PUT /api/albums/{album_id}/assets returned {status}: {body}"
+                )));
+            }
         }
         Ok(())
     }
@@ -559,6 +594,170 @@ impl ImmichClient {
             map.len()
         );
         Ok(map)
+    }
+
+    /// Build a full `immich_asset_id -> Vec<DedupAlbumRef>` mapping containing EVERY non-retention
+    /// Immich album an asset belongs to, so Safe Deduplication can preserve multi-album originals
+    /// and migrate albums from deleted copies before soft-deletion.
+    pub async fn fetch_full_asset_albums_map(
+        &self,
+    ) -> AppResult<std::collections::HashMap<String, Vec<crate::models::DedupAlbumRef>>> {
+        let mut map: std::collections::HashMap<String, Vec<crate::models::DedupAlbumRef>> =
+            std::collections::HashMap::new();
+        let url = format!("{}/api/albums", self.base_url);
+        let resp = match self.http.get(&url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                tracing::warn!("GET /api/albums returned {}, skipping full album mapping", r.status());
+                return Ok(map);
+            }
+            Err(e) => {
+                tracing::warn!("GET /api/albums failed ({e}), skipping full album mapping");
+                return Ok(map);
+            }
+        };
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AlbumListItem {
+            id: String,
+            album_name: String,
+        }
+        let albums: Vec<AlbumListItem> = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("failed to parse /api/albums response: {e}");
+                return Ok(map);
+            }
+        };
+
+        let ret_id = self.cached_retention_album_id();
+        for album in albums {
+            if album.album_name == self.retention_album_name
+                || ret_id.as_deref() == Some(album.id.as_str())
+            {
+                continue;
+            }
+            let asset_ids = self
+                .fetch_album_asset_ids(&album.id, &album.album_name)
+                .await;
+            let album_ref = crate::models::DedupAlbumRef {
+                id: album.id.clone(),
+                name: album.album_name.clone(),
+            };
+            for aid in asset_ids {
+                let list = map.entry(aid).or_default();
+                if !list.iter().any(|x| x.id == album_ref.id) {
+                    list.push(album_ref.clone());
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    /// Fetch Immich's native AI duplicate groups via `GET /api/duplicates`.
+    /// Gracefully returns an empty list on 404/405 for older Immich versions.
+    pub async fn fetch_duplicates(&self) -> AppResult<Vec<ImmichDuplicateGroup>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawDupAsset {
+            id: String,
+            #[serde(rename = "type", default)]
+            asset_type: String,
+            #[serde(default)]
+            original_file_name: String,
+            #[serde(default)]
+            file_created_at: Option<String>,
+            #[serde(default)]
+            local_date_time: Option<String>,
+            #[serde(default)]
+            is_trashed: Option<bool>,
+            #[serde(default)]
+            exif_info: Option<ImmichExifDto>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawDupGroup {
+            duplicate_id: String,
+            #[serde(default)]
+            assets: Vec<RawDupAsset>,
+        }
+
+        let url = format!("{}/api/duplicates", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| AppError::Immich(format!("GET /api/duplicates failed: {e}")))?;
+
+        if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::METHOD_NOT_ALLOWED
+        {
+            return Ok(Vec::new());
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AppError::Immich(format!(
+                "GET /api/duplicates returned {status}: {body}"
+            )));
+        }
+
+        let raw_groups: Vec<RawDupGroup> = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Immich(format!("parse /api/duplicates failed: {e}")))?;
+
+        let mut out = Vec::with_capacity(raw_groups.len());
+        for g in raw_groups {
+            let mut assets = Vec::with_capacity(g.assets.len());
+            for a in g.assets {
+                if a.is_trashed.unwrap_or(false) {
+                    continue;
+                }
+                let media_type = MediaType::from_db(&a.asset_type);
+                let (taken_at, tz_offset_seconds, exif_status) = resolve_immich_exif_meta(
+                    media_type,
+                    a.exif_info.as_ref(),
+                    a.file_created_at.as_deref(),
+                    a.local_date_time.as_deref(),
+                    0,
+                );
+                let file_size = a
+                    .exif_info
+                    .as_ref()
+                    .and_then(|e| e.file_size_in_byte)
+                    .unwrap_or(0);
+                let width = a
+                    .exif_info
+                    .as_ref()
+                    .and_then(|e| e.exif_image_width)
+                    .unwrap_or(0);
+                let height = a
+                    .exif_info
+                    .as_ref()
+                    .and_then(|e| e.exif_image_height)
+                    .unwrap_or(0);
+                assets.push(ImmichDuplicateAsset {
+                    id: a.id,
+                    original_filename: a.original_file_name,
+                    media_type,
+                    file_size,
+                    width,
+                    height,
+                    taken_at,
+                    tz_offset_seconds,
+                    exif_status,
+                });
+            }
+            if assets.len() >= 2 {
+                out.push(ImmichDuplicateGroup {
+                    duplicate_id: g.duplicate_id,
+                    assets,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Fetch all asset IDs belonging to an album across Immich v1/v2/v3 (including v3.4+).
@@ -1436,11 +1635,34 @@ impl ImmichClient {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ImmichDuplicateAsset {
+    pub id: String,
+    pub original_filename: String,
+    pub media_type: MediaType,
+    pub file_size: i64,
+    pub width: u32,
+    pub height: u32,
+    pub taken_at: i64,
+    pub tz_offset_seconds: Option<i32>,
+    pub exif_status: ExifStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImmichDuplicateGroup {
+    pub duplicate_id: String,
+    pub assets: Vec<ImmichDuplicateAsset>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImmichExifDto {
     #[serde(default)]
     file_size_in_byte: Option<i64>,
+    #[serde(default)]
+    exif_image_width: Option<u32>,
+    #[serde(default)]
+    exif_image_height: Option<u32>,
     #[serde(default)]
     date_time_original: Option<String>,
     #[serde(default)]
