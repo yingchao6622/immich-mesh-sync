@@ -616,6 +616,7 @@ pub struct TimeFixScanQuery {
     pub min_delta_secs: Option<i64>,
     pub album: Option<String>,
     pub media_type: Option<String>,
+    pub rule: Option<String>,
     pub q: Option<String>,
     pub date_from: Option<i64>,
     pub date_to: Option<i64>,
@@ -633,6 +634,12 @@ pub struct TimeFixScanSummary {
     #[serde(default)]
     pub anomaly_union: usize,
     pub default_tz_offset_seconds: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeFixRuleCount {
+    pub rule: String,
+    pub count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -656,6 +663,8 @@ pub struct TimeFixCandidate {
 pub struct TimeFixScanResponse {
     pub summary: TimeFixScanSummary,
     pub albums: Vec<String>,
+    #[serde(default)]
+    pub rule_counts: Vec<TimeFixRuleCount>,
     pub total_matched: usize,
     pub items: Vec<TimeFixCandidate>,
 }

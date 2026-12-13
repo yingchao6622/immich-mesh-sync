@@ -1362,6 +1362,42 @@ async fn test_bootstrap_immich_search_metadata_full() {
                                         "fileSizeInByte": 5432100,
                                         "dateTimeOriginal": "2025-06-02T16:00:00+08:00"
                                     }
+                                },
+                                {
+                                    "id": "meta-img-3-qq-stripped",
+                                    "checksum": "dddddddddddddddddddddddddddddddddddddddd",
+                                    "type": "IMAGE",
+                                    "originalMimeType": "image/jpeg",
+                                    "originalFileName": "Image_1335803950478.jpg",
+                                    "fileCreatedAt": "2025-07-01T00:30:29.000Z",
+                                    "localDateTime": "2025-07-01T00:30:29.000Z",
+                                    "visibility": "timeline",
+                                    "isTrashed": false,
+                                    "exifInfo": {
+                                        "fileSizeInByte": 123456,
+                                        "dateTimeOriginal": "2025-07-01T00:30:29.000Z",
+                                        "timeZone": "UTC",
+                                        "make": null,
+                                        "model": null
+                                    }
+                                },
+                                {
+                                    "id": "meta-img-4-tokyo-iana",
+                                    "checksum": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                                    "type": "IMAGE",
+                                    "originalMimeType": "image/jpeg",
+                                    "originalFileName": "IMG_20250602_170000.jpg",
+                                    "fileCreatedAt": "2025-06-02T08:00:00.000Z",
+                                    "localDateTime": "2025-06-02T17:00:00.000Z",
+                                    "visibility": "timeline",
+                                    "isTrashed": false,
+                                    "exifInfo": {
+                                        "fileSizeInByte": 3210000,
+                                        "dateTimeOriginal": "2025-06-02T08:00:00.000Z",
+                                        "timeZone": "Asia/Tokyo",
+                                        "make": "Apple",
+                                        "model": "iPhone 16 Pro"
+                                    }
                                 }
                             ],
                             "nextPage": null
@@ -1411,8 +1447,8 @@ async fn test_bootstrap_immich_search_metadata_full() {
     let (st, val) = send_json(&app, "POST", "/api/v1/admin/bootstrap-immich", json!({})).await;
     assert_eq!(st, StatusCode::OK);
     let boot: BootstrapResponse = serde_json::from_value(val).unwrap();
-    assert_eq!(boot.imported_or_updated, 3);
-    assert_eq!(boot.active_count, 2);
+    assert_eq!(boot.imported_or_updated, 5);
+    assert_eq!(boot.active_count, 4);
     assert_eq!(boot.archived_count, 1);
 
     let img1 = engine.store.get_asset("meta-img-1").unwrap().unwrap();
@@ -1431,6 +1467,13 @@ async fn test_bootstrap_immich_search_metadata_full() {
     assert_eq!(img2.file_size, 5432100);
     assert_eq!(img2.exif_status, ExifStatus::Ok);
     assert_eq!(img2.album_name.as_deref(), Some("日本旅行"));
+
+    let img3 = engine.store.get_asset("meta-img-3-qq-stripped").unwrap().unwrap();
+    assert_eq!(img3.exif_status, ExifStatus::MissingExif);
+
+    let img4 = engine.store.get_asset("meta-img-4-tokyo-iana").unwrap().unwrap();
+    assert_eq!(img4.exif_status, ExifStatus::Ok);
+    assert_eq!(img4.tz_offset_seconds, Some(32400));
 
     let arch1 = engine.store.get_asset("meta-arch-1").unwrap().unwrap();
     assert_eq!(arch1.global_status, GlobalStatus::ArchivedRetention);
@@ -1463,10 +1506,12 @@ async fn test_bootstrap_immich_search_metadata_full() {
     let pulled: PullBatchResponse =
         serde_json::from_slice(&pull_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
-    assert_eq!(pulled.items.len(), 2);
+    assert_eq!(pulled.items.len(), 4);
+    let pulled_img1 = pulled.items.iter().find(|i| i.immich_asset_id == "meta-img-1").unwrap();
+    let pulled_img2 = pulled.items.iter().find(|i| i.immich_asset_id == "meta-img-2").unwrap();
     // Specific album Screenshots MUST beat generic catch-all Camera
-    assert_eq!(pulled.items[0].album_name.as_deref(), Some("Screenshots"));
-    assert_eq!(pulled.items[1].album_name.as_deref(), Some("日本旅行"));
+    assert_eq!(pulled_img1.album_name.as_deref(), Some("Screenshots"));
+    assert_eq!(pulled_img2.album_name.as_deref(), Some("日本旅行"));
 
     // Verify manifest returns per-album pull breakdown
     let (st, m_val) = send_json(
@@ -1478,7 +1523,7 @@ async fn test_bootstrap_immich_search_metadata_full() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let albums_arr = m_val["pull_summary"]["albums"].as_array().unwrap();
-    assert_eq!(albums_arr.len(), 2);
+    assert_eq!(albums_arr.len(), 3);
     assert!(albums_arr.iter().all(|a| a["cover_asset_id"].as_str().is_some()));
 
     // Verify albums_json filters pull-batch to only selected albums
@@ -1516,9 +1561,9 @@ async fn test_bootstrap_immich_search_metadata_full() {
     let desc_pulled: PullBatchResponse =
         serde_json::from_slice(&desc_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
-    assert_eq!(desc_pulled.items.len(), 2);
-    assert_eq!(desc_pulled.items[0].immich_asset_id, "meta-img-2");
-    assert_eq!(desc_pulled.items[1].immich_asset_id, "meta-img-1");
+    assert_eq!(desc_pulled.items.len(), 4);
+    assert_eq!(desc_pulled.items[0].immich_asset_id, "meta-img-3-qq-stripped");
+    assert_eq!(desc_pulled.items[3].immich_asset_id, "meta-img-1");
 
     // Verify thumbnail proxy endpoint streams Immich thumbnail with content-type
     let thumb_resp = app
@@ -2635,6 +2680,7 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     // Seed assets directly into Coordinator SQLite (including live_photo_video_id link)
     let now = Utc::now().timestamp();
     let wrong_ts = 1_761_962_400; // 2025-11-01T10:00:00+08:00
+    let vid_real_ts = 1_714_536_000; // 2024-05-01T12:00:00+08:00
     for (id, fname, media, live_vid, exif_st, taken_ts, tz_opt) in [
         ("tf-wx-1", "mmexport1619841600000.jpg", MediaType::Image, None, ExifStatus::MissingExif, wrong_ts, Some(28800)),
         (
@@ -2650,6 +2696,13 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
         ("tf-pixel-ok", "PXL_20240501_043000123.jpg", MediaType::Image, None, ExifStatus::Ok, 1_714_537_800, Some(28800)),
         ("tf-id-ok", "1523456789.jpg", MediaType::Image, None, ExifStatus::Ok, 1_738_368_000, Some(28800)),
         ("tf-tokyo-ok", "IMG_20240501_120000.jpg", MediaType::Image, None, ExifStatus::Ok, 1_714_532_400, Some(32400)),
+        // Real-world QQ hex hash & QQ numeric ID MUST NOT match as 13-digit ms timestamps
+        ("tf-qq-hex-ok", "-1151253683271aa6.jpg", MediaType::Image, None, ExifStatus::Ok, 1_657_746_057, Some(28800)),
+        ("tf-qq-imgid-ok", "Image_1335803950478.jpg", MediaType::Image, None, ExifStatus::Ok, 1_751_329_829, Some(0)),
+        // WeChat saved original photo: real earlier 2021 EXIF must NOT be overwritten by 2025 mmexport save time
+        ("tf-wx-orig-ok", "mmexport1751329829000.jpg", MediaType::Image, None, ExifStatus::Ok, 1_629_000_000, Some(28800)),
+        // Bootstrapped video with +8h shift (stored as Ok by Immich, detected dynamically by scan)
+        ("tf-vid-8h", "VID_20240501_120000.mp4", MediaType::Video, None, ExifStatus::Ok, vid_real_ts + 28800, Some(28800)),
     ] {
         engine
             .store
@@ -2675,7 +2728,7 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
             .unwrap();
     }
 
-    // 1. Scan filename mismatches — Pixel UTC, bare 10-digit ID, and Tokyo +09:00 must NOT false-positive
+    // 1. Scan filename mismatches — Pixel UTC, bare IDs, QQ hex/Image_ IDs, Tokyo +09:00, and WeChat original photo must NOT false-positive
     let (st, scan_val) = send_json(
         &app,
         "GET",
@@ -2685,11 +2738,39 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let scan: coordinator::models::TimeFixScanResponse = serde_json::from_value(scan_val).unwrap();
-    assert_eq!(scan.summary.total_active, 5, "companion live video should be excluded from list");
-    assert_eq!(scan.summary.filename_mismatch, 2);
-    assert_eq!(scan.summary.anomaly_union, 2);
+    assert_eq!(scan.summary.total_active, 9, "companion live video should be excluded from list");
+    assert_eq!(scan.summary.filename_mismatch, 3);
+    assert_eq!(scan.summary.video_tz_shifted, 1);
+    assert_eq!(scan.summary.anomaly_union, 3);
     assert_eq!(scan.summary.missing_exif, 1);
-    assert_eq!(scan.items.len(), 2);
+    assert_eq!(scan.items.len(), 3);
+    assert_eq!(scan.rule_counts.len(), 3);
+
+    // Filter by rule query param
+    let (st, rule_val) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/time-fix/scan?category=filename_mismatch&rule=%E5%BE%AE%E4%BF%A1%E6%AF%AB%E7%A7%92%E6%97%B6%E9%97%B4%E6%88%B3",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rule_scan: coordinator::models::TimeFixScanResponse = serde_json::from_value(rule_val).unwrap();
+    assert_eq!(rule_scan.total_matched, 1);
+    assert_eq!(rule_scan.items[0].immich_asset_id, "tf-wx-1");
+
+    // Verify dynamic video_tz category
+    let (st, vtz_val) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/time-fix/scan?category=video_tz",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let vtz_scan: coordinator::models::TimeFixScanResponse = serde_json::from_value(vtz_val).unwrap();
+    assert_eq!(vtz_scan.total_matched, 1);
+    assert_eq!(vtz_scan.items[0].immich_asset_id, "tf-vid-8h");
 
     let wx_item = scan
         .items

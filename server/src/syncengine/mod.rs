@@ -1483,6 +1483,11 @@ impl SyncEngine {
                 .as_deref()
                 .map(|s| s.trim().to_ascii_uppercase())
                 .filter(|s| !s.is_empty() && s != "ALL");
+            let rule_filter = query
+                .rule
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let search_q = query
                 .q
                 .as_deref()
@@ -1497,6 +1502,7 @@ impl SyncEngine {
                 ..Default::default()
             };
             let mut album_set = std::collections::BTreeSet::<String>::new();
+            let mut rule_count_map = std::collections::BTreeMap::<String, usize>::new();
             let mut matched = Vec::<crate::models::TimeFixCandidate>::new();
 
             for row in rows {
@@ -1507,24 +1513,36 @@ impl SyncEngine {
                     }
                 }
 
+                // Suspicious: before 1990-01-01 (631152000), or > now + 24h
+                let is_suspicious = row.canonical_taken_at < 631_152_000
+                    || row.canonical_taken_at > now + 86_400;
+
                 let fn_tz = match (row.exif_status, row.tz_offset_explicit) {
                     (ExifStatus::Ok, Some(explicit)) if explicit != 0 => explicit,
                     _ => default_tz,
                 };
-                let fn_match = crate::exifnorm::parse_filename_timestamp_with_rule(
+                let raw_fn_match = crate::exifnorm::parse_filename_timestamp_with_rule(
                     &row.original_filename,
                     fn_tz,
                     now,
                 );
+                // Chat/app save-time filenames (e.g. WeChat mmexport / 微信图片 / QQ图片) record when
+                // the image was saved, not originally captured. If the asset already has a plausible
+                // earlier shooting timestamp, do NOT flag it or suggest overwriting it with the save date.
+                let fn_match = raw_fn_match.filter(|m| {
+                    !(m.is_export_time && !is_suspicious && m.timestamp > row.canonical_taken_at)
+                });
                 let delta_seconds = fn_match.map(|m| m.timestamp - row.canonical_taken_at);
                 let is_fn_mismatch = delta_seconds
                     .map(|d| d.abs() >= min_delta)
                     .unwrap_or(false);
-                // Suspicious: before 1990-01-01 (631152000), or > now + 24h
-                let is_suspicious = row.canonical_taken_at < 631_152_000
-                    || row.canonical_taken_at > now + 86_400;
                 let is_missing_exif = row.exif_status == ExifStatus::MissingExif;
-                let is_video_tz = row.exif_status == ExifStatus::VideoTzShifted;
+                let is_video_tz = row.exif_status == ExifStatus::VideoTzShifted
+                    || (row.media_type == MediaType::Video
+                        && default_tz != 0
+                        && delta_seconds
+                            .map(|d| (d.abs() - i64::from(default_tz.abs())).abs() <= 300)
+                            .unwrap_or(false));
 
                 if is_fn_mismatch {
                     summary.filename_mismatch += 1;
@@ -1532,7 +1550,7 @@ impl SyncEngine {
                 if is_suspicious {
                     summary.suspicious_date += 1;
                 }
-                if is_fn_mismatch || is_suspicious {
+                if is_fn_mismatch || is_suspicious || is_video_tz {
                     summary.anomaly_union += 1;
                 }
                 if is_missing_exif {
@@ -1554,6 +1572,15 @@ impl SyncEngine {
                     continue;
                 }
 
+                if let Some(m) = fn_match {
+                    *rule_count_map.entry(m.rule.to_string()).or_insert(0) += 1;
+                }
+
+                if let Some(rf) = rule_filter
+                    && fn_match.map(|m| m.rule) != Some(rf)
+                {
+                    continue;
+                }
                 if let Some(alb_f) = album_filter {
                     let cur_alb = row.album_name.as_deref().unwrap_or("");
                     if alb_f == "__NONE__" {
@@ -1632,6 +1659,12 @@ impl SyncEngine {
                 });
             }
 
+            let mut rule_counts: Vec<crate::models::TimeFixRuleCount> = rule_count_map
+                .into_iter()
+                .map(|(rule, count)| crate::models::TimeFixRuleCount { rule, count })
+                .collect();
+            rule_counts.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.rule.cmp(&b.rule)));
+
             let total_matched = matched.len();
             let page: Vec<crate::models::TimeFixCandidate> = matched
                 .into_iter()
@@ -1642,6 +1675,7 @@ impl SyncEngine {
             Ok(crate::models::TimeFixScanResponse {
                 summary,
                 albums: album_set.into_iter().collect(),
+                rule_counts,
                 total_matched,
                 items: page,
             })

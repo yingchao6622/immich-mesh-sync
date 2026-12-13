@@ -206,6 +206,10 @@ pub fn parse_tz_offset(s: &str) -> Option<i32> {
 pub struct FilenameTimeMatch {
     pub timestamp: i64,
     pub rule: &'static str,
+    /// `true` when the filename timestamp represents a chat/app save/export time
+    /// (e.g. WeChat `mmexport...`, `微信图片_...`, `QQ图片...`) rather than the camera capture time.
+    /// For export-time filenames, an earlier plausible EXIF timestamp should NOT be flagged as wrong.
+    pub is_export_time: bool,
 }
 
 pub fn parse_filename_timestamp(
@@ -215,6 +219,10 @@ pub fn parse_filename_timestamp(
 ) -> Option<i64> {
     parse_filename_timestamp_with_rule(filename, default_tz_offset_seconds, now).map(|m| m.timestamp)
 }
+
+/// Minimum plausible Unix timestamp for app-prefixed epoch filenames (2011-01-01T00:00:00Z,
+/// right before WeChat's release; prevents old random IDs from being misread as 2001-2010 dates).
+const MIN_APP_EPOCH_SECS: i64 = 1_293_840_000;
 
 pub fn parse_filename_timestamp_with_rule(
     filename: &str,
@@ -226,46 +234,90 @@ pub fn parse_filename_timestamp_with_rule(
     static RE_EPOCH_MS: OnceLock<Regex> = OnceLock::new();
     static RE_EPOCH_SEC: OnceLock<Regex> = OnceLock::new();
 
+    // Separated date + time:
+    // - Leading boundary: start, non-alphanumeric, or known camera/screenshot prefix
+    // - Date: YYYYMMDD or YYYY[-_.]MM[-_.]DD (matching separators verified below)
+    // - Date/time separator: '-', '_', ' ', 'T', or ' at ' (macOS screenshots)
+    // - Time: HHMMSS or HH[-_.:]MM[-_.:]SS (matching separators verified below)
+    // - Trailing boundary: optional fractional/millisecond digits (.123456 or 3-digit ms) followed by non-alnum or end
     let re_dt = RE_DATETIME.get_or_init(|| {
-        Regex::new(r"(?:^|[^0-9])(?P<y>(?:199\d|20[0-3]\d))[-_.]?(?P<m>0[1-9]|1[0-2])[-_.]?(?P<d>0[1-9]|[12]\d|3[01])[-_ T](?P<H>[01]\d|2[0-3])[-_.:]?(?P<M>[0-5]\d)[-_.:]?(?P<S>[0-5]\d)")
-            .expect("valid datetime regex")
+        Regex::new(
+            r"(?:^|[^0-9a-zA-Z])(?:(?i:IMG|VID|MVIMG|PANO|BURST|PXL|MOV|DJI|WP|SAVE|REC|SCR|SVID|PHOTO|PIC|SCREENSHOT|SCREENRECORDER)[-_.]?)?(?P<date>(?:199\d|20[0-3]\d)(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|(?P<dsep>[-_.])(?:0[1-9]|1[0-2])[-_.](?:0[1-9]|[12]\d|3[01])))(?:[-_ T]|(?i: at ))(?P<time>(?:[01]\d|2[0-3])(?:[0-5]\d[0-5]\d|(?P<tsep>[-_.:])[0-5]\d[-_.:][0-5]\d))(?:(?:\.\d{1,6}|\d{3})?(?:[^0-9a-zA-Z]|$))",
+        )
+        .expect("valid datetime regex")
     });
 
     if let Some(caps) = re_dt.captures(filename) {
-        let s = format!(
-            "{}-{}-{} {}:{}:{}",
-            &caps["y"], &caps["m"], &caps["d"], &caps["H"], &caps["M"], &caps["S"]
-        );
-        let lower = filename.to_ascii_lowercase();
-        let is_pixel = lower.starts_with("pxl_");
-        let effective_tz = if is_pixel { 0 } else { default_tz_offset_seconds };
-        if let Ok(naive) = NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S")
-            && let Some(offset) = FixedOffset::east_opt(effective_tz)
-            && let Some(dt) = offset.from_local_datetime(&naive).single()
-        {
-            let epoch = dt.timestamp();
-            if is_plausible_epoch(epoch, now) {
-                let rule = if is_pixel {
-                    "Pixel UTC 文件名时间"
-                } else if lower.contains("screenshot") {
-                    "截图文件名时间"
-                } else if lower.starts_with("vid_") || lower.starts_with("mov_") {
-                    "视频文件名时间"
-                } else {
-                    "文件名日期时间"
-                };
-                return Some(FilenameTimeMatch {
-                    timestamp: epoch,
-                    rule,
-                });
+        let date_raw = &caps["date"];
+        let time_raw = &caps["time"];
+        // Reject inconsistent mixed separators like 2024-05.01 or 12:34-56
+        let date_sep_ok = date_raw.len() == 8
+            || (date_raw.len() == 10 && date_raw.as_bytes()[4] == date_raw.as_bytes()[7]);
+        let time_sep_ok = time_raw.len() == 6
+            || (time_raw.len() == 8 && time_raw.as_bytes()[2] == time_raw.as_bytes()[5]);
+        if date_sep_ok && time_sep_ok {
+            let d_digits: String = date_raw.chars().filter(|c| c.is_ascii_digit()).collect();
+            let t_digits: String = time_raw.chars().filter(|c| c.is_ascii_digit()).collect();
+            let s = format!(
+                "{}-{}-{} {}:{}:{}",
+                &d_digits[0..4],
+                &d_digits[4..6],
+                &d_digits[6..8],
+                &t_digits[0..2],
+                &t_digits[2..4],
+                &t_digits[4..6],
+            );
+            let lower = filename.to_ascii_lowercase();
+            let is_pixel = lower.starts_with("pxl_");
+            let effective_tz = if is_pixel { 0 } else { default_tz_offset_seconds };
+            if let Ok(naive) = NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S")
+                && let Some(offset) = FixedOffset::east_opt(effective_tz)
+                && let Some(dt) = offset.from_local_datetime(&naive).single()
+            {
+                let epoch = dt.timestamp();
+                if is_plausible_epoch(epoch, now) {
+                    let is_wechat_save = filename.contains("微信图片")
+                        || lower.starts_with("wechatimg");
+                    let is_qq_save = filename.contains("QQ图片")
+                        || filename.contains("QQ空间");
+                    let (rule, is_export_time) = if is_pixel {
+                        ("Pixel UTC 文件名时间", false)
+                    } else if lower.contains("screenshot")
+                        || lower.contains("screenrecorder")
+                        || filename.contains("截屏")
+                        || filename.contains("截图")
+                    {
+                        ("截图文件名时间", false)
+                    } else if lower.starts_with("vid_")
+                        || lower.starts_with("mov_")
+                        || lower.starts_with("svid_")
+                    {
+                        ("视频文件名时间", false)
+                    } else if is_wechat_save {
+                        ("微信文件名时间", true)
+                    } else if is_qq_save {
+                        ("QQ 文件名时间", true)
+                    } else {
+                        ("文件名日期时间", false)
+                    };
+                    return Some(FilenameTimeMatch {
+                        timestamp: epoch,
+                        rule,
+                        is_export_time,
+                    });
+                }
             }
         }
     }
 
-    // Compact 14-digit YYYYMMDDHHMMSS (e.g. QQ图片20230501123045.jpg, DJI_20230501123045_0001_D.JPG)
+    // Compact 14-digit YYYYMMDDHHMMSS (e.g. QQ图片20230501123045.jpg, 微信图片_20230501123045.jpg,
+    // IMG20230501123045.jpg, DJI_20230501123045_0001_D.JPG).
+    // Strict non-alphanumeric boundaries prevent matching inside hex hashes or longer numeric IDs.
     let re_c14 = RE_COMPACT_14.get_or_init(|| {
-        Regex::new(r"(?:^|[^0-9])(?P<y>(?:199\d|20[0-3]\d))(?P<m>0[1-9]|1[0-2])(?P<d>0[1-9]|[12]\d|3[01])(?P<H>[01]\d|2[0-3])(?P<M>[0-5]\d)(?P<S>[0-5]\d)(?:[^0-9]|$)")
-            .expect("valid compact 14 regex")
+        Regex::new(
+            r"(?:^|[^0-9a-zA-Z])(?:(?i:IMG|VID|MVIMG|PANO|BURST|PXL|MOV|DJI|WP|SAVE|REC|SCR|SVID|MTXX|B612|FACEU|SNOW|PHOTO|PIC|SCREENSHOT)[-_.]?)?(?P<y>(?:199\d|20[0-3]\d))(?P<m>0[1-9]|1[0-2])(?P<d>0[1-9]|[12]\d|3[01])(?P<H>[01]\d|2[0-3])(?P<M>[0-5]\d)(?P<S>[0-5]\d)(?:[^0-9a-zA-Z]|$)",
+        )
+        .expect("valid compact 14 regex")
     });
     if let Some(caps) = re_c14.captures(filename) {
         let s = format!(
@@ -279,32 +331,56 @@ pub fn parse_filename_timestamp_with_rule(
             let epoch = dt.timestamp();
             if is_plausible_epoch(epoch, now) {
                 let lower = filename.to_ascii_lowercase();
-                let rule = if lower.contains("qq") {
-                    "QQ 文件名时间"
+                let (rule, is_export_time) = if filename.contains("QQ图片")
+                    || filename.contains("QQ空间")
+                    || lower.starts_with("qq_")
+                {
+                    ("QQ 文件名时间", true)
+                } else if filename.contains("微信图片")
+                    || lower.starts_with("wechatimg")
+                {
+                    ("微信文件名时间", true)
+                } else if filename.contains("截图")
+                    || filename.contains("截屏")
+                    || lower.contains("screenshot")
+                {
+                    ("截图文件名时间", false)
+                } else if lower.starts_with("vid") || lower.starts_with("svid") {
+                    ("视频文件名时间", false)
                 } else {
-                    "14位紧凑日期文件名"
+                    ("14位紧凑日期文件名", false)
                 };
                 return Some(FilenameTimeMatch {
                     timestamp: epoch,
                     rule,
+                    is_export_time,
                 });
             }
         }
     }
 
+    // 13-digit Unix millisecond timestamps MUST carry an unambiguous known app prefix
+    // (WeChat mmexport / wx_camera_ / MicroMsg. / WeChatImg / explicit ts_).
+    // Bare 13-digit numbers, QQ `Image_<13d>.jpg` internal IDs, and hex hashes like
+    // `-1151253683271aa6.jpg` are intentionally NOT matched.
     let re_ms = RE_EPOCH_MS.get_or_init(|| {
-        Regex::new(r"(?:^|[^0-9])(1[0-9]{12})(?:[^0-9]|$)").expect("valid epoch ms regex")
+        Regex::new(
+            r"(?i)(?:^|[^0-9a-zA-Z])(?P<pfx>mmexport|wx_camera_|micromsg\.|wechatimg[_-]?|wechat[_-]|ts[_-])(?P<ms>1[2-9][0-9]{11})(?:[^0-9a-zA-Z]|$)",
+        )
+        .expect("valid epoch ms regex")
     });
     if let Some(caps) = re_ms.captures(filename)
-        && let Ok(ms) = caps[1].parse::<i64>()
+        && let Ok(ms) = caps["ms"].parse::<i64>()
     {
         let secs = ms / 1000;
-        if is_plausible_epoch(secs, now) {
-            let lower = filename.to_ascii_lowercase();
-            let rule = if lower.contains("mmexport")
-                || lower.contains("wx_camera")
-                || lower.contains("micromsg")
-            {
+        if secs >= MIN_APP_EPOCH_SECS && is_plausible_epoch(secs, now) {
+            let pfx = caps["pfx"].to_ascii_lowercase();
+            let is_wx_camera = pfx.starts_with("wx_camera");
+            let is_wechat = pfx.starts_with("mmexport")
+                || is_wx_camera
+                || pfx.starts_with("micromsg")
+                || pfx.starts_with("wechat");
+            let rule = if is_wechat {
                 "微信毫秒时间戳"
             } else {
                 "13位毫秒时间戳"
@@ -312,20 +388,37 @@ pub fn parse_filename_timestamp_with_rule(
             return Some(FilenameTimeMatch {
                 timestamp: secs,
                 rule,
+                is_export_time: is_wechat && !is_wx_camera,
             });
         }
     }
 
+    // 10-digit Unix second timestamps similarly require an unambiguous known app prefix.
     let re_sec = RE_EPOCH_SEC.get_or_init(|| {
-        Regex::new(r"(?i)(?:mmexport|wx_camera_|micromsg\.|wechatimg|qq_|ts[_-])(1[0-9]{9})(?:[^0-9]|$)").expect("valid epoch sec regex")
+        Regex::new(
+            r"(?i)(?:^|[^0-9a-zA-Z])(?P<pfx>mmexport|wx_camera_|micromsg\.|wechatimg[_-]?|wechat[_-]|ts[_-])(?P<sec>1[2-9][0-9]{8})(?:[^0-9a-zA-Z]|$)",
+        )
+        .expect("valid epoch sec regex")
     });
     if let Some(caps) = re_sec.captures(filename)
-        && let Ok(secs) = caps[1].parse::<i64>()
+        && let Ok(secs) = caps["sec"].parse::<i64>()
+        && secs >= MIN_APP_EPOCH_SECS
         && is_plausible_epoch(secs, now)
     {
+        let pfx = caps["pfx"].to_ascii_lowercase();
+        let is_wx_camera = pfx.starts_with("wx_camera");
+        let is_wechat = pfx.starts_with("mmexport")
+            || is_wx_camera
+            || pfx.starts_with("micromsg")
+            || pfx.starts_with("wechat");
         return Some(FilenameTimeMatch {
             timestamp: secs,
-            rule: "10位秒级时间戳",
+            rule: if is_wechat {
+                "微信秒级时间戳"
+            } else {
+                "10位秒级时间戳"
+            },
+            is_export_time: is_wechat && !is_wx_camera,
         });
     }
 
@@ -713,9 +806,43 @@ mod tests {
         // Leading digit attached to YYYYMMDD_HHMMSS must NOT match
         assert!(parse_filename_timestamp("920230501_123045.jpg", 28800, now).is_none());
 
-        // QQ 14-digit compact datetime
+        // QQ 14-digit compact datetime (export/save time)
         let qq = parse_filename_timestamp_with_rule("QQ图片20220815143000.jpg", 28800, now).unwrap();
         assert_eq!(qq.rule, "QQ 文件名时间");
+        assert!(qq.is_export_time);
+
+        // WeChat mmexport is export/save time, whereas wx_camera_ is direct capture time
+        let wx_save = parse_filename_timestamp_with_rule("mmexport1732360000123.jpg", 28800, now).unwrap();
+        assert_eq!(wx_save.rule, "微信毫秒时间戳");
+        assert!(wx_save.is_export_time);
+        let wx_cam = parse_filename_timestamp_with_rule("wx_camera_1732360000123.mp4", 28800, now).unwrap();
+        assert_eq!(wx_cam.rule, "微信毫秒时间戳");
+        assert!(!wx_cam.is_export_time);
+
+        // Real-world QQ hex hashes & QQ Image_<13-digit-ID> MUST NOT match as millisecond timestamps!
+        assert!(parse_filename_timestamp("-1151253683271aa6.jpg", 28800, now).is_none());
+        assert!(parse_filename_timestamp("Image_1335803950478.jpg", 28800, now).is_none());
+        assert!(parse_filename_timestamp("Image_1484759045005.jpg", 28800, now).is_none());
+        assert!(parse_filename_timestamp("1732360000123.jpg", 28800, now).is_none());
+        assert!(parse_filename_timestamp("mmexport1732360000123aa.jpg", 28800, now).is_none());
+
+        // Hex-attached / trailing-garbage datetime strings MUST NOT match
+        assert!(parse_filename_timestamp("a20230501_123045.jpg", 28800, now).is_none());
+        assert!(parse_filename_timestamp("20230501_123045ab.jpg", 28800, now).is_none());
+        assert!(parse_filename_timestamp("20230501_1230456789.jpg", 28800, now).is_none());
+        assert!(parse_filename_timestamp("2023-05.01_12:30-45.jpg", 28800, now).is_none());
+        assert!(parse_filename_timestamp("a20230501123045f.jpg", 28800, now).is_none());
+
+        // Legitimate camera / screenshot formats MUST match cleanly
+        let oppo = parse_filename_timestamp_with_rule("IMG20240501123045.jpg", 28800, now).unwrap();
+        assert_eq!(oppo.rule, "14位紧凑日期文件名");
+        assert!(!oppo.is_export_time);
+        let mac = parse_filename_timestamp_with_rule("Screenshot 2024-05-01 at 12.30.45.png", 28800, now).unwrap();
+        assert_eq!(mac.rule, "截图文件名时间");
+        assert!(!mac.is_export_time);
+        let wx_img = parse_filename_timestamp_with_rule("微信图片_20240501123045.jpg", 28800, now).unwrap();
+        assert_eq!(wx_img.rule, "微信文件名时间");
+        assert!(wx_img.is_export_time);
     }
 
     #[test]

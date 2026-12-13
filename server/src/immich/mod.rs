@@ -993,16 +993,6 @@ impl ImmichClient {
 
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct ExifInfoDto {
-            #[serde(default)]
-            file_size_in_byte: Option<i64>,
-            #[serde(default)]
-            date_time_original: Option<String>,
-            #[serde(default)]
-            time_zone: Option<String>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
         struct AssetDto {
             id: String,
             #[serde(default)]
@@ -1026,7 +1016,7 @@ impl ImmichClient {
             #[serde(default)]
             live_photo_video_id: Option<String>,
             #[serde(default)]
-            exif_info: Option<ExifInfoDto>,
+            exif_info: Option<ImmichExifDto>,
         }
 
         let dto: AssetDto = resp
@@ -1036,30 +1026,13 @@ impl ImmichClient {
 
         let raw_sha1 = normalize_immich_checksum(&dto.checksum);
         let media_type = MediaType::from_db(&dto.asset_type);
-        let exif_dto = dto
-            .exif_info
-            .as_ref()
-            .and_then(|e| e.date_time_original.as_deref());
-        let exif_tz_str = dto
-            .exif_info
-            .as_ref()
-            .and_then(|e| e.time_zone.as_deref());
-        let has_exif_dt = exif_dto
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_some();
-        let taken_at_str = exif_dto
-            .or(dto.file_created_at.as_deref())
-            .or(dto.local_date_time.as_deref());
-        let taken_at = taken_at_str
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.timestamp())
-            .unwrap_or_else(|| Utc::now().timestamp());
-        let tz_offset_seconds = parse_immich_tz_offset(exif_tz_str, taken_at_str);
-        let exif_status = if media_type == MediaType::Image && !has_exif_dt {
-            ExifStatus::MissingExif
-        } else {
-            ExifStatus::Ok
-        };
+        let (taken_at, tz_offset_seconds, exif_status) = resolve_immich_exif_meta(
+            media_type,
+            dto.exif_info.as_ref(),
+            dto.file_created_at.as_deref(),
+            dto.local_date_time.as_deref(),
+            Utc::now().timestamp(),
+        );
 
         let is_archived = dto
             .visibility
@@ -1176,16 +1149,6 @@ impl ImmichClient {
     ) -> AppResult<Option<Vec<ImmichAssetSummary>>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct SearchExifDto {
-            #[serde(default)]
-            file_size_in_byte: Option<i64>,
-            #[serde(default)]
-            date_time_original: Option<String>,
-            #[serde(default)]
-            time_zone: Option<String>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
         struct SearchAssetItemDto {
             id: String,
             #[serde(default)]
@@ -1209,7 +1172,7 @@ impl ImmichClient {
             #[serde(default)]
             live_photo_video_id: Option<String>,
             #[serde(default)]
-            exif_info: Option<SearchExifDto>,
+            exif_info: Option<ImmichExifDto>,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -1282,33 +1245,13 @@ impl ImmichClient {
                     }
                     let raw_sha1 = normalize_immich_checksum(&dto.checksum);
                     let media_type = MediaType::from_db(&dto.asset_type);
-                    let exif_dt_str = dto
-                        .exif_info
-                        .as_ref()
-                        .and_then(|e| e.date_time_original.as_deref());
-                    let exif_tz_str = dto
-                        .exif_info
-                        .as_ref()
-                        .and_then(|e| e.time_zone.as_deref());
-                    let exif_parsed = exif_dt_str.and_then(|s| DateTime::parse_from_rfc3339(s).ok());
-                    let fallback_str = dto
-                        .file_created_at
-                        .as_deref()
-                        .or(dto.local_date_time.as_deref());
-                    let fallback_parsed =
-                        fallback_str.and_then(|s| DateTime::parse_from_rfc3339(s).ok());
-
-                    let taken_at = exif_parsed
-                        .or(fallback_parsed)
-                        .map(|d| d.timestamp())
-                        .unwrap_or(0);
-                    let tz_offset_seconds =
-                        parse_immich_tz_offset(exif_tz_str, exif_dt_str.or(fallback_str));
-                    let exif_status = if media_type == MediaType::Image && exif_parsed.is_none() {
-                        ExifStatus::MissingExif
-                    } else {
-                        ExifStatus::Ok
-                    };
+                    let (taken_at, tz_offset_seconds, exif_status) = resolve_immich_exif_meta(
+                        media_type,
+                        dto.exif_info.as_ref(),
+                        dto.file_created_at.as_deref(),
+                        dto.local_date_time.as_deref(),
+                        0,
+                    );
 
                     let archived = dto
                         .visibility
@@ -1493,9 +1436,121 @@ impl ImmichClient {
     }
 }
 
-/// Resolve an explicit timezone offset from Immich's `exifInfo.timeZone` or a non-`Z` RFC3339 timestamp.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImmichExifDto {
+    #[serde(default)]
+    file_size_in_byte: Option<i64>,
+    #[serde(default)]
+    date_time_original: Option<String>,
+    #[serde(default)]
+    time_zone: Option<String>,
+    #[serde(default)]
+    make: Option<serde_json::Value>,
+    #[serde(default)]
+    model: Option<serde_json::Value>,
+    #[serde(default)]
+    lens_model: Option<serde_json::Value>,
+    #[serde(default)]
+    exposure_time: Option<serde_json::Value>,
+    #[serde(default)]
+    f_number: Option<serde_json::Value>,
+    #[serde(default)]
+    iso: Option<serde_json::Value>,
+    #[serde(default)]
+    focal_length: Option<serde_json::Value>,
+}
+
+fn json_val_non_empty(v: &Option<serde_json::Value>) -> bool {
+    match v {
+        Some(serde_json::Value::Null) | None => false,
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+impl ImmichExifDto {
+    fn has_camera_metadata(&self) -> bool {
+        json_val_non_empty(&self.make)
+            || json_val_non_empty(&self.model)
+            || json_val_non_empty(&self.lens_model)
+            || json_val_non_empty(&self.exposure_time)
+            || json_val_non_empty(&self.f_number)
+            || json_val_non_empty(&self.iso)
+            || json_val_non_empty(&self.focal_length)
+    }
+}
+
+/// Resolve canonical taken_at, explicit timezone offset, and EXIF status from an Immich asset DTO.
+///
+/// - Handles IANA timezone names (e.g. `Asia/Shanghai`, `Asia/Tokyo`, `America/New_York`) by
+///   deriving the exact offset (including DST) from `localDateTime - taken_at`.
+/// - Detects `ExifStatus::MissingExif` accurately on modern Immich (which copies `fileCreatedAt`
+///   into `exifInfo.dateTimeOriginal` in UTC even when the image has zero camera EXIF tags).
+fn resolve_immich_exif_meta(
+    media_type: MediaType,
+    exif_info: Option<&ImmichExifDto>,
+    file_created_at: Option<&str>,
+    local_date_time: Option<&str>,
+    default_epoch: i64,
+) -> (i64, Option<i32>, ExifStatus) {
+    let exif_dt_str = exif_info.and_then(|e| e.date_time_original.as_deref());
+    let exif_tz_str = exif_info.and_then(|e| e.time_zone.as_deref());
+    let exif_parsed = exif_dt_str.and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+    let file_created_parsed = file_created_at.and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+    let local_parsed = local_date_time.and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+
+    let taken_at = exif_parsed
+        .or(file_created_parsed)
+        .or(local_parsed)
+        .map(|d| d.timestamp())
+        .unwrap_or(default_epoch);
+
+    let tz_offset_seconds = parse_immich_tz_offset(
+        exif_tz_str,
+        exif_dt_str.or(file_created_at),
+        local_parsed.map(|d| d.timestamp()),
+        taken_at,
+    );
+
+    let exif_status = if media_type == MediaType::Image {
+        if exif_parsed.is_none() {
+            ExifStatus::MissingExif
+        } else {
+            let has_cam = exif_info.is_some_and(ImmichExifDto::has_camera_metadata);
+            let exif_is_z = exif_dt_str
+                .map(|s| {
+                    let t = s.trim();
+                    t.ends_with('Z') || t.ends_with('z')
+                })
+                .unwrap_or(false);
+            let tz_missing_or_utc = tz_offset_seconds.is_none() || tz_offset_seconds == Some(0);
+            let same_as_file_created = match (exif_parsed, file_created_parsed) {
+                (Some(e), Some(fc)) => (e.timestamp() - fc.timestamp()).abs() <= 1,
+                _ => false,
+            };
+            if !has_cam && exif_is_z && tz_missing_or_utc && same_as_file_created {
+                ExifStatus::MissingExif
+            } else {
+                ExifStatus::Ok
+            }
+        }
+    } else {
+        ExifStatus::Ok
+    };
+
+    (taken_at, tz_offset_seconds, exif_status)
+}
+
+/// Resolve an explicit timezone offset from Immich's `exifInfo.timeZone`, a non-`Z` RFC3339
+/// timestamp, or an IANA timezone name combined with Immich's `localDateTime` wall-clock field.
 /// Distinguishes explicit `UTC+00:00` (`Some(0)`) from missing/normalized-to-`Z` timezone (`None`).
-fn parse_immich_tz_offset(time_zone: Option<&str>, rfc3339_str: Option<&str>) -> Option<i32> {
+fn parse_immich_tz_offset(
+    time_zone: Option<&str>,
+    rfc3339_str: Option<&str>,
+    local_dt_epoch: Option<i64>,
+    taken_at_epoch: i64,
+) -> Option<i32> {
     if let Some(tz) = time_zone
         && let Some(secs) = crate::exifnorm::parse_tz_offset(tz)
     {
@@ -1508,6 +1563,16 @@ fn parse_immich_tz_offset(time_zone: Option<&str>, rfc3339_str: Option<&str>) ->
             && let Ok(dt) = DateTime::parse_from_rfc3339(trimmed)
         {
             return Some(dt.offset().local_minus_utc());
+        }
+    }
+    // IANA timezone name (e.g. "Asia/Tokyo", "Asia/Shanghai", "America/New_York"):
+    // Immich encodes local wall-clock time as UTC in `localDateTime`, so `local - utc` gives the exact offset.
+    if let (Some(tz), Some(local_ep)) = (time_zone, local_dt_epoch)
+        && !tz.trim().is_empty()
+    {
+        let diff = local_ep - taken_at_epoch;
+        if diff.abs() <= 14 * 3600 && diff % 900 == 0 {
+            return Some(diff as i32);
         }
     }
     None

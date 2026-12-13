@@ -501,6 +501,9 @@
             <option value="31536000">偏差 &ge; 1 年</option>
             <option value="60">偏差 &ge; 1 分钟</option>
           </select>
+          <select id="tfRuleFilter" class="select" title="按文件名识别规则过滤">
+            <option value="">全部规则</option>
+          </select>
           <select id="tfAlbumFilter" class="select" title="按相册过滤">
             <option value="">全部相册</option>
           </select>
@@ -1513,6 +1516,8 @@
       if (alb) params.set("album", alb);
       const mt = $("tfMediaFilter").value;
       if (mt && mt !== "ALL") params.set("media_type", mt);
+      const rf = $("tfRuleFilter").value;
+      if (rf) params.set("rule", rf);
       const q = $("tfSearchInput").value.trim();
       if (q) params.set("q", q);
       const df = $("tfDateFrom").value;
@@ -1541,6 +1546,22 @@
         $("tfCntAll").textContent = data.summary.total_active.toLocaleString();
         const badgeNum = data.summary.anomaly_union ?? (data.summary.filename_mismatch + data.summary.suspicious_date);
         $("navTfBadge").textContent = badgeNum > 0 ? String(badgeNum) : "OK";
+
+        // Populate rule breakdown dropdown preserving selection
+        const ruleSel = $("tfRuleFilter");
+        const prevRule = ruleSel.value;
+        ruleSel.innerHTML = '<option value="">全部规则</option>';
+        for (const rc of (data.rule_counts || [])) {
+          const opt = document.createElement("option");
+          opt.value = rc.rule;
+          opt.textContent = `${rc.rule} (${rc.count.toLocaleString()})`;
+          ruleSel.appendChild(opt);
+        }
+        if (prevRule && [...ruleSel.options].some((o) => o.value === prevRule)) {
+          ruleSel.value = prevRule;
+        } else {
+          ruleSel.value = "";
+        }
 
         // Populate albums dropdown preserving selection
         const albSel = $("tfAlbumFilter");
@@ -1586,12 +1607,13 @@
     document.querySelectorAll(".tf-stat-card").forEach((card) => {
       card.addEventListener("click", () => {
         tfCategory = card.dataset.cat;
+        $("tfRuleFilter").value = "";
         document.querySelectorAll(".tf-stat-card").forEach((c) => c.classList.toggle("active", c === card));
         loadTimeFixScan(true);
       });
     });
 
-    ["tfMinDelta", "tfAlbumFilter", "tfMediaFilter", "tfDateFrom", "tfDateTo"].forEach((id) => {
+    ["tfMinDelta", "tfRuleFilter", "tfAlbumFilter", "tfMediaFilter", "tfDateFrom", "tfDateTo"].forEach((id) => {
       $(id).addEventListener("change", () => loadTimeFixScan(true));
     });
     $("tfSearchInput").addEventListener("input", () => {
