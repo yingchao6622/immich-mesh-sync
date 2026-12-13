@@ -3691,3 +3691,156 @@ async fn exact_dedup_requires_current_snapshot_and_preserves_surviving_alias() {
         "needs_review"
     );
 }
+
+#[tokio::test]
+async fn diagnostics_cover_full_snapshot_redact_values_and_verify_only_on_request() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const JPEG: &[u8] = &[0xff, 0xd8, 0xff, 0xda, 0, 9, 1, 0xff, 0xd9];
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let calls = downloads.clone();
+    let mock = Router::new()
+        .route("/api/server/version", get(|| async { Json(json!({"major":3,"minor":4,"patch":0})) }))
+        .route("/api/albums",get(||async {Json(json!([]))}))
+        .route("/api/duplicates",get(||async {Json(json!([
+            {"duplicateId":"private-duplicate","assets":[{"id":"private-a"},{"id":"private-b"}]},
+            {"duplicateId":"private-unknown","assets":[{"id":"private-x"},{"id":"private-y"}]}
+        ]))}))
+        .route("/api/assets/{id}/original",get(move |AxumPath(id):AxumPath<String>| {
+            let calls=calls.clone();
+            async move {
+                calls.fetch_add(1,Ordering::Relaxed);
+                if id=="private-a" { (StatusCode::OK, JPEG) } else { (StatusCode::NOT_FOUND, b"private-path".as_slice()) }
+            }
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(url, &tmp);
+    let payload = coordinator::exifnorm::compute_image_payload_sha1(JPEG).unwrap();
+    let raw = hex::encode(Sha1::digest(JPEG));
+    let now = 1_720_000_000;
+    for (id, delta) in [("private-a", 0), ("private-b", 28800)] {
+        engine
+            .store
+            .upsert_asset(&AssetRecord {
+                immich_asset_id: id.into(),
+                raw_sha1: if delta == 0 {
+                    raw.clone()
+                } else {
+                    "b".repeat(40)
+                },
+                media_type: MediaType::Image,
+                mime_type: "image/jpeg".into(),
+                original_filename: "private-trip.jpg".into(),
+                file_size: JPEG.len() as i64,
+                canonical_taken_at: now + delta,
+                tz_offset_seconds: Some(delta as i32),
+                exif_status: if delta == 0 {
+                    ExifStatus::Ok
+                } else {
+                    ExifStatus::MissingExif
+                },
+                global_status: GlobalStatus::Active,
+                live_photo_video_id: None,
+                album_name: None,
+                updated_at: now,
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_hash_alias(
+                &payload,
+                id,
+                coordinator::models::HashAliasKind::ImagePayload,
+                now,
+            )
+            .unwrap();
+    }
+    engine
+        .store
+        .upsert_device_asset(&DeviceAssetRecord {
+            device_id: "private-device".into(),
+            local_id: "private-local".into(),
+            immich_asset_id: "private-a".into(),
+            local_sha1: raw.clone(),
+            file_size: JPEG.len() as i64,
+            modified_at: now,
+            origin: AssetOrigin::LocalCapture,
+            state: DeviceAssetState::Present,
+            last_seen_at: now,
+        })
+        .unwrap();
+    let scan = "/api/v1/admin/dedup/scan?refresh=true&tier=t3&q=private";
+    let (status, page) = send_json(&app, "GET", scan, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["total_matched"], 0);
+    let id = page["scan_id"].as_str().unwrap();
+    let report = format!("/api/v1/admin/dedup/diagnostics?scan_id={id}");
+    let verify = "/api/v1/admin/dedup/verify-sample";
+    let unauth = Request::builder().uri(&report).body(Body::empty()).unwrap();
+    assert_eq!(
+        app.clone().oneshot(unauth).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, value) = send_json(&app, "GET", &report, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let analysis = &value["analysis"];
+    assert_eq!(value["summary"]["immich_no_new_candidates"], 2);
+    assert_eq!(analysis["scan"]["skipped"]["all_in_t1"], 1);
+    assert_eq!(analysis["scan"]["skipped"]["insufficient_metadata"], 1);
+    assert_eq!(analysis["hash"]["raw_valid"], 2);
+    let t1 = &analysis["tiers"]["T1"];
+    assert_eq!(t1["groups"], 1);
+    assert_eq!(t1["time_span"]["shift_8h"], 1);
+    assert_eq!(t1["different_exif_status"], 1);
+    assert_eq!(t1["effective_tz"]["different"], 1);
+    assert_eq!(t1["device_mappings"]["local_capture"], 1);
+    assert_eq!(analysis["samples"].as_array().unwrap().len(), 1);
+    assert_eq!(value["verification_pairs"], 1);
+    assert!(
+        send_json(
+            &app,
+            "POST",
+            verify,
+            json!({"scan_id":id,"asset_id":"private-x"})
+        )
+        .await
+        .0
+        .is_client_error()
+    );
+    assert_eq!(downloads.load(Ordering::Relaxed), 0);
+    let (status, checked) = send_json(&app, "POST", verify, json!({"scan_id":id})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(analysis["samples"][0]["verification_pair"], 1);
+    assert_eq!(checked["pairs"][0]["verification_pair"], 1);
+    assert_eq!(checked["pairs"][0]["keep"]["payload"], "match");
+    assert_eq!(checked["pairs"][0]["keep"]["raw"], "match");
+    assert_eq!(checked["pairs"][0]["candidate"]["error"], "missing");
+    for secret in [
+        "private",
+        id,
+        &raw,
+        &payload,
+        "secret-sync-token",
+        "test-immich-key",
+    ] {
+        assert!(!value.to_string().contains(secret));
+        assert!(!checked.to_string().contains(secret));
+    }
+    assert_eq!(
+        send_json(&app, "GET", scan, json!({})).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_json(&app, "GET", &report, json!({})).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        send_json(&app, "POST", verify, json!({"scan_id":id}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(downloads.load(Ordering::Relaxed), 2);
+}

@@ -1615,7 +1615,12 @@ impl Store {
                        LIMIT 1
                    ) AS payload_key,
                    a.canonical_taken_at, a.tz_offset_seconds,
-                   a.exif_status, a.album_name, a.live_photo_video_id, a.raw_sha1
+                   a.exif_status, a.album_name, a.live_photo_video_id, a.raw_sha1,
+                   a.tz_offset_explicit IS NOT NULL,
+                   (SELECT count(*) FROM hash_aliases h WHERE h.immich_asset_id = a.immich_asset_id
+                       AND h.sha1 LIKE 'payload:%'),
+                   EXISTS (SELECT 1 FROM hash_aliases h WHERE h.immich_asset_id = a.immich_asset_id
+                       AND h.kind = 'IMAGE_PAYLOAD_SKIP')
             FROM assets a
             WHERE a.global_status = 'ACTIVE'
               AND NOT EXISTS (
@@ -1648,6 +1653,10 @@ impl Store {
                     file_size: r.get(3)?,
                     payload_sha1,
                     raw_sha1: r.get(10)?,
+                    tz_recorded: r.get(11)?,
+                    payload_keys: r.get(12)?,
+                    payload_skipped: r.get(13)?,
+                    origins: 0,
                     canonical_taken_at: r.get(5)?,
                     tz_offset_explicit: tz_opt,
                     exif_status: ExifStatus::from_db(&es),
@@ -1656,12 +1665,35 @@ impl Store {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        // One pass over current mappings. Keep only categories, never device identifiers.
+        let mut rows = rows;
+        let mut origins: std::collections::HashMap<_, _> = rows
+            .iter_mut()
+            .map(|row| (row.immich_asset_id.as_str(), &mut row.origins))
+            .collect();
+        let mut stmt = conn
+            .prepare("SELECT immich_asset_id, origin FROM device_assets WHERE state='PRESENT'")?;
+        let mut mappings = stmt.query([])?;
+        while let Some(row) = mappings.next()? {
+            if let Some(flags) = origins.get_mut(row.get::<_, String>(0)?.as_str()) {
+                **flags |= match row.get::<_, String>(1)?.as_str() {
+                    "LOCAL_CAPTURE" => 1,
+                    "PULLED" => 2,
+                    "LINKED" => 4,
+                    _ => 8,
+                };
+            }
+        }
         Ok(rows)
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct DedupAssetRow {
+    pub tz_recorded: bool,
+    pub payload_keys: i64,
+    pub payload_skipped: bool,
+    pub origins: u8,
     pub raw_sha1: String,
     pub immich_asset_id: String,
     pub original_filename: String,

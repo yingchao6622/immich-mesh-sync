@@ -280,7 +280,10 @@
     #panelDedup .tf-tag, .dedup-group-hd { overflow-wrap:anywhere; }
     #panelDedup .tf-tool-group, .dedup-group-hd > div { min-width:0; }
     .dd-filename { min-width:0; flex:1 1 100%; order:1; font-weight:700; white-space:pre-wrap; overflow-wrap:anywhere; }
-    #ddLogDialog { width:min(760px,94vw); background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:14px; }
+    #ddLogDialog { width:min(920px,94vw); background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:14px; }
+    #ddLogDialog .actions-row { gap:6px; }
+    #ddLogDialog .btn[aria-pressed="true"] { border-color:var(--primary); color:var(--primary); }
+    #ddLogStatus { font-size:12px; color:var(--muted); margin:10px 0; }
     #ddLogDialog::backdrop { background:rgba(0,0,0,.6); }
     #ddLogText { width:100%; height:48vh; resize:vertical; background:var(--surface-2); color:var(--text); border:1px solid var(--border); padding:10px; margin-bottom:10px; }
     @media (max-width:720px) {
@@ -642,9 +645,9 @@
           <div class="tf-stat-desc">AI 重复 + 拍摄秒一致 + 分辨率一致</div>
         </div>
         <div class="tf-stat-card" data-tier="info" style="cursor:default;opacity:0.9;">
-          <div class="tf-stat-title">已拦截疑似误判 AI 组</div>
+          <div class="tf-stat-title">未新增候选的 Immich 组</div>
           <div id="ddCntSkipped" class="tf-stat-num" style="color:var(--muted);">-</div>
-          <div id="ddSubSkipped" class="tf-stat-desc">相似截图/不同日期地图已安全跳过</div>
+          <div id="ddSubSkipped" class="tf-stat-desc">含已归组成员和证据不足的分组</div>
         </div>
       </div>
 
@@ -661,13 +664,21 @@
         </div>
         <dialog id="ddLogDialog">
           <div class="section-head"><h2>去重诊断日志</h2><button id="ddLogClose" class="btn sm">关闭</button></div>
-          <p class="muted">仅在当前页面记录最近 200 条事件。可在分组上点“记录此组”添加脱敏样本。日志包含大小、分辨率和相对时间差，请检查后自行分享。不会自动上传。</p>
+          <div class="actions-row">
+            <button class="btn sm" id="ddShowReport">全库报告</button>
+            <button class="btn sm" id="ddShowSamples">脱敏样本</button>
+            <button class="btn sm" id="ddShowEvents">本页事件</button>
+            <button class="btn sm" id="ddVerify" disabled>抽样校验 T1 原图</button>
+          </div>
+          <div id="ddLogStatus" role="status"></div>
           <textarea id="ddLogText" readonly class="mono" aria-label="诊断日志内容"></textarea>
           <div class="actions-row">
-            <button class="btn primary" id="ddLogDownload">下载 .log</button>
-            <button class="btn" id="ddLogCopy">复制日志</button>
-            <button class="btn" id="ddLogClear">清空日志</button>
+            <button class="btn primary" id="ddZip" disabled>导出 AI 诊断包</button>
+            <button class="btn" id="ddLogDownload">下载完整 .log</button>
+            <button class="btn" id="ddLogCopy">复制当前内容</button>
+            <button class="btn" id="ddLogClear">清空本页事件</button>
           </div>
+          <p class="muted">全库报告使用本次扫描的所有候选，与筛选和翻页无关。最近 200 条页面事件和手动样本在刷新或退出后清空。导出含相对时间差、大小、分辨率等，请检查后分享。不会自动上传。</p>
         </dialog>
         <div class="tf-filters">
           <select id="ddGroupFilter" class="select" aria-label="分组规则（全库数量）" title="分组规则（全库数量）">
@@ -907,6 +918,7 @@
       ddJobTimer = null;
       ddLoadedOnce = false;
       ddEvents.length = 0;
+      changeDiagnosticScan(null);
       $("ddLogText").value = "";
       $("ddSearchInput").value = "";
       ddItems = [];
@@ -2185,11 +2197,27 @@
     let ddReviewOffset = 0;
     let ddProtected = 0;
     const ddEvents = [];
+    let ddReport = null;
+    let ddVerification = null;
+    let ddDiagScan = null;
+    let ddGeneration = 0;
+    let ddLogView = "Report";
+    let ddVerifying = false;
+    function changeDiagnosticScan(id) {
+      if (id === ddDiagScan && id) return;
+      ddDiagScan = id;
+      ddGeneration++;
+      ddReport = ddVerification = null;
+      ddVerifying = false;
+      $("ddZip").disabled = $("ddVerify").disabled = true;
+      $("ddLogText").value = "";
+      if ($("ddLogDialog").open) $("ddLogDialog").close();
+    }
 
     // Keep a bounded, in-memory diagnostic stream. Never serialize requests, raw errors or asset objects.
     function ddLog(event, fields = {}) {
       if (!authToken) return;
-      ddEvents.push(JSON.stringify({at:new Date().toISOString(), event, ...fields}));
+      ddEvents.push(JSON.stringify({at:new Date().toISOString(), snapshot:ddGeneration, event, ...fields}));
       if (ddEvents.length > 200) ddEvents.shift();
     }
 
@@ -2209,16 +2237,221 @@
       showToast("已记录脱敏样本，可在“诊断日志”中查看");
     }
 
-    $("ddLog").onclick = () => {
-      $("ddLogText").value = ["immich-mesh-sync dedup v1", ...ddEvents].join("\n");
+    function ddBundle() {
+      const events = ddEvents.map(line => JSON.parse(line));
+      const manual = events.filter(e => e.event === "sample");
+      const errors = events.filter(e => e.event.endsWith("_error") || e.error || e.failed);
+      const samples = {automatic:ddReport?.analysis.samples || [], manual};
+      const current = events.filter(e => e.snapshot === ddGeneration && e.event === "scan");
+      return {events, manual, errors, samples, current};
+    }
+
+    function ddMarkdown(bundle) {
+      if (!ddReport) return "暂无有效的全库报告。请先完成去重扫描。";
+      const {summary:s, analysis:a} = ddReport;
+      const {hash:h, scan:{skipped:k, ms:t}} = a;
+      const rate = (n, total) => total ? (100*n/total).toFixed(2) + "%" : "—";
+      const lines = [
+        "# Immich Mesh Sync · 去重诊断 v2",
+        `服务端 ${ddReport.version} · 本页快照 ${ddGeneration} · ${new Date(s.scanned_at*1000).toISOString()}`,
+        `索引 ${s.indexed_assets} 项 · 候选 ${s.total_groups} 组 · 已忽略 ${a.scan.ignored} 组`,
+        `T0 ${s.t0_groups} · T1 ${s.t1_groups}（${rate(s.t1_groups,s.total_groups)}） · T2 ${s.t2_groups} · T3 ${s.t3_groups}`,
+        `T2 来源：Immich 同名 ${s.rule_counts.immich_name || 0}，全库同名近似大小 ${s.rule_counts.library_name || 0}`,
+        "",
+        "## 索引质量",
+        `原始 SHA-1 格式有效 ${h.raw_valid}（${rate(h.raw_valid,s.indexed_assets)}），缺失 ${h.raw_missing}，格式异常 ${h.raw_malformed}`,
+        `载荷 SHA-1 格式有效 ${h.payload_valid}，无键 ${h.payload_absent}，格式异常 ${h.payload_malformed}`,
+        `标记跳过 ${h.payload_skipped}，跳过但仍有键 ${h.skipped_with_key}，存在多个载荷键 ${h.multiple_payload_keys}`,
+        `明确记录时区 ${h.timezone_recorded} 项，默认偏移 ${s.default_tz_offset_seconds} 秒`,
+        "格式检查不验证文件内容。T1 依据已存载荷键分组，元数据和伴生资源仍可能不同。"
+      ];
+      if (ddVerification) {
+        const checks = ddVerification.pairs.flatMap(p => [p.keep,p.candidate]);
+        const count = (k,v) => checks.filter(c => c[k] === v).length;
+        lines.push(`抽检 ${checks.length} 项：载荷一致 ${count("payload","match")}，不一致 ${count("payload","mismatch")}，不支持 ${count("payload","unsupported")}，读取失败 ${checks.filter(c=>c.error).length}。`,
+          `原始哈希一致 ${count("raw","match")}，不一致 ${count("raw","mismatch")}，无有效索引 ${count("raw","not_indexed")}。仅代表本次抽样。`);
+      } else {
+        lines.push(`原图未抽检。当前可抽检 ${ddReport.verification_pairs} 组，每组读取推荐保留项与一个副本。`);
+      }
+      for (const tier of ["T1","T0","T2","T3"]) {
+        const b = a.tiers[tier];
+        if (!b.groups) continue;
+        const {copies:c, byte_spread:d, raw_hash:r, time_span:w, formats:f, device_mappings:m} = b;
+        lines.push("", `## ${tier} · ${b.groups} 组 / ${b.members} 项 · 实况保护 ${b.protected} 组`,
+          `组内成员：2 项 ${c.two||0}，3 项 ${c.three||0}，4–9 项 ${c.four_to_nine||0}，≥10 项 ${c.ten_plus||0}，最大 ${b.max_members} 项`,
+          `全组完全同名 ${b.same_name}（${rate(b.same_name,b.groups)}） · 原始哈希全同 ${r.all_equal||0}，存在差异 ${r.differ||0}，不完整 ${(r.invalid_or_missing||0)+(r.not_indexed||0)}`,
+          `大小差：相同 ${d.same||0}，不足 1 KiB ${d.under_1k||0}，1 KiB 至不足 1 MiB ${d.under_1m||0}，≥1 MiB ${d.one_m_plus||0}，未知 ${d.unknown||0}`,
+          `时间差：相同 ${w.same||0}，1–60 秒 ${w.within_minute||0}，8 小时 ±60 秒 ${w.shift_8h||0}，其他整小时 ${w.other_whole_hours||0}，其他 ${w.other||0}，未知 ${w.unknown||0}`,
+          `有效时区不同 ${b.effective_tz.different||0}，时间异常 ${b.time_anomaly}，EXIF 状态不同 ${b.different_exif_status}`,
+          `相册归属不同 ${b.different_albums}，建议迁移 ${b.migration_needed}`,
+          "扩展名（项）：" + Object.entries(f).map(([name,n])=>name+" "+n).join("，"),
+          `当前设备映射（项）：本地拍摄 ${m.local_capture||0}，拉取 ${m.pulled||0}，关联 ${m.linked||0}，混合或其他 ${m.mixed_or_other||0}，无映射 ${m.unmapped||0}`);
+      }
+      lines.push("", "## Immich 分组去向（至少两项非回收站资产）",
+        `原始 ${s.immich_raw_groups} 组，未新增候选 ${s.immich_no_new_candidates} 组，其中`,
+        `全部成员已进入 T1 的组 ${k.all_in_t1||0}，其他已归组导致余项不足 ${k.already_grouped||0}，时间或尺寸证据不足 ${k.insufficient_metadata||0}，无规则命中 ${k.no_rule_match||0}。`,
+        "此处按原始组计数，不能据此推算 AI 误判率。",
+        "", "## 性能",
+        `全库扫描 ${s.scan_ms} ms · 并行读取 ${t.parallel_read} ms（SQLite ${t.sqlite} / Immich 重复组 ${t.immich_duplicates} / 相册 ${t.immich_albums}，不可相加）`,
+        `准备 ${t.prepare} / T0 ${t.t0} / T1 ${t.t1} / Immich T2+T3 ${t.immich_t2_t3} / 全库 T2 ${t.library_t2} / 排序保护 ${t.sort_and_protect} / 诊断 ${t.diagnostics} ms`);
+      if (a.memory_kib.rss) lines.push(`扫描结束时进程 RSS ${fmtBytes(a.memory_kib.rss*1024)}，进程历史峰值 ${fmtBytes(a.memory_kib.peak_rss*1024)}`);
+      const slowest = bundle.current.reduce((prev,x)=> !prev || x.request_ms > prev.request_ms ? x : prev, null);
+      if (slowest) lines.push(`本快照最慢请求 ${slowest.request_ms} ms（${slowest.cache_hit?"命中缓存":"重新扫描"}），服务端处理 ${(slowest.handler_us/1000).toFixed(2)} ms，筛选分页 ${(slowest.filter_us/1000).toFixed(2)} ms，前端构建列表 ${slowest.render_ms} ms。`);
+      lines.push("", "## 统计口径",
+        "大小与时间差按每组最大值减最小值。时区包含默认值，设备映射不能证明首次上传来源。",
+        "服务端处理不含响应序列化与网络传输。前端计时不含异步缩略图。时间差不能直接证明时区错误。",
+        `自动样本 ${bundle.samples.automatic.length} 组，手动样本 ${bundle.manual.length} 条。本页事件可能来自不同快照，按 snapshot 区分。`);
+      return lines.join("\n");
+    }
+
+    function renderDdLog(view = ddLogView) {
+      ddLogView = view;
+      for (const name of ["Report","Samples","Events"]) $("ddShow"+name).setAttribute("aria-pressed", String(view === name));
+      const bundle = ddBundle();
+      $("ddLogText").value = view === "Report" ? ddMarkdown(bundle) :
+        view === "Samples" ? JSON.stringify(bundle.samples,null,2) : ddEvents.join("\n");
+      $("ddLogText").scrollTop = 0;
+      $("ddZip").disabled = !ddReport || ddVerifying;
+      $("ddVerify").disabled = !ddReport?.verification_pairs || ddVerifying;
+      $("ddLogDownload").disabled = ddVerifying;
+    }
+
+    function ddStatus(text) { $("ddLogStatus").textContent = text; }
+    for (const name of ["Report","Samples","Events"]) $("ddShow"+name).onclick = () => renderDdLog(name);
+    $("ddLog").onclick = async () => {
       $("ddLogDialog").showModal();
+      const generation = ddGeneration;
+      renderDdLog(ddReport || ddSnapshot ? "Report" : "Events");
+      if (ddReport || !ddSnapshot) {
+        ddStatus(ddVerifying ? "正在抽样校验…" : ddReport ? "当前扫描的全库统计已生成。" : "扫描完成后可查看全库报告。");
+        return;
+      }
+      ddStatus("正在读取扫描快照，无需重新扫描或下载原图…");
+      try {
+        const response = await apiFetch("/api/v1/admin/dedup/diagnostics?scan_id=" + encodeURIComponent(ddSnapshot.scan_id));
+        const result = await response.json();
+        if (generation !== ddGeneration || !authToken) return;
+        ddReport = result;
+        ddStatus(`全库 ${result.summary.total_groups.toLocaleString()} 组 · 自动采样 ${result.analysis.samples.length} 组 · 无需手动逐组记录`);
+        renderDdLog();
+      } catch (err) {
+        if (generation !== ddGeneration) return;
+        ddLog("diagnostics_error",{status:err.status||0});
+        ddStatus(err.status === 409 ? "扫描已过期，请重新扫描。仍可下载本页事件。" : "读取报告失败，可重新打开重试。");
+        renderDdLog("Events");
+      }
+    };
+    $("ddVerify").onclick = async () => {
+      if (!ddReport?.verification_pairs || ddVerifying) return;
+      if (!confirm(`协调服务将从 Immich 依次读取最多 ${ddReport.verification_pairs*2} 个原图，每项上限 16 MiB。只在内存中计算哈希，不修改索引或照片。继续？`)) return;
+      const generation = ddGeneration;
+      ddVerifying = true;
+      renderDdLog();
+      ddStatus("正在逐项校验原图，请稍候…");
+      try {
+        const resp = await apiFetch("/api/v1/admin/dedup/verify-sample",{
+          method:"POST", headers:{"Content-Type":"application/json"},body:JSON.stringify({scan_id:ddDiagScan})
+        });
+        const result = await resp.json();
+        if (generation !== ddGeneration) return;
+        ddVerification = result;
+        for (const pair of result.pairs) {
+          for (const role of ["keep","candidate"]) {
+            const check = pair[role];
+            if (check.error || check.raw === "mismatch" || check.payload !== "match") {
+              ddLog("verify_error", {pair:pair.verification_pair, role, error:check.error, raw:check.raw, payload:check.payload});
+            }
+          }
+        }
+        ddLog("verify",{pairs:result.pairs.length});
+        ddStatus("抽样完成，请检查报告中的不一致、不支持和读取失败数量。");
+      } catch (err) {
+        if (generation !== ddGeneration) return;
+        ddLog("verify_error",{status:err.status||0});
+        ddStatus(err.status===409 ? "请检查扫描是否过期，或稍后重试。" : "抽样请求失败，请查看本页事件。");
+      } finally {
+        if (generation === ddGeneration) {
+          ddVerifying = false;
+          renderDdLog("Report");
+        }
+      }
     };
     $("ddLogClose").onclick = () => $("ddLogDialog").close();
     $("ddLogClear").onclick = () => {
       ddEvents.length = 0;
-      $("ddLogText").value = "";
+      renderDdLog("Events");
+      ddStatus("已清空本页事件及手动样本，扫描统计和自动样本保留。");
     };
-    $("ddLogDownload").onclick = () => downloadText("mesh-dedup.log", $("ddLogText").value, "text/plain;charset=utf-8");
+    $("ddLogDownload").onclick = () => {
+      const bundle = ddBundle();
+      const content = [ddMarkdown(bundle), "## 自动样本", JSON.stringify(bundle.samples.automatic),
+        "## 原图抽检",JSON.stringify(ddVerification),"## 本页事件", ...ddEvents].join("\n");
+      downloadText("mesh-dedup.log", content, "text/plain;charset=utf-8");
+    };
+    // ZIP32 STORE for a fixed set of small UTF-8 text files. No external scripts or upload.
+    function diagnosticZip(files) {
+      const encoder = new TextEncoder();
+      const parts = [], directory = [];
+      let offset = 0, dirSize = 0;
+      const crcTable = Array.from({length:256}, (_,i) => {
+        for (let b=0;b<8;b++) i = (i>>>1) ^ ((i&1) ? 0xedb88320 : 0);
+        return i;
+      });
+      for (const [key,value] of Object.entries(files)) {
+        const name = encoder.encode(key);
+        const bytes = encoder.encode(typeof value === "string" ? value : JSON.stringify(value,null,2));
+        let crc = -1;
+        for (const byte of bytes) crc = (crc>>>8) ^ crcTable[(crc^byte)&255];
+        const local = new DataView(new ArrayBuffer(30));
+        local.setUint32(0,0x04034b50,true);
+        local.setUint16(4,20,true);
+        local.setUint16(6,0x800,true);
+        local.setUint16(12,33,true); // 1980-01-01
+        local.setUint32(14,~crc,true);
+        local.setUint32(18,bytes.length,true);
+        local.setUint32(22,bytes.length,true);
+        local.setUint16(26,name.length,true);
+        const entry = new DataView(new ArrayBuffer(46));
+        entry.setUint32(0,0x02014b50,true);
+        entry.setUint16(4,20,true);
+        new Uint8Array(entry.buffer).set(new Uint8Array(local.buffer,4),6);
+        entry.setUint32(42,offset,true);
+        parts.push(local,name,bytes);
+        directory.push(entry,name);
+        offset += 30+name.length+bytes.length;
+        dirSize += 46+name.length;
+      }
+      const end = new DataView(new ArrayBuffer(22));
+      end.setUint32(0,0x06054b50,true);
+      end.setUint16(8,directory.length/2,true);
+      end.setUint16(10,directory.length/2,true);
+      end.setUint32(12,dirSize,true);
+      end.setUint32(16,offset,true);
+      return new Blob([...parts,...directory,end],{type:"application/zip"});
+    }
+
+    $("ddZip").onclick = () => {
+      if (!ddReport || ddVerifying) return;
+      const bundle = ddBundle();
+      const {schema,version,summary,analysis:a} = ddReport;
+      const time = {}, groups = {};
+      for (const [tier,{time_span,effective_tz,time_anomaly,...remaining}] of Object.entries(a.tiers)) {
+        time[tier] = {time_span,effective_tz,time_anomaly};
+        groups[tier] = remaining;
+      }
+      const zip = diagnosticZip({
+        "report.md":ddMarkdown(bundle),
+        "summary.json":{schema,version,snapshot:ddGeneration,summary,skipped:a.scan.skipped,ignored:a.scan.ignored},
+        "dedup-analysis.json":groups,
+        "hash-analysis.json":{index:a.hash,verification:ddVerification},
+        "time-analysis.json":time,
+        "samples.json":bundle.samples,
+        "performance.json":{ms:a.scan.ms,memory_kib:a.memory_kib,requests:bundle.current},
+        "events.log":ddEvents.join("\n"),
+        "errors.log":bundle.errors.map(e=>JSON.stringify(e)).join("\n")
+      });
+      downloadText("mesh-diagnostics.zip",zip,"application/zip");
+    };
     $("ddLogCopy").onclick = async () => {
       try {
         await navigator.clipboard.writeText($("ddLogText").value);
@@ -2639,7 +2872,11 @@
       }
       try {
         const resp = await apiFetch(`/api/v1/admin/dedup/scan?${params.toString()}`);
-        const data = await resp.json();
+        const headersAt = performance.now();
+        const body = await resp.text();
+        const bodyAt = performance.now();
+        const data = JSON.parse(body);
+        const parsedAt = performance.now();
         if (version !== ddVersion) return;
         if (!resetPage && previousId !== data.scan_id) {
           clearDdSelection();
@@ -2647,6 +2884,7 @@
           if (ddPageOffset >= data.total_matched) return loadDedupScan();
         }
         if (forceRefresh || !data.cache_hit) revokeDedupBlobs();
+        changeDiagnosticScan(data.scan_id);
         ddSnapshot = {scan_id:data.scan_id, ...filters, q:q || null};
         ddProtected = data.protected_matched;
         $("ddScope").textContent = `可选 ${(data.total_matched - ddProtected).toLocaleString()} 组 · 实况保护 ${ddProtected} 组 · 副本共 ${fmtBytes(data.matched_bytes)}`;
@@ -2660,18 +2898,21 @@
           opt.dataset.label ||= opt.textContent;
           opt.textContent = `${opt.dataset.label} (${(counts[opt.value] || 0).toLocaleString()})`;
         }
-        ddLog("scan", {...context, cache_hit:data.cache_hit, indexed:s.indexed_assets, scan_ms:s.scan_ms,
-          request_ms:Math.round(performance.now() - started), immich:s.immich_raw_groups,
-          skipped:s.immich_skipped_false_positive_groups, counts, matched:ddTotalMatched, protected:ddProtected});
         $("ddCntAll").textContent = s.total_groups.toLocaleString();
         $("ddSubAll").textContent = `待清理 ${s.total_trash_candidates.toLocaleString()} 项 · 预计占用 ${fmtBytes(s.reclaimable_bytes)}`;
         $("ddCntT1").textContent = s.t1_groups.toLocaleString();
         $("ddCntT2").textContent = s.t2_groups.toLocaleString();
         $("ddCntT3").textContent = s.t3_groups.toLocaleString();
         $("ddCntSkipped").textContent = s.immich_skipped_false_positive_groups.toLocaleString();
-        $("ddSubSkipped").textContent = `Immich 原始 ${s.immich_raw_groups.toLocaleString()} 组中已安全拦截`;
+        $("ddSubSkipped").textContent = `共 ${s.immich_raw_groups.toLocaleString()} 组 · 归组和跳过原因见诊断日志`;
         $("navDedupBadge").textContent = s.total_groups > 0 ? String(s.total_groups) : "OK";
         renderDedupList();
+        ddLog("scan", {...context, cache_hit:data.cache_hit, indexed:s.indexed_assets, scan_ms:s.scan_ms,
+          handler_us:data.handler_us, cache_lookup_us:data.cache_lookup_us, filter_us:data.filter_us,
+          request_ms:Math.round(parsedAt - started), headers_ms:Math.round(headersAt - started),
+          body_ms:Math.round(bodyAt - headersAt), parse_ms:Math.round(parsedAt - bodyAt),
+          render_ms:Math.round(performance.now() - parsedAt), immich:s.immich_raw_groups,
+          skipped:s.immich_skipped_false_positive_groups, counts, matched:ddTotalMatched, protected:ddProtected});
       } catch (err) {
         if (version !== ddVersion) return;
         ddLog("scan_error", {...context, status:err.status || 0, elapsed_ms:Math.round(performance.now() - started)});

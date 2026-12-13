@@ -86,6 +86,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/admin/dedup/control", post(handle_dedup_control))
         .route("/api/v1/admin/dedup/history", get(handle_dedup_history))
         .route("/api/v1/admin/dedup/scan", get(handle_dedup_scan))
+        .route("/api/v1/admin/dedup/diagnostics", get(handle_dedup_report))
+        .route(
+            "/api/v1/admin/dedup/verify-sample",
+            post(handle_verify_sample),
+        )
         .route("/api/v1/admin/dedup/execute", post(handle_dedup_execute))
         .route("/api/v1/admin/dedup/job-status", get(handle_dedup_job_status))
         .route("/api/v1/devices/register", post(handle_register_device))
@@ -418,6 +423,27 @@ async fn handle_dedup_scan(
 ) -> AppResult<Json<crate::models::DedupScanResponse>> {
     let res = state.engine.scan_dedup_candidates(query).await?;
     Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiagnosticScan {
+    scan_id: String,
+}
+
+async fn handle_dedup_report(
+    State(state): State<AppState>,
+    Query(query): Query<DiagnosticScan>,
+) -> AppResult<impl IntoResponse> {
+    let report = state.engine.dedup_report(&query.scan_id)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(report)))
+}
+
+async fn handle_verify_sample(
+    State(state): State<AppState>,
+    Json(req): Json<DiagnosticScan>,
+) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(state.engine.verify_dedup_sample(&req.scan_id).await?))
 }
 
 #[derive(Deserialize)]

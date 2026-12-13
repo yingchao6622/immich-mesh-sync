@@ -78,6 +78,7 @@ pub struct SyncEngine {
     log_mirrored_via_tracing: bool,
     heic_transcode_sem: Arc<tokio::sync::Semaphore>,
     dedup_control: tokio::sync::watch::Sender<dedup::Control>,
+    diagnostic_lock: tokio::sync::Mutex<()>,
     pub(crate) dedup_cache: Arc<RwLock<Option<Arc<dedup::DedupScanCache>>>>,
     pub(crate) dedup_job_status: Arc<RwLock<crate::models::DedupJobStatus>>,
     pub(crate) time_fix_bulk_status: Arc<RwLock<crate::models::TimeFixBulkJobStatus>>,
@@ -134,6 +135,7 @@ impl SyncEngine {
             log_mirrored_via_tracing,
             heic_transcode_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             dedup_control: tokio::sync::watch::channel(dedup::Control::Run).0,
+            diagnostic_lock: tokio::sync::Mutex::new(()),
             dedup_cache: Arc::new(RwLock::new(None)),
             dedup_job_status: Arc::new(RwLock::new(crate::models::DedupJobStatus::default())),
             time_fix_bulk_status: Arc::new(RwLock::new(

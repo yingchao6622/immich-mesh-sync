@@ -15,6 +15,9 @@ use crate::store::DedupAssetRow;
 
 use super::SyncEngine;
 
+mod diagnostics;
+use diagnostics::{ScanStats, timed};
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Control {
     Run,
@@ -27,6 +30,7 @@ pub(crate) struct DedupScanCache {
     pub id: String,
     pub scanned_at: i64,
     pub summary: DedupScanSummary,
+    diagnostics: diagnostics::Diagnostics,
     pub groups: Vec<DedupGroup>,
 }
 
@@ -339,6 +343,7 @@ impl SyncEngine {
         &self,
         query: DedupScanQuery,
     ) -> AppResult<DedupScanResponse> {
+        let request = std::time::Instant::now();
         let _lock = self
             .maintenance_lock
             .try_lock()
@@ -360,6 +365,7 @@ impl SyncEngine {
             None
         };
 
+        let cache_lookup_us = request.elapsed().as_micros() as u64;
         let cache_hit = cache.is_some();
         let cache = match cache {
             Some(c) => c,
@@ -372,6 +378,7 @@ impl SyncEngine {
             }
         };
 
+        let filtering = std::time::Instant::now();
         let filtered = filter_dedup_groups(&cache.groups, &query.filters);
         let protected_matched = filtered.iter().filter(|g| g.protected).count();
         let matched_bytes = filtered.iter().map(|g| g.reclaimable_bytes).sum();
@@ -389,6 +396,9 @@ impl SyncEngine {
             scan_id: cache.id.clone(),
             summary: cache.summary.clone(),
             cache_hit,
+            cache_lookup_us,
+            filter_us: filtering.elapsed().as_micros() as u64,
+            handler_us: request.elapsed().as_micros() as u64,
             matched_bytes,
             protected_matched,
             total_matched,
@@ -402,12 +412,21 @@ impl SyncEngine {
         let default_tz = self.config.default_tz_offset_seconds;
 
         let store = self.store.clone();
-        let db_rows_fut = tokio::task::spawn_blocking(move || store.list_active_assets_for_dedup());
-        let (immich_dups, album_map, db_rows_res) = tokio::join!(
-            self.immich.fetch_duplicates(),
-            self.immich.fetch_full_asset_albums_map(),
-            db_rows_fut,
+        let mut stats = ScanStats::default();
+        let ((immich_dups, dup_ms), (album_map, albums_ms), (db_rows_res, sqlite_ms)) = tokio::join!(
+            timed(self.immich.fetch_duplicates()),
+            timed(self.immich.fetch_full_asset_albums_map()),
+            timed(async {
+                tokio::task::spawn_blocking(move || store.list_active_assets_for_dedup()).await
+            }),
         );
+        stats.ms.insert("immich_duplicates", dup_ms);
+        stats.ms.insert("immich_albums", albums_ms);
+        stats.ms.insert("sqlite", sqlite_ms);
+        let mut phase = std::time::Instant::now();
+        stats
+            .ms
+            .insert("parallel_read", started.elapsed().as_millis() as u64);
 
         let immich_dups = immich_dups?;
         let album_map = album_map?;
@@ -501,8 +520,9 @@ impl SyncEngine {
                 }
             };
 
-        let mut claimed: HashSet<String> = HashSet::new();
+        let mut claimed = HashMap::<String, DedupRule>::new();
         let mut groups: Vec<DedupGroup> = Vec::new();
+        stats.finish("prepare", &mut phase);
         let mut exact = HashMap::new();
         for row in db_by_id.values() {
             if row.raw_sha1.len() == 40 && row.raw_sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -517,7 +537,11 @@ impl SyncEngine {
                 DedupRule::Original,
                 bucket.into_iter().map(&make_meta_from_db).collect(),
             ) {
-                claimed.extend(g.items.iter().map(|it| it.immich_asset_id.clone()));
+                claimed.extend(
+                    g.items
+                        .iter()
+                        .map(|it| (it.immich_asset_id.clone(), g.rule)),
+                );
                 groups.push(g);
             }
         }
@@ -525,9 +549,10 @@ impl SyncEngine {
         // ------------------------------------------------------------------
         // Tier 1 (T1): Matching payload SHA-1 requires manual metadata review
         // ------------------------------------------------------------------
+        stats.finish("t0", &mut phase);
         let mut by_payload: HashMap<(MediaType, String), Vec<&DedupAssetRow>> = HashMap::new();
         for row in db_by_id.values() {
-            if !claimed.contains(&row.immich_asset_id)
+            if !claimed.contains_key(&row.immich_asset_id)
                 && let Some(ref psha) = row.payload_sha1
                 && !psha.is_empty()
                 && !psha.starts_with("SKIP:")
@@ -545,7 +570,7 @@ impl SyncEngine {
             let members: Vec<CandidateMeta> = bucket.into_iter().map(&make_meta_from_db).collect();
             if let Some(g) = build_dedup_group(DedupRule::Payload, members) {
                 for it in &g.items {
-                    claimed.insert(it.immich_asset_id.clone());
+                    claimed.insert(it.immich_asset_id.clone(), g.rule);
                 }
                 groups.push(g);
             }
@@ -554,18 +579,24 @@ impl SyncEngine {
         // ------------------------------------------------------------------
         // Tier 2a & Tier 3 from Immich GET /api/duplicates
         // ------------------------------------------------------------------
+        stats.finish("t1", &mut phase);
         let mut skipped_ai_groups = 0usize;
         for raw_g in &immich_dups {
             let mut produced_in_group = false;
+            let mut available = 0;
+            let mut t1_members = 0;
+            let mut comparable = 0;
 
             // T2a: exact same originalFileName + media_type inside an Immich duplicate group
             let mut by_name: HashMap<(MediaType, String), Vec<CandidateMeta>> = HashMap::new();
             let mut remaining_for_t3: Vec<CandidateMeta> = Vec::new();
 
             for a in &raw_g.assets {
-                if claimed.contains(&a.id) {
+                if let Some(rule) = claimed.get(&a.id) {
+                    t1_members += usize::from(*rule == DedupRule::Payload);
                     continue;
                 }
+                available += 1;
                 let meta = make_meta_from_immich(a);
                 let lower_fn = meta.original_filename.trim().to_ascii_lowercase();
                 if !lower_fn.is_empty() {
@@ -582,7 +613,7 @@ impl SyncEngine {
                 if bucket.len() >= 2 {
                     if let Some(g) = build_dedup_group(DedupRule::ImmichName, bucket) {
                         for it in &g.items {
-                            claimed.insert(it.immich_asset_id.clone());
+                            claimed.insert(it.immich_asset_id.clone(), g.rule);
                         }
                         groups.push(g);
                         produced_in_group = true;
@@ -597,10 +628,11 @@ impl SyncEngine {
             let mut by_sec_res: HashMap<(MediaType, i64, u32, u32), Vec<CandidateMeta>> =
                 HashMap::new();
             for m in remaining_for_t3 {
-                if claimed.contains(&m.id) {
+                if claimed.contains_key(&m.id) {
                     continue;
                 }
                 if m.taken_at >= 631_152_000 && m.width > 0 && m.height > 0 {
+                    comparable += 1;
                     by_sec_res
                         .entry((m.media_type, m.taken_at, m.width, m.height))
                         .or_default()
@@ -612,7 +644,7 @@ impl SyncEngine {
                     && let Some(g) = build_dedup_group(DedupRule::Similar, bucket)
                 {
                     for it in &g.items {
-                        claimed.insert(it.immich_asset_id.clone());
+                        claimed.insert(it.immich_asset_id.clone(), g.rule);
                     }
                     groups.push(g);
                     produced_in_group = true;
@@ -621,6 +653,18 @@ impl SyncEngine {
 
             if !produced_in_group {
                 skipped_ai_groups += 1;
+                let reason = if available < 2 {
+                    if t1_members == raw_g.assets.len() {
+                        "all_in_t1"
+                    } else {
+                        "already_grouped"
+                    }
+                } else if comparable < 2 {
+                    "insufficient_metadata"
+                } else {
+                    "no_rule_match"
+                };
+                *stats.skipped.entry(reason).or_default() += 1;
             }
         }
 
@@ -628,9 +672,10 @@ impl SyncEngine {
         // Tier 2b: Global SQLite exact filename + close file_size match
         // Catches duplicate videos (e.g. 423 MiB MP4) and files Immich AI missed!
         // ------------------------------------------------------------------
+        stats.finish("immich_t2_t3", &mut phase);
         let mut global_by_name: HashMap<(MediaType, String), Vec<&DedupAssetRow>> = HashMap::new();
         for row in db_by_id.values() {
-            if claimed.contains(&row.immich_asset_id) || row.file_size <= 0 {
+            if claimed.contains_key(&row.immich_asset_id) || row.file_size <= 0 {
                 continue;
             }
             let lower_fn = row.original_filename.trim().to_ascii_lowercase();
@@ -659,7 +704,7 @@ impl SyncEngine {
                             cluster.iter().map(|r| make_meta_from_db(r)).collect();
                         if let Some(g) = build_dedup_group(DedupRule::LibraryName, members) {
                             for it in &g.items {
-                                claimed.insert(it.immich_asset_id.clone());
+                                claimed.insert(it.immich_asset_id.clone(), g.rule);
                             }
                             groups.push(g);
                         }
@@ -673,15 +718,18 @@ impl SyncEngine {
                     cluster.iter().map(|r| make_meta_from_db(r)).collect();
                 if let Some(g) = build_dedup_group(DedupRule::LibraryName, members) {
                     for it in &g.items {
-                        claimed.insert(it.immich_asset_id.clone());
+                        claimed.insert(it.immich_asset_id.clone(), g.rule);
                     }
                     groups.push(g);
                 }
             }
         }
 
+        stats.finish("library_t2", &mut phase);
         let ignored = self.store.ignored_dedup_groups()?;
+        let before_ignore = groups.len();
         groups.retain(|g| !ignored.contains(&g.group_id));
+        stats.ignored = before_ignore - groups.len();
 
         // Sort largest reclaimable space first so huge duplicate videos show up right at the top!
         groups.sort_by(|a, b| {
@@ -698,6 +746,8 @@ impl SyncEngine {
                     .is_some_and(|r| r.live_photo_video_id.is_some())
             });
         }
+        stats.finish("sort_and_protect", &mut phase);
+        let diagnostics = diagnostics::collect(&groups, &db_by_id, stats);
         let scanned_at = Utc::now().timestamp();
         let scan_ms = started.elapsed().as_millis() as u64;
         let summary = summarize_dedup_groups(
@@ -720,6 +770,7 @@ impl SyncEngine {
             id: super::operation_id("scan"),
             scanned_at,
             summary,
+            diagnostics,
             groups,
         })
     }
