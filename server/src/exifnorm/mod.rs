@@ -628,11 +628,19 @@ fn crc32_ieee(slices: &[&[u8]]) -> u32 {
 /// Two copies of the same photo where one had EXIF stripped or losslessly repaired produce
 /// the same payload SHA-1. Metadata and companion resources can still differ.
 pub fn compute_image_payload_sha1(bytes: &[u8]) -> Option<String> {
+    inspect_payload(bytes, |_, _| {})
+}
+
+/// Report only the category and wire size of segments excluded by the payload algorithm.
+pub(crate) fn inspect_payload(
+    bytes: &[u8],
+    mut segment: impl FnMut(&'static str, usize),
+) -> Option<String> {
     if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        return compute_jpeg_payload_sha1(bytes);
+        return compute_jpeg_payload_sha1(bytes, &mut segment);
     }
     if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
-        return compute_png_payload_sha1(bytes);
+        return compute_png_payload_sha1(bytes, &mut segment);
     }
     None
 }
@@ -646,7 +654,10 @@ pub fn compute_image_payload_sha1_file(path: &Path) -> Option<String> {
     compute_image_payload_sha1(&bytes)
 }
 
-fn compute_jpeg_payload_sha1(bytes: &[u8]) -> Option<String> {
+fn compute_jpeg_payload_sha1(
+    bytes: &[u8],
+    segment: &mut impl FnMut(&'static str, usize),
+) -> Option<String> {
     use sha1::{Digest, Sha1};
 
     let mut hasher = Sha1::new();
@@ -704,7 +715,19 @@ fn compute_jpeg_payload_sha1(bytes: &[u8]) -> Option<String> {
 
         // Skip APP0..APP15 (EXIF/XMP/JFIF/ICC) and COM (comment) metadata segments
         let is_metadata_seg = (0xE0..=0xEF).contains(&marker) || marker == 0xFE;
-        if !is_metadata_seg {
+        if is_metadata_seg {
+            let body = &bytes[pos + 2..pos + seg_len];
+            let kind = match marker {
+                0xe0 => "jpeg_app0",
+                0xe1 if body.starts_with(b"Exif\0\0") => "jpeg_exif",
+                0xe1 if body.starts_with(b"http://ns.adobe.com/") => "jpeg_xmp",
+                0xe2 if body.starts_with(b"ICC_PROFILE\0") => "jpeg_icc",
+                0xed => "jpeg_app13",
+                0xfe => "jpeg_comment",
+                _ => "jpeg_other_app",
+            };
+            segment(kind, seg_len + 2);
+        } else {
             hasher.update([0xFF, marker]);
             hasher.update(&bytes[pos..pos + seg_len]);
             hashed_any = true;
@@ -718,7 +741,10 @@ fn compute_jpeg_payload_sha1(bytes: &[u8]) -> Option<String> {
     Some(hex::encode(hasher.finalize()))
 }
 
-fn compute_png_payload_sha1(bytes: &[u8]) -> Option<String> {
+fn compute_png_payload_sha1(
+    bytes: &[u8],
+    segment: &mut impl FnMut(&'static str, usize),
+) -> Option<String> {
     use sha1::{Digest, Sha1};
 
     let mut hasher = Sha1::new();
@@ -746,7 +772,19 @@ fn compute_png_payload_sha1(bytes: &[u8]) -> Option<String> {
             chunk_type,
             b"eXIf" | b"tEXt" | b"iTXt" | b"zTXt" | b"tIME" | b"pHYs"
         );
-        if !is_metadata_chunk {
+        if is_metadata_chunk {
+            segment(
+                match chunk_type {
+                    b"eXIf" => "png_exif",
+                    b"tEXt" => "png_text",
+                    b"iTXt" => "png_itxt",
+                    b"zTXt" => "png_ztxt",
+                    b"tIME" => "png_time",
+                    _ => "png_phys",
+                },
+                len + 12,
+            );
+        } else {
             if chunk_type == b"IHDR" {
                 hashed_ihdr = true;
             }
@@ -756,14 +794,12 @@ fn compute_png_payload_sha1(bytes: &[u8]) -> Option<String> {
 
         pos = next_pos;
         if chunk_type == b"IEND" {
-            break;
+            return (hashed_ihdr && len == 0 && pos == bytes.len())
+                .then(|| hex::encode(hasher.finalize()));
         }
     }
-
-    if !hashed_ihdr {
-        return None;
-    }
-    Some(hex::encode(hasher.finalize()))
+    // Never certify a truncated PNG or ignore appended content.
+    None
 }
 
 #[cfg(test)]

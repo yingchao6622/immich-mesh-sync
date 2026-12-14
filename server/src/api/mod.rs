@@ -91,6 +91,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/dedup/verify-sample",
             post(handle_verify_sample),
         )
+        .route(
+            "/api/v1/admin/dedup/verification",
+            get(verification_status).post(verification_control),
+        )
         .route("/api/v1/admin/dedup/execute", post(handle_dedup_execute))
         .route("/api/v1/admin/dedup/job-status", get(handle_dedup_job_status))
         .route("/api/v1/devices/register", post(handle_register_device))
@@ -437,6 +441,34 @@ async fn handle_dedup_report(
 ) -> AppResult<impl IntoResponse> {
     let report = state.engine.dedup_report(&query.scan_id)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(report)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerificationControl {
+    scan_id: String,
+    action: String,
+    #[serde(default)]
+    count: usize,
+}
+
+async fn verification_status(
+    State(state): State<AppState>,
+    Query(query): Query<DiagnosticScan>,
+) -> AppResult<impl IntoResponse> {
+    let status = state.engine.verification_status(&query.scan_id)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(status)))
+}
+
+async fn verification_control(
+    State(state): State<AppState>,
+    Json(req): Json<VerificationControl>,
+) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(state.engine.control_verification(
+        &req.scan_id,
+        &req.action,
+        req.count,
+    )?))
 }
 
 async fn handle_verify_sample(

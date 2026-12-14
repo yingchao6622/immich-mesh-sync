@@ -668,7 +668,12 @@
             <button class="btn sm" id="ddShowReport">全库报告</button>
             <button class="btn sm" id="ddShowSamples">脱敏样本</button>
             <button class="btn sm" id="ddShowEvents">本页事件</button>
-            <button class="btn sm" id="ddVerify" disabled>抽样校验 T1 原图</button>
+          </div>
+          <div class="actions-row" style="margin-top:10px">
+            <label class="muted">T1 抽检组数 <input id="ddCheckCount" type="number" min="1" max="100" value="3" class="tf-mini-input" style="width:70px"></label>
+            <button class="btn sm" id="ddVerify" disabled>后台抽检原图</button>
+            <button class="btn sm hidden" id="ddPauseCheck">暂停</button>
+            <button class="btn sm hidden" id="ddResumeCheck">从断点继续</button>
           </div>
           <div id="ddLogStatus" role="status"></div>
           <textarea id="ddLogText" readonly class="mono" aria-label="诊断日志内容"></textarea>
@@ -678,13 +683,15 @@
             <button class="btn" id="ddLogCopy">复制当前内容</button>
             <button class="btn" id="ddLogClear">清空本页事件</button>
           </div>
-          <p class="muted">全库报告使用本次扫描的所有候选，与筛选和翻页无关。最近 200 条页面事件和手动样本在刷新或退出后清空。导出含相对时间差、大小、分辨率等，请检查后分享。不会自动上传。</p>
+          <p class="muted">全库报告使用本次扫描的所有候选，与筛选和翻页无关。最近 200 条页面事件和手动样本在刷新或退出后清空。最近一次后台抽检断点保存在服务端。导出含相对时间差、大小、分辨率等，请检查后分享。不会自动上传。</p>
         </dialog>
         <div class="tf-filters">
           <select id="ddGroupFilter" class="select" aria-label="分组规则（全库数量）" title="分组规则（全库数量）">
             <option value="all">全部分组</option>
             <option value="t0">T0 原文件一致</option>
             <option value="t1">T1 图像载荷一致</option>
+            <option value="large_t1">T1 大组 · ≥10 项</option>
+            <option value="regular_t1">T1 普通组 · 2–9 项</option>
             <option value="t2">T2 全部同名</option>
             <option value="immich_name">T2 Immich 组内同名</option>
             <option value="library_name">T2 全库同名且大小近似</option>
@@ -2203,10 +2210,13 @@
     let ddGeneration = 0;
     let ddLogView = "Report";
     let ddVerifying = false;
+    let checkTimer, checkVersion = 0;
     function changeDiagnosticScan(id) {
       if (id === ddDiagScan && id) return;
       ddDiagScan = id;
       ddGeneration++;
+      clearTimeout(checkTimer);
+      checkVersion++;
       ddReport = ddVerification = null;
       ddVerifying = false;
       $("ddZip").disabled = $("ddVerify").disabled = true;
@@ -2265,13 +2275,26 @@
         `明确记录时区 ${h.timezone_recorded} 项，默认偏移 ${s.default_tz_offset_seconds} 秒`,
         "格式检查不验证文件内容。T1 依据已存载荷键分组，元数据和伴生资源仍可能不同。"
       ];
+      const fine = a.tiers.T1.fine_spread;
+      lines.push("", "## T1 文件差值（字节）",
+        `恰好 435 B：${fine.exact_435||0} 组 · 2,048–4,095 B：${(fine["2048_2849"]||0)+(fine["2850_3100"]||0)+(fine["3101_4095"]||0)} 组，其中 2,850–3,100 B：${fine["2850_3100"]||0} 组`,
+        "疑似同批改写线索（同名双副本、同格式、原始哈希不同、差值重复至少 3 组，排除实况）。重复差值不能证明来源或直接授权删除。");
+      for (const row of a.rewrite_candidates) lines.push(`· ${row.format} 差 ${row.delta_bytes} B：${row.groups} 组，副本较大 ${row.candidate_larger} 组，约 8 小时差 ${row.shift_8h} 组`);
+      if (!a.rewrite_candidates.length) lines.push("未发现符合条件的重复差值。");
+      lines.push("", "## T1 原图验证（大组和实况除外）");
       if (ddVerification) {
+        if (ddVerification.started_at) lines.push("抽检开始时间 "+new Date(ddVerification.started_at*1000).toISOString()+" · 结果仅代表抽检时的文件");
         const checks = ddVerification.pairs.flatMap(p => [p.keep,p.candidate]);
         const count = (k,v) => checks.filter(c => c[k] === v).length;
         lines.push(`抽检 ${checks.length} 项：载荷一致 ${count("payload","match")}，不一致 ${count("payload","mismatch")}，不支持 ${count("payload","unsupported")}，读取失败 ${checks.filter(c=>c.error).length}。`,
           `原始哈希一致 ${count("raw","match")}，不一致 ${count("raw","mismatch")}，无有效索引 ${count("raw","not_indexed")}。仅代表本次抽样。`);
+        lines.push(`已完成 ${ddVerification.pairs.length}/${ddVerification.total} 组，其中 ${ddVerification.pairs.filter(p=>p.metadata_accounts_for_delta).length} 组两项哈希均与索引相符且元数据段可解释大小差。`);
+        for (const p of ddVerification.pairs.slice(0,10)) {
+          const segments = Object.entries(p.segment_delta).map(([k,v])=>k+" "+(v>0?"+":"")+v).join("，");
+          lines.push(`#${p.verification_pair} 副本减保留项：${p.delta_bytes ?? "未知"} B · ${segments || "无可用段差"} · ${p.keep.error || p.candidate.error || (p.metadata_accounts_for_delta?"差值吻合":"需复核")}`);
+        }
       } else {
-        lines.push(`原图未抽检。当前可抽检 ${ddReport.verification_pairs} 组，每组读取推荐保留项与一个副本。`);
+        lines.push(`原图未抽检。当前最多可抽检 ${ddReport.batch_limit} 组，每组读取推荐保留项与一个副本。`);
       }
       for (const tier of ["T1","T0","T2","T3"]) {
         const b = a.tiers[tier];
@@ -2308,11 +2331,16 @@
       ddLogView = view;
       for (const name of ["Report","Samples","Events"]) $("ddShow"+name).setAttribute("aria-pressed", String(view === name));
       const bundle = ddBundle();
+      const scroll = $("ddLogText").scrollTop;
       $("ddLogText").value = view === "Report" ? ddMarkdown(bundle) :
         view === "Samples" ? JSON.stringify(bundle.samples,null,2) : ddEvents.join("\n");
-      $("ddLogText").scrollTop = 0;
+      $("ddLogText").scrollTop = ddVerifying ? scroll : 0;
       $("ddZip").disabled = !ddReport || ddVerifying;
-      $("ddVerify").disabled = !ddReport?.verification_pairs || ddVerifying;
+      $("ddVerify").disabled = !ddReport?.batch_limit || ddVerifying;
+      $("ddCheckCount").disabled = $("ddVerify").disabled;
+      $("ddPauseCheck").classList.toggle("hidden", ddVerification?.state !== "running");
+      $("ddResumeCheck").disabled = false;
+      $("ddResumeCheck").classList.toggle("hidden", ddVerification?.state !== "paused");
       $("ddLogDownload").disabled = ddVerifying;
     }
 
@@ -2323,6 +2351,7 @@
       const generation = ddGeneration;
       renderDdLog(ddReport || ddSnapshot ? "Report" : "Events");
       if (ddReport || !ddSnapshot) {
+        if (ddReport) return checkBatch("status");
         ddStatus(ddVerifying ? "正在抽样校验…" : ddReport ? "当前扫描的全库统计已生成。" : "扫描完成后可查看全库报告。");
         return;
       }
@@ -2332,8 +2361,11 @@
         const result = await response.json();
         if (generation !== ddGeneration || !authToken) return;
         ddReport = result;
+        $("ddCheckCount").max = result.batch_limit;
+        $("ddCheckCount").value = result.verification_pairs;
         ddStatus(`全库 ${result.summary.total_groups.toLocaleString()} 组 · 自动采样 ${result.analysis.samples.length} 组 · 无需手动逐组记录`);
         renderDdLog();
+        await checkBatch("status");
       } catch (err) {
         if (generation !== ddGeneration) return;
         ddLog("diagnostics_error",{status:err.status||0});
@@ -2341,41 +2373,52 @@
         renderDdLog("Events");
       }
     };
-    $("ddVerify").onclick = async () => {
-      if (!ddReport?.verification_pairs || ddVerifying) return;
-      if (!confirm(`协调服务将从 Immich 依次读取最多 ${ddReport.verification_pairs*2} 个原图，每项上限 16 MiB。只在内存中计算哈希，不修改索引或照片。继续？`)) return;
-      const generation = ddGeneration;
-      ddVerifying = true;
-      renderDdLog();
-      ddStatus("正在逐项校验原图，请稍候…");
+    async function checkBatch(action) {
+      if (!ddReport) return;
+      const count = $("ddCheckCount").valueAsNumber;
+      if (action === "start") {
+        if (!$("ddCheckCount").reportValidity() || !Number.isInteger(count)) return;
+        if (!confirm(`开始新的 ${count} 组抽检，将替换上一次任务断点。最多读取 ${count*2} 张原图，每项上限 16 MiB。每组保存脱敏结果，关闭页面后继续。不会修改照片或哈希索引。`)) return;
+      }
+      if (action === "resume" && !confirm("继续读取剩余原图并校验？")) return;
+      $("ddVerify").disabled = $("ddResumeCheck").disabled = true;
+      const version = ++checkVersion;
+      clearTimeout(checkTimer);
+      const url = "/api/v1/admin/dedup/verification";
       try {
-        const resp = await apiFetch("/api/v1/admin/dedup/verify-sample",{
-          method:"POST", headers:{"Content-Type":"application/json"},body:JSON.stringify({scan_id:ddDiagScan})
-        });
+        const resp = action==="status" ? await apiFetch(url+"?scan_id="+encodeURIComponent(ddDiagScan)) :
+          await apiFetch(url,{method:"POST",headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({scan_id:ddDiagScan,action,count:action==="start"?count:0})});
         const result = await resp.json();
-        if (generation !== ddGeneration) return;
-        ddVerification = result;
-        for (const pair of result.pairs) {
-          for (const role of ["keep","candidate"]) {
-            const check = pair[role];
-            if (check.error || check.raw === "mismatch" || check.payload !== "match") {
-              ddLog("verify_error", {pair:pair.verification_pair, role, error:check.error, raw:check.raw, payload:check.payload});
+        if (version !== checkVersion) return;
+        ddVerifying = result.state==="running" || !!result.running;
+        const seen = action==="start" ? 0 : ddVerification?.pairs.length || 0;
+        ddVerification = result.pairs ? result : null;
+        if (ddVerification) {
+          for (const pair of result.pairs.slice(seen)) {
+            for (const role of ["keep","candidate"]) {
+              const check = pair[role];
+              if (check.error || check.raw==="mismatch" || check.payload!=="match")
+                ddLog("verify_error",{pair:pair.verification_pair,role,error:check.error,raw:check.raw,payload:check.payload});
             }
           }
-        }
-        ddLog("verify",{pairs:result.pairs.length});
-        ddStatus("抽样完成，请检查报告中的不一致、不支持和读取失败数量。");
-      } catch (err) {
-        if (generation !== ddGeneration) return;
+          const state = {running:"后台校验中",paused:"已暂停或中断",complete:"校验完成"}[result.state];
+          ddStatus(`${state} · ${result.pairs.length}/${result.total} 组 · 每组保存断点，重启后需手动继续`);
+        } else if (result.state==="different") ddStatus("上次抽检目标与本次不同，未载入旧结果。");
+        else ddStatus(`自动采样 ${ddReport.analysis.samples.length} 组 · 可选 1–${ddReport.batch_limit} 组抽检（每组 2 项）`);
+        if (!ddReport.batch_limit) ddStatus("暂无可抽检的普通 T1 组。");
+        renderDdLog(action==="status"?ddLogView:"Report");
+        if (ddVerifying) checkTimer=setTimeout(()=>checkBatch("status"),1500);
+      } catch(err) {
+        if (version!==checkVersion) return;
         ddLog("verify_error",{status:err.status||0});
-        ddStatus(err.status===409 ? "请检查扫描是否过期，或稍后重试。" : "抽样请求失败，请查看本页事件。");
-      } finally {
-        if (generation === ddGeneration) {
-          ddVerifying = false;
-          renderDdLog("Report");
-        }
+        renderDdLog();
+        ddStatus("无法获取或启动校验，请检查快照有效期，重新打开诊断日志查询进度。");
       }
-    };
+    }
+    $("ddVerify").onclick = () => checkBatch("start");
+    $("ddPauseCheck").onclick = () => checkBatch("pause");
+    $("ddResumeCheck").onclick = () => checkBatch("resume");
     $("ddLogClose").onclick = () => $("ddLogDialog").close();
     $("ddLogClear").onclick = () => {
       ddEvents.length = 0;
@@ -2442,7 +2485,7 @@
       const zip = diagnosticZip({
         "report.md":ddMarkdown(bundle),
         "summary.json":{schema,version,snapshot:ddGeneration,summary,skipped:a.scan.skipped,ignored:a.scan.ignored},
-        "dedup-analysis.json":groups,
+        "dedup-analysis.json":{...groups,rewrite_candidates:a.rewrite_candidates},
         "hash-analysis.json":{index:a.hash,verification:ddVerification},
         "time-analysis.json":time,
         "samples.json":bundle.samples,
@@ -2490,7 +2533,9 @@
       const pending = [...ddSelected.values()].filter(g => g.tier !== "T0" && !ddReviewed.has(g.group_id)).length;
       $("ddSelCount").textContent = `已选 ${cnt} 组` + (pending ? ` · 待确认 ${pending} 组` : "");
       $("ddExecSelBtn").textContent = `移入回收站（${cnt} 组）`;
-      $("ddExecSelBtn").disabled = !ddSnapshot || !cnt || !!pending;
+      const largeConflict = cnt>1 && [...ddSelected.values()].some(g=>g.tier==="T1" && g.items.length>=10);
+      if (largeConflict) $("ddSelCount").textContent += " · 大组须单独提交";
+      $("ddExecSelBtn").disabled = !ddSnapshot || !cnt || !!pending || largeConflict;
       $("ddExecSelBtn").title = pending ? "请逐组点击“确认保留项”" : "";
       $("ddExecAllBtn").classList.toggle("hidden", ddTier !== "t0");
       $("ddExecAllBtn").disabled = !ddSnapshot || !!cnt || ddTier !== "t0" || !ddTotalMatched || !!ddProtected;
@@ -2651,7 +2696,7 @@
         tierBadge.textContent = g.protected ? "实况保护" : g.tier;
         const reasonSpan = document.createElement("span");
         reasonSpan.style.cssText = "font-size:13px;font-weight:700;";
-        reasonSpan.textContent = g.match_reason;
+        reasonSpan.textContent = g.match_reason + (g.tier==="T1" && g.items.length>=10 ? ` · 大组 ${g.items.length} 项，请单独复核` : "");
         left.appendChild(cb);
         left.appendChild(tierBadge);
         left.appendChild(reasonSpan);
@@ -2844,12 +2889,14 @@
       updateDdBatchBar();
       const group = $("ddGroupFilter").value;
       const splitT2 = ["immich_name", "library_name"].includes(group);
-      ddTier = splitT2 ? "t2" : group;
+      const splitT1 = ["large_t1","regular_t1"].includes(group);
+      ddTier = splitT1 ? "t1" : splitT2 ? "t2" : group;
       document.querySelectorAll("#panelDedup .tf-stat-card").forEach(c => {
         c.classList.toggle("active", c.dataset.tier === ddTier);
       });
       const filters = {tier:ddTier};
       if (splitT2) filters.rule = group;
+      if (splitT1) filters.group_size = group === "large_t1" ? "large" : "regular";
       for (const [key, id] of Object.entries({
         media_type:"ddMediaFilter", time:"ddTimeFilter", albums:"ddAlbumFilter", protection:"ddProtection"
       })) {
@@ -2893,7 +2940,7 @@
         ddTotalMatched = data.total_matched;
         ddItems = data.items || [];
         const s = data.summary;
-        const counts = {all:s.total_groups, t0:s.t0_groups, t1:s.t1_groups, t2:s.t2_groups, t3:s.t3_groups, ...s.rule_counts};
+        const counts = {large_t1:s.large_t1_groups, regular_t1:s.t1_groups-s.large_t1_groups, all:s.total_groups, t0:s.t0_groups, t1:s.t1_groups, t2:s.t2_groups, t3:s.t3_groups, ...s.rule_counts};
         for (const opt of $("ddGroupFilter").options) {
           opt.dataset.label ||= opt.textContent;
           opt.textContent = `${opt.dataset.label} (${(counts[opt.value] || 0).toLocaleString()})`;

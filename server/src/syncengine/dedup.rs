@@ -270,6 +270,11 @@ fn filter_dedup_groups<'a>(
             {
                 return false;
             }
+            if let Some(size) = &filters.group_size
+                && (g.items.len() >= 10) != matches!(size, crate::models::DedupSize::Large)
+            {
+                return false;
+            }
             if filters.rule.is_some_and(|rule| rule != g.rule) {
                 return false;
             }
@@ -322,6 +327,7 @@ fn summarize_dedup_groups(
     summary.total_groups = groups.len();
     for g in groups {
         *summary.rule_counts.entry(g.rule).or_default() += 1;
+        summary.large_t1_groups += usize::from(g.tier == "T1" && g.items.len() >= 10);
         summary.total_trash_candidates += g.trash_asset_ids.len();
         summary.reclaimable_bytes += g.reclaimable_bytes;
         match g.tier.as_str() {
@@ -890,6 +896,13 @@ impl SyncEngine {
             return Err(AppError::BadRequest("保留方案与所选分组不一致".into()));
         }
         let multiple = selected_groups.len() > 1;
+        if multiple
+            && selected_groups
+                .iter()
+                .any(|g| g.tier == "T1" && g.items.len() >= 10)
+        {
+            return Err(AppError::BadRequest("T1 大组请单独复核和提交".into()));
+        }
         for g in &mut selected_groups {
             let Some(id) = req
                 .reviewed_keeps

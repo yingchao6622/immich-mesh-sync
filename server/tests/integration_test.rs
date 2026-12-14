@@ -3844,3 +3844,163 @@ async fn diagnostics_cover_full_snapshot_redact_values_and_verify_only_on_reques
     );
     assert_eq!(downloads.load(Ordering::Relaxed), 2);
 }
+
+#[tokio::test]
+async fn verify_batch_resume_and_isolate_large_t1() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let mock = Router::new()
+        .route("/api/albums", get(|| async { Json(json!([])) }))
+        .route("/api/duplicates", get(|| async { Json(json!([])) }))
+        .route(
+            "/api/assets/{id}/original",
+            get(move || {
+                let c = counter.clone();
+                async move {
+                    c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    StatusCode::NOT_FOUND
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(url.clone(), &tmp);
+    for i in 0..4 {
+        for j in 0..if i == 3 { 10 } else { 2 } {
+            let id = format!("hidden-{i}-{j}");
+            engine
+                .store
+                .upsert_asset(&AssetRecord {
+                    immich_asset_id: id.clone(),
+                    raw_sha1: format!("{:040x}", 100 + i * 10 + j),
+                    media_type: MediaType::Image,
+                    mime_type: "image/jpeg".into(),
+                    original_filename: format!("hidden-{i}.jpg"),
+                    file_size: 10000 + 435 * j,
+                    canonical_taken_at: 1700000000,
+                    tz_offset_seconds: Some(0),
+                    exif_status: ExifStatus::Ok,
+                    global_status: GlobalStatus::Active,
+                    live_photo_video_id: None,
+                    album_name: None,
+                    updated_at: 1700000000,
+                })
+                .unwrap();
+            engine
+                .store
+                .upsert_hash_alias(
+                    &format!("{i:040x}"),
+                    &id,
+                    coordinator::models::HashAliasKind::ImagePayload,
+                    1700000000,
+                )
+                .unwrap();
+        }
+    }
+    let scan = "/api/v1/admin/dedup/scan?tier=t1&group_size=large";
+    let (_, data) = send_json(&app, "GET", scan, json!({})).await;
+    assert_eq!(data["total_matched"], 1, "{data}");
+    let id = data["scan_id"].as_str().unwrap();
+    let (_, report) = send_json(
+        &app,
+        "GET",
+        &format!("/api/v1/admin/dedup/diagnostics?scan_id={id}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(report["analysis"]["rewrite_candidates"][0]["groups"], 3);
+    assert_eq!(
+        report["analysis"]["tiers"]["T1"]["fine_spread"]["exact_435"],
+        3
+    );
+    assert_eq!(report["batch_limit"], 3);
+    let route = "/api/v1/admin/dedup/verification";
+    let start = |n| json!({"action":"start","scan_id":id,"count":n});
+    assert!(
+        send_json(&app, "POST", route, start(4))
+            .await
+            .0
+            .is_client_error()
+    );
+    assert_eq!(
+        send_json(&app, "POST", route, start(3)).await.0,
+        StatusCode::OK
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while calls.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        send_json(&app, "POST", route, json!({"action":"pause","scan_id":id}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    async fn wait(app: &Router, id: &str) -> Value {
+        for _ in 0..100 {
+            let (_, value) = send_json(
+                app,
+                "GET",
+                &format!("/api/v1/admin/dedup/verification?scan_id={id}"),
+                json!({}),
+            )
+            .await;
+            if value["state"] != "running" {
+                return value;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("verification timeout")
+    }
+    let paused = wait(&app, id).await;
+    assert_eq!(paused["state"], "paused");
+    assert_eq!(paused["pairs"].as_array().unwrap().len(), 1);
+    drop(app);
+    drop(engine);
+    let (app, engine) = build_test_app(url, &tmp);
+    let (_, new) = send_json(&app, "GET", scan, json!({})).await;
+    assert_eq!(
+        send_json(&app, "POST", route, json!({"action":"resume","scan_id":id}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let id = new["scan_id"].as_str().unwrap();
+    assert_eq!(
+        send_json(&app, "POST", route, json!({"action":"resume","scan_id":id}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let done = wait(&app, id).await;
+    assert_eq!(done["state"], "complete");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 6);
+    assert!(
+        !engine
+            .store
+            .get_meta("dedup_verify_v1")
+            .unwrap()
+            .unwrap()
+            .contains("hidden")
+    );
+    let mut changed = engine.store.get_asset("hidden-0-0").unwrap().unwrap();
+    changed.raw_sha1 = "f".repeat(40);
+    engine.store.upsert_asset(&changed).unwrap();
+    let (_, fresh) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/dedup/scan?refresh=true",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        wait(&app, fresh["scan_id"].as_str().unwrap()).await["state"],
+        "different"
+    );
+}

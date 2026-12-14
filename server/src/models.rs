@@ -810,6 +810,13 @@ pub enum DedupProtection {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DedupSize {
+    Large,
+    Regular,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct DedupFilters {
     pub tier: Option<String>,
     pub media_type: Option<String>,
@@ -818,6 +825,7 @@ pub struct DedupFilters {
     pub time: Option<DedupTime>,
     pub albums: Option<DedupAlbumFilter>,
     pub protection: Option<DedupProtection>,
+    pub group_size: Option<DedupSize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -843,6 +851,7 @@ pub struct DedupScanSummary {
     pub scan_ms: u64,
     pub t0_groups: usize,
     pub t1_groups: usize,
+    pub large_t1_groups: usize,
     pub t2_groups: usize,
     pub t3_groups: usize,
     pub default_tz_offset_seconds: i32,

@@ -1,5 +1,7 @@
 //! Snapshot diagnostics use fixed categories. Neither database rows nor asset IDs are exportable.
+use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -46,6 +48,7 @@ struct Breakdown {
     max_members: usize,
     copies: Counts,
     byte_spread: Counts,
+    fine_spread: Counts,
     time_span: Counts,
     effective_tz: Counts,
     raw_hash: Counts,
@@ -176,6 +179,25 @@ impl Breakdown {
                     .any(|a| !kept.albums.iter().any(|b| b.id == a.id));
         }
         count(
+            &mut self.fine_spread,
+            if min <= 0 {
+                "unknown"
+            } else {
+                match max - min {
+                    0 => "same",
+                    435 => "exact_435",
+                    1..=511 => "other_1_511",
+                    512..=1023 => "512_1023",
+                    1024..=2047 => "1024_2047",
+                    2048..=2849 => "2048_2849",
+                    2850..=3100 => "2850_3100",
+                    3101..=4095 => "3101_4095",
+                    4096..=16383 => "4096_16383",
+                    _ => "16384_plus",
+                }
+            },
+        );
+        count(
             &mut self.byte_spread,
             if min <= 0 {
                 "unknown"
@@ -229,6 +251,7 @@ struct HashStats {
 
 #[derive(Debug, Clone)]
 struct Target {
+    group: String,
     id: String,
     raw: String,
     payload: String,
@@ -240,6 +263,7 @@ pub(super) struct Diagnostics {
     hash: HashStats,
     tiers: BTreeMap<&'static str, Breakdown>,
     samples: Vec<Value>,
+    rewrite_candidates: Vec<Value>,
     memory_kib: BTreeMap<&'static str, u64>,
     #[serde(skip)]
     targets: Vec<[Target; 2]>,
@@ -323,6 +347,7 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
         .collect();
     let mut pools = BTreeMap::<_, Vec<_>>::new();
     let mut pairs = Vec::new();
+    let mut patterns = BTreeMap::new();
     for g in groups {
         let (tier, rule) = match g.rule {
             DedupRule::Original => ("T0", "original"),
@@ -353,7 +378,32 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
                 nominate(pools.entry(label).or_default(), g);
             }
         }
+        // Repeated exact deltas are a lead for inspection, never a deletion signal.
+        if tier == "T1" && g.items.len() == 2 && !g.protected {
+            let other = &g.items[1];
+            let delta = kept.file_size.abs_diff(other.file_size);
+            if kept.original_filename == other.original_filename
+                && !kept.original_filename.is_empty()
+                && kept.file_size.min(other.file_size) > 0
+                && delta > 0
+                && raw_state(g, db) == "differ"
+                && g.items.iter().all(|m| {
+                    db.get(&m.immich_asset_id).is_some_and(|r| {
+                        r.payload_keys == 1 && r.payload_sha1.as_deref().is_some_and(valid_hash)
+                    })
+                })
+            {
+                let row = patterns
+                    .entry((format_kind(&kept.original_filename), delta))
+                    .or_insert((0usize, 0usize, 0usize));
+                row.0 += 1;
+                row.1 += usize::from(time_bin(g) == "shift_8h");
+                row.2 += usize::from(other.file_size > kept.file_size);
+            }
+        }
         if tier == "T1"
+            && g.items.len() < 10
+            && !g.protected
             && g.media_type == MediaType::Image
             && g.items.iter().take(2).all(|m| {
                 db.get(&m.immich_asset_id)
@@ -362,10 +412,17 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
                     && (1..=MAX_BYTES as i64).contains(&m.file_size)
             })
         {
-            nominate(&mut pairs, g);
+            pairs.push(g);
         }
     }
-    pools.insert("verification", pairs.clone());
+    let mut repeated: Vec<_> = patterns.into_iter().filter(|(_, v)| v.0 >= 3).collect();
+    repeated.sort_by_key(|(_, v)| std::cmp::Reverse(v.0));
+    let rewrite_candidates=repeated.into_iter().take(12).map(|((format,delta),(groups,shift,larger))|
+        json!({"format":format,"delta_bytes":delta,"groups":groups,"shift_8h":shift,"candidate_larger":larger})
+    ).collect();
+    pairs.sort_unstable_by_key(|g| &g.group_id);
+    pairs.truncate(100);
+    pools.insert("verification", pairs.iter().take(3).copied().collect());
     let mut chosen = BTreeMap::<_, (_, Vec<_>)>::new();
     for (reason, pool) in pools {
         for g in pool {
@@ -380,7 +437,11 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
         .values()
         .map(|(g, why)| {
             let mut value = sample(g, db, why);
-            if let Some(index) = pairs.iter().position(|pair| pair.group_id == g.group_id) {
+            if let Some(index) = pairs
+                .iter()
+                .take(3)
+                .position(|pair| pair.group_id == g.group_id)
+            {
                 value["verification_pair"] = json!(index + 1);
             }
             value
@@ -392,6 +453,7 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
             std::array::from_fn(|i| {
                 let row = &db[&g.items[i].immich_asset_id];
                 Target {
+                    group: g.group_id.clone(),
                     id: row.immich_asset_id.clone(),
                     raw: row.raw_sha1.clone(),
                     payload: row.payload_sha1.clone().unwrap(),
@@ -406,6 +468,7 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
         tiers,
         samples,
         targets,
+        rewrite_candidates,
         memory_kib: memory(),
     }
 }
@@ -436,7 +499,8 @@ impl SyncEngine {
             "version":env!("CARGO_PKG_VERSION"),
             "summary":summary,
             "analysis":cache.diagnostics,
-            "verification_pairs":cache.diagnostics.targets.len(),
+            "verification_pairs":cache.diagnostics.targets.len().min(3),
+            "batch_limit":cache.diagnostics.targets.len(),
         }))
     }
 
@@ -445,17 +509,19 @@ impl SyncEngine {
             let permit = self.media_slot().await?;
             let resp = self.immich.download_original(&target.id).await?;
             let bytes = crate::immich::bounded_body(resp, MAX_BYTES).await?;
-            let (raw, payload) = tokio::task::spawn_blocking(move || {
-                use sha1::{Digest, Sha1};
+            let size = bytes.len();
+            let (raw, payload, segments) = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                (
-                    hex::encode(Sha1::digest(&bytes)),
-                    crate::exifnorm::compute_image_payload_sha1(&bytes),
-                )
+                let mut segments = Counts::new();
+                let payload = crate::exifnorm::inspect_payload(&bytes, |label, len| {
+                    *segments.entry(label).or_default() += len
+                });
+                (hex::encode(Sha1::digest(&bytes)), payload, segments)
             })
             .await
             .map_err(|_| AppError::Internal("校验任务中断".into()))?;
             Ok::<_, AppError>(json!({
+                "bytes":size, "segments":segments,
                 "raw": if !valid_hash(&target.raw) {"not_indexed"} else if raw.eq_ignore_ascii_case(&target.raw) {"match"} else {"mismatch"},
                 "payload": match payload {
                     None => "unsupported",
@@ -480,15 +546,216 @@ impl SyncEngine {
             .try_lock()
             .map_err(|_| AppError::Conflict("已有抽样校验运行中".into()))?;
         // Copy only the six internal targets. Never accept caller-supplied asset IDs.
-        let pairs = self.diagnostic_cache(scan)?.diagnostics.targets.clone();
+        let pairs = self
+            .diagnostic_cache(scan)?
+            .diagnostics
+            .targets
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>();
         let mut results = vec![];
         for (index, [keep, other]) in pairs.into_iter().enumerate() {
             self.diagnostic_cache(scan)?;
             let first = self.verify_one(&keep).await;
             let second = self.verify_one(&other).await;
-            results.push(json!({"verification_pair":index+1,"keep":first,"candidate":second}));
+            results.push(compare_pair(index, first, second));
         }
         self.diagnostic_cache(scan)?;
         Ok(json!({"pairs":results,"max_bytes_per_file":MAX_BYTES}))
+    }
+}
+
+fn compare_pair(index: usize, keep: Value, candidate: Value) -> Value {
+    let mut delta = BTreeMap::new();
+    let mut size_delta = None;
+    let mut explained = false;
+    if let (Some(a), Some(b)) = (keep["bytes"].as_i64(), candidate["bytes"].as_i64()) {
+        size_delta = Some(b - a);
+        for (member, sign) in [(&keep, -1), (&candidate, 1)] {
+            if let Some(segments) = member["segments"].as_object() {
+                for (kind, n) in segments {
+                    *delta.entry(kind.clone()).or_insert(0i64) +=
+                        sign * n.as_i64().unwrap_or_default();
+                }
+            }
+        }
+        delta.retain(|_, n| *n != 0);
+        explained = b != a
+            && delta.values().sum::<i64>() == b - a
+            && [&keep, &candidate]
+                .iter()
+                .all(|x| x["raw"] == "match" && x["payload"] == "match");
+    }
+    json!({"verification_pair":index+1,"keep":keep,"candidate":candidate,"delta_bytes":size_delta,
+        "segment_delta":delta,"metadata_accounts_for_delta":explained})
+}
+
+// A single bounded checkpoint. Only a fingerprint of the ordered target set is persisted.
+// A fresh server must reconstruct and match the targets before reading any more originals.
+const CHECKPOINT: &str = "dedup_verify_v1";
+#[derive(serde::Deserialize, Serialize)]
+struct Checkpoint {
+    #[serde(default)]
+    started_at: i64,
+    key: String,
+    total: usize,
+    pairs: Vec<Value>,
+}
+
+fn fingerprint(pairs: &[[Target; 2]]) -> String {
+    let mut hash = Sha1::new();
+    for t in pairs.iter().flatten() {
+        for s in [&t.group, &t.id, &t.raw, &t.payload] {
+            hash.update((s.len() as u64).to_le_bytes());
+            hash.update(s.as_bytes());
+        }
+    }
+    hex::encode(hash.finalize())
+}
+
+impl SyncEngine {
+    fn read_checkpoint(&self) -> AppResult<Option<Checkpoint>> {
+        self.store
+            .get_meta(CHECKPOINT)?
+            .map(|s| {
+                serde_json::from_str(&s).map_err(|_| AppError::Internal("抽检断点损坏".into()))
+            })
+            .transpose()
+    }
+    fn save_checkpoint(&self, job: &Checkpoint) -> AppResult<()> {
+        self.store.set_meta(
+            CHECKPOINT,
+            &serde_json::to_string(job).map_err(|e| AppError::Internal(e.to_string()))?,
+        )
+    }
+    pub(crate) fn verification_status(&self, scan: &str) -> AppResult<Value> {
+        let running = self.diagnostic_lock.try_lock().is_err();
+        let Some(job) = self.read_checkpoint()? else {
+            return Ok(json!({"state":"idle"}));
+        };
+        let cache = self.dedup_cache.read().ok().and_then(|c| c.clone());
+        let matches = cache.is_some_and(|c| {
+            c.id == scan
+                && c.diagnostics
+                    .targets
+                    .get(..job.total)
+                    .is_some_and(|p| fingerprint(p) == job.key)
+        });
+        if !matches {
+            return Ok(json!({"state":"different","running":running}));
+        }
+        let state = if job.pairs.len() == job.total {
+            "complete"
+        } else if running {
+            "running"
+        } else {
+            "paused"
+        };
+        Ok(json!({"state":state,"started_at":job.started_at,"total":job.total,"pairs":job.pairs}))
+    }
+
+    pub(crate) fn control_verification(
+        self: &Arc<Self>,
+        scan: &str,
+        action: &str,
+        count: usize,
+    ) -> AppResult<Value> {
+        if action == "pause" {
+            if self.verification_status(scan)?["state"] != "running" {
+                return Err(AppError::Conflict("当前快照没有正在运行的抽检".into()));
+            }
+            self.diagnostic_pause.store(true, Ordering::Release);
+            return self.verification_status(scan);
+        }
+        let guard = self
+            .diagnostic_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| AppError::Conflict("抽检运行中".into()))?;
+        let cache = self.diagnostic_cache(scan)?;
+        let mut job = match action {
+            "start" if (1..=cache.diagnostics.targets.len()).contains(&count) => Checkpoint {
+                started_at: Utc::now().timestamp(),
+                key: fingerprint(&cache.diagnostics.targets[..count]),
+                total: count,
+                pairs: vec![],
+            },
+            "resume" => self
+                .read_checkpoint()?
+                .ok_or_else(|| AppError::Conflict("没有抽检断点".into()))?,
+            _ => return Err(AppError::BadRequest("抽检数量或操作无效".into())),
+        };
+        let targets = cache
+            .diagnostics
+            .targets
+            .get(..job.total)
+            .filter(|p| fingerprint(p) == job.key && job.pairs.len() < job.total)
+            .ok_or_else(|| AppError::Conflict("任务已完成或抽检目标已改变，请重新开始".into()))?
+            .to_vec();
+        self.save_checkpoint(&job)?;
+        self.diagnostic_pause.store(false, Ordering::Release);
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            for (i, [keep, other]) in targets.iter().enumerate().skip(job.pairs.len()) {
+                if engine.diagnostic_pause.load(Ordering::Acquire) {
+                    break;
+                }
+                let a = engine.verify_one(keep).await;
+                let b = engine.verify_one(other).await;
+                job.pairs.push(compare_pair(i, a, b));
+                if engine.save_checkpoint(&job).is_err() {
+                    tracing::error!("dedup verification checkpoint write failed");
+                    break;
+                }
+                if (i + 1) % 5 == 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        });
+        self.verification_status(scan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn inspect(bytes: &[u8]) -> (String, Counts) {
+        let mut segments = Counts::new();
+        let digest = crate::exifnorm::inspect_payload(bytes, |kind, n| {
+            *segments.entry(kind).or_default() += n
+        })
+        .unwrap();
+        (digest, segments)
+    }
+    #[test]
+    fn excluded_jpeg_segments_account_for_exact_wire_delta() {
+        let plain = b"\xff\xd8\xff\xda\x00\x02a\xff\xd9";
+        let tagged = b"\xff\xd8\xff\xe1\x00\x08Exif\0\0\xff\xfe\x00\x03z\xff\xda\x00\x02a\xff\xd9";
+        let (hash, parts) = inspect(tagged);
+        assert_eq!(hash, inspect(plain).0);
+        assert_eq!(parts["jpeg_exif"], 10);
+        assert_eq!(parts["jpeg_comment"], 5);
+        let a = json!({"bytes":plain.len(),"raw":"match","payload":"match","segments":{}});
+        let mut b = json!({"bytes":tagged.len(),"raw":"match","payload":"match","segments":parts});
+        assert_eq!(
+            compare_pair(0, a.clone(), b.clone())["metadata_accounts_for_delta"],
+            true
+        );
+        b["payload"] = json!("mismatch");
+        assert_eq!(compare_pair(0, a, b)["metadata_accounts_for_delta"], false);
+    }
+    #[test]
+    fn png_text_is_counted_but_not_exported() {
+        let mut p = b"\x89PNG\r\n\x1a\n\0\0\0\0IHDR\0\0\0\0".to_vec();
+        let end = b"\0\0\0\0IEND\0\0\0\0";
+        let plain = [p.as_slice(), end].concat();
+        p.extend_from_slice(b"\0\0\0\x06tEXtsecret\0\0\0\0");
+        p.extend_from_slice(end);
+        let (hash, parts) = inspect(&p);
+        assert_eq!(hash, inspect(&plain).0);
+        assert_eq!(parts, Counts::from([("png_text", 18)]));
+        assert!(crate::exifnorm::compute_image_payload_sha1(&p[..30]).is_none());
     }
 }
