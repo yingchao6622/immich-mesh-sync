@@ -675,14 +675,18 @@
         </div>
         <details style="margin:10px 0">
           <summary style="cursor:pointer">T1 原图复核 · <span id="auditSummary">等待扫描</span></summary>
-          <p class="muted">全库按组续检，每组读取所有原图，单项上限 32 MiB。逐组保存结果，失败隔离，实况跳过。复核不修改 Immich，期间会暂停其他维护操作并清空已选。</p>
+          <p class="muted">逐组保存结果，单项上限 32 MiB。连续复核可关闭网页，容器重启后请重新选择范围并继续。读取原图可能产生大量流量，不会修改 Immich。</p>
           <div class="actions-row">
+            <label>范围 <select class="select" id="auditScope"><option value="all">全库 T1</option><option value="filtered">当前筛选的 T1（跨页）</option></select></label>
+            <label><input type="checkbox" id="auditContinuous"> 连续复核到结束</label>
+            <label>组间间隔 <select id="auditDelay" class="select"><option value="0">不限速</option><option value="500">0.5 秒</option><option value="2000">2 秒</option><option value="5000">5 秒</option></select></label>
             <label>每批 <input id="auditSize" type="number" class="tf-mini-input" min="1" max="500" value="20" style="width:72px"> 组</label>
             <button id="auditStart" class="btn sm primary">开始 / 继续待检</button>
             <button id="auditRetry" class="btn sm">重试隔离组</button>
             <button id="auditPause" class="btn sm" disabled>组间暂停</button>
           </div>
         </details>
+        <progress id="auditMeter" hidden style="width:100%;accent-color:var(--primary)"></progress>
         <div id="auditProgress" class="muted" role="status"></div>
         <dialog id="ddPreviewDialog" aria-labelledby="ddPreviewTitle">
           <div class="section-head"><h2 id="ddPreviewTitle">只读预演</h2>
@@ -763,6 +767,7 @@
             <option value="failed">原图复核失败</option><option value="id">仅凭 ID 排序</option>
             <option value="anomaly">全组时间异常</option><option value="rewrite">含 2858 B XMP</option>
             <option value="trusted">含高可信时间</option><option value="conflict">含时间冲突</option>
+            <option value="xmp_diff">XMP 差异</option><option value="shift_8h">时间相差约 8 小时</option>
             <option value="uncertain">含不确定时间</option>
           </select>
           <select id="ddProtection" class="select" aria-label="保护状态">
@@ -1574,7 +1579,7 @@
         loadTimeFixScan(true);
       } else if (tabName === "dedup" && !ddLoadedOnce) {
         pollDedupJob();
-        loadDedupScan(false, true);
+        watchAudit().then(()=>{if(authToken && !auditWatching) loadDedupScan(false,true);});
       }
     }
     document.querySelectorAll(".nav-tab").forEach((btn) => {
@@ -2317,12 +2322,17 @@
     async function watchAudit(action="status") {
       clearTimeout(auditTimer);
       const count=Number($("auditSize").value);
-      if (["start","retry"].includes(action) && (!ddSnapshot || !$("auditSize").reportValidity() || !count ||
-          !confirm(`将按全库顺序读取最多 ${count} 组的所有原图并清空已选，无需修改图库。继续？`))) return;
+      const continuous=$("auditContinuous").checked, filtered=$("auditScope").value==="filtered";
+      const {scan_id,...filters}=ddSnapshot||{};
+      if (["start","retry"].includes(action)) {
+        if(!scan_id) return showToast("请先完成扫描",true);
+        if(!$("auditSize").reportValidity() || !count) return;
+        if(!confirm(`将在${filtered?"当前筛选（跨页）":"全库"}${action==="retry"?"重试隔离":"复核待检"} T1，${continuous?"连续读取到结束":"最多 "+count+" 组"}。将清空已选，可能产生大量流量。只读原图，继续？`)) return;
+      }
       try {
         const resp=await apiFetch("/api/v1/admin/dedup/audit",action==="status"?{}:{
           method:"POST",headers:{"Content-Type":"application/json"},
-          body:JSON.stringify({action,count:action==="pause"?0:count,scan_id:ddSnapshot?.scan_id||""})});
+          body:JSON.stringify({action,count:action==="pause"?0:count,scan_id:scan_id||"",filters:filtered?filters:null,continuous,delay_ms:Number($("auditDelay").value)})});
         const result=await resp.json();
         if (!authToken) return;
         if (action==="start" || action==="retry") {
@@ -2332,9 +2342,17 @@
           $("ddScope").textContent="原图复核结束后自动刷新分组";
           ddLog("audit_start",{count:result.total});
         }
+        const meter=$("auditMeter");
+        meter.hidden=!result.total;
+        meter.max=result.total||1;meter.value=result.done;
+        const speed=result.elapsed>0?result.done/result.elapsed:0;
+        const eta=speed>0?Math.ceil((result.total-result.done)/speed/60):0;
         $("auditPause").disabled=!result.running;
         $("auditStart").disabled=$("auditRetry").disabled=result.running;
         $("auditProgress").textContent=result.total ? `原图复核${result.running?"进行中":result.done===result.total?"已完成":"已暂停或中断"} · ${result.done}/${result.total} 组 · 失败 ${result.blocked} 组` : "";
+        if(result.total) $("auditProgress").textContent+=` · 已读取 ${fmtBytes(result.downloaded)} · 重试 ${result.retries} 次`+
+          (result.running && eta ? ` · ${speed.toFixed(2)} 组/秒 · 预计剩余 ${eta} 分钟`:"");
+        if(result.stalled) $("auditProgress").textContent+=" · 连续 3 组读取失败，已暂停。请检查 Immich 连接后继续，并重试隔离组。";
         if(result.running) {
           auditWatching=true;
           auditTimer=setTimeout(()=>watchAudit(),1600);
@@ -2444,7 +2462,7 @@
       const {hash:h, scan:{skipped:k, ms:t}} = a;
       const rate = (n, total) => total ? (100*n/total).toFixed(2) + "%" : "—";
       const lines = [
-        "# Immich Mesh Sync · 去重诊断 v4",
+        "# Immich Mesh Sync · 去重诊断 v5",
         `服务端 ${ddReport.version} · 本页快照 ${ddGeneration} · ${new Date(s.scanned_at*1000).toISOString()}`,
         `索引 ${s.indexed_assets} 项 · 候选 ${s.total_groups} 组 · 已忽略 ${a.scan.ignored} 组`,
         `T0 ${s.t0_groups} · T1 ${s.t1_groups}（${rate(s.t1_groups,s.total_groups)}） · T2 ${s.t2_groups} · T3 ${s.t3_groups}`,
@@ -2463,6 +2481,10 @@
       const countsText = obj=>Object.entries(obj).map(([k,n])=>auditLabel(k)+" "+n).join("，");
       lines.push("", "## 处理风险", "分级统计 · "+countsText(s.grades), "T1 原图复核 · "+countsText(s.audits),
         "X 级禁止清理。B 级仍需逐组核对。XMP 大小仅作线索。");
+      lines.push("复核差异（组，可重叠） · "+(countsText(a.differences)||"暂无"),
+        "XMP 字段（文件，可重叠） · "+(countsText(a.xmp_categories)||"暂无"),
+        "全库相差约 8 小时 · "+(a.time_offsets.shift_8h||0)+" 组",
+        "服务端近期任务事件 · "+ddReport.timeline.length+" 条");
       const t1=a.tiers.T1;
       lines.push(`复核成员中含 2858 B XMP ${t1.xmp_2858} 项。带明确时区且三方时间吻合 ${t1.original_time.trusted||0} 项，冲突 ${t1.original_time.conflict||0} 项，证据不足 ${t1.original_time.uncertain||0} 项。`);
       if(s.reused_sources) lines.push("本次重建复用了 120 秒内的 Immich 相册与重复组，耗时不代表冷启动。");
@@ -2699,7 +2721,7 @@
           }
         }else json=dec.decode(bytes);
         const old=JSON.parse(json);
-        if(!/^mesh-dedup-v[234]$/.test(old.schema)||!old.summary||ddReport!==report) throw Error();
+        if(!/^mesh-dedup-v[2345]$/.test(old.schema)||!old.summary||ddReport!==report) throw Error();
         ddComparison=Object.entries({indexed_assets:"索引",total_groups:"分组",t1_groups:"T1",conflict_groups:"冲突",scan_ms:"扫描毫秒"})
           .filter(([k])=>Number.isSafeInteger(old.summary[k])).map(([k,label])=>{
             const d=report.summary[k]-old.summary[k];return `${label} ${old.summary[k]} → ${report.summary[k]} (${d>0?"+":""}${d})`;
@@ -2727,6 +2749,11 @@
           time_fixes:bundle.events.filter(e=>e.event.startsWith("time_"))},
         "samples.json":bundle.samples,
         "performance.json":{ms:a.scan.ms,memory_kib:a.memory_kib,requests:bundle.current},
+        "timeline.json":ddReport.timeline,
+        "environment.json":ddReport.environment,
+        "metadata-diff.json":{group_counts:a.differences,time_span:a.time_offsets},
+        "xmp-analysis.json":{member_counts:a.xmp_categories},
+        "failure-analysis.json":{audits:summary.audits,last_cleanup:ddReport.last_job?.failure_groups||{}},
         "events.log":ddEvents.join("\n"),
         "errors.log":bundle.errors.map(e=>JSON.stringify(e)).join("\n")
       });
@@ -2852,14 +2879,25 @@
       const grid = document.createElement("div");
       grid.style.cssText = "display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;";
       dialog.append(close, " 预览缩放 ", zoom, grid);
-      const urls = [];
+      const urls = [], frames=[];
       for (const item of [keep, other]) {
         const pane = document.createElement("div");
         const title = document.createElement("p");
         title.style.overflowWrap = "anywhere";
         title.textContent = (item.keep ? "保留 · " : "候选 · ") + item.original_filename;
         const frame = document.createElement("div");
-        frame.style.cssText = "overflow:auto;max-height:66vh;";
+        frame.style.cssText = "overflow:auto;max-height:66vh;overscroll-behavior:contain;";
+        frames.push(frame);
+        frame.onscroll=()=>{
+          const peer=frames.find(x=>x!==frame);
+          if(!peer)return;
+          for(const [pos,size,client] of [["scrollTop","scrollHeight","clientHeight"],["scrollLeft","scrollWidth","clientWidth"]]){
+            const extent=frame[size]-frame[client];
+            if(extent<=0) continue;
+            const next=frame[pos]/extent*(peer[size]-peer[client]);
+            if(Math.abs(peer[pos]-next)>1)peer[pos]=next;
+          }
+        };
         frame.textContent = "加载中…";
         pane.append(title, frame);
         grid.append(pane);
@@ -3075,7 +3113,11 @@
           detail.className = "muted mono";
           detail.style.cssText = "font-size:11px;margin-top:4px;";
           const resStr = m.width > 0 && m.height > 0 ? ` · ${m.width}×${m.height}` : "";
-          detail.textContent = `${fmtBytes(m.file_size)}${resStr} · ${fmtTimeWithTz(m.taken_at, m.tz_offset_seconds)}`;
+          const keep=g.items.find(x=>x.keep);
+          const delta=m.taken_at-keep.taken_at;
+          const shift=delta && m.taken_at>0 && keep.taken_at>0 ? " · 较保留项 "+(delta>0?"+":"")+(delta%3600===0?delta/3600+" 小时":delta+" 秒"):"";
+          detail.textContent = `${fmtBytes(m.file_size)}${resStr} · ${fmtTimeWithTz(m.taken_at, m.tz_offset_seconds)}${shift}`;
+          if(shift)detail.style.color="var(--warn)";
 
           const tags = document.createElement("div");
           tags.className = "tf-tags";
@@ -3091,6 +3133,7 @@
             const base=g.items.some(other=>other.evidence?.xmp_bytes===2858) && !e.xmp_bytes;
             label.textContent=`原图时间 ${show(e.original_time)} · 文件名 ${show(e.filename_time)} · ${e.offset==null?"时区推定":"EXIF 明确时区"} · ${{trusted:"时间可信",conflict:"时间冲突",uncertain:"时间待核"}[e.confidence]} · 相机字段 ${e.camera_fields}/7 · XMP ${e.xmp_bytes} B`+
               (e.xmp_bytes===2858?" · 疑似改写":base?" · 疑似未改写":"");
+            if(e.xmp_categories?.length) label.textContent+=" · XMP "+e.xmp_categories.join("、");
             tags.append(label);
           }
           if (m.albums && m.albums.length > 0) {
@@ -3371,6 +3414,25 @@
       renderDedupList();
     };
 
+    async function exportTask(task,button) {
+      if(!confirm("清单含资产和相册 ID，仅供私下核对，不要公开分享。继续？")) return;
+      button.disabled=true;
+      try {
+        const records=[];
+        let before="";
+        do {
+          const page=await (await apiFetch("/api/v1/admin/dedup/history?task="+task+(before?"&before="+before:""))).json();
+          if(!authToken) return;
+          if(page.some(r=>r.task_id!==task || r.state==="running")) throw Error("任务仍在运行或记录已变化，请稍后重试");
+          records.push(...page);
+          if(page.length<50) break;
+          before=page.at(-1).id;
+        } while(before);
+        downloadJson("private-recovery-"+task+".json",{task,exported_at:new Date().toISOString(),records});
+      } catch(e){showToast(e.message,true);}
+      finally {button.disabled=false;}
+    }
+
     async function loadDedupHistory(before = "") {
       const box = $("ddHistoryList");
       try {
@@ -3379,22 +3441,50 @@
         if (!authToken) return;
         box.replaceChildren();
         const note = document.createElement("p");
-        note.textContent = rows.length ? "恢复时请先核对计划 ID 和实际移入数量，在 Immich 回收站还原并重新对账。相册迁移不会自动回退。" : "暂无记录";
+        note.textContent = rows.length ? "已应答代表 Immich 接受请求。结果未知或旧版记录请逐项核对回收站，恢复后重新对账。相册迁移不会自动回退。" : "暂无记录";
         box.append(note);
+        const tasks=new Set();
         for (const r of rows) {
+          if(r.task_id && !tasks.has(r.task_id)){
+            tasks.add(r.task_id);
+            const btn=document.createElement("button");
+            btn.className="btn sm";
+            btn.textContent="导出任务 #"+r.task_id+" 全部恢复记录";
+            btn.onclick=()=>exportTask(r.task_id,btn);
+            box.append(btn);
+          }
           const line = document.createElement("p");
           line.className = "muted mono";
           line.style.overflowWrap = "anywhere";
           const state = {running:"执行中",completed:"已完成",needs_review:"需复核"}[r.state];
-          line.textContent = [fmtTime(r.created_at), state, "保留 " + r.keep_id, "已确认移入 " + r.trashed_count + " 项", "计划 " + (r.planned_ids || []).join(", ")].join(" · ");
+          line.textContent = [fmtTime(r.created_at), state, "保留 " + r.keep_id, r.task_id?"已应答 "+(r.acknowledged_ids||[]).length+" 项 · 未发出 "+(r.unsent_ids||[]).length+" 项":"旧版记录 "+r.trashed_count+" 项", "待核对 "+r.unknown_ids.length+" 项", "计划 " + (r.planned_ids || []).join(", ")].join(" · ");
+          if (r.state!=="running" && r.planned_ids.length) {
+            const verify=document.createElement("button");
+            verify.className="btn sm";
+            verify.textContent="核对当前回收站";
+            verify.onclick=async()=>{
+              verify.disabled=true;
+              try {
+                const checked=[];
+                for(let offset=0;offset<r.planned_ids.length;offset+=20){
+                  const result=await (await apiFetch("/api/v1/admin/dedup/recovery-check?record="+r.id+"&offset="+offset)).json();
+                  if(!authToken || !line.isConnected) return;
+                  if(!result.length) throw Error("核对结果不完整");
+                  checked.push(...result);
+                }
+                const labels={trashed:"回收站内",not_confirmed:"未标记为已回收",unknown:"状态未知"};
+                const summary=document.createElement("span");
+                summary.textContent=" 当前状态 · "+checked.map(x=>x.id+" "+labels[x.status]).join("，");
+                verify.replaceWith(summary);
+              } catch(err){verify.disabled=false;showToast(err.message,true);}
+            };
+            line.append(" ",verify);
+          }
           box.append(line);
         }
         for (const [text, action] of [
           ["收起", () => box.replaceChildren()],
           ["导出本页记录", () => downloadJson("dedup-history.json", rows)],
-          ["导出恢复核对清单", () => downloadJson("restore-review.json", rows.filter(r=>r.trashed_count || r.state!=="completed").map(r=>({
-            kept:r.keep_id, planned:r.planned_ids, confirmed_count:r.trashed_count, state:r.state, time:r.created_at
-          })))],
           ["更早记录", () => loadDedupHistory(rows.at(-1).id)]
         ]) {
           if (text === "更早记录" && rows.length < 50) continue;

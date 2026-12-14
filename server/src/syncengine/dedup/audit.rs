@@ -12,6 +12,10 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct Runtime {
     pause: AtomicBool,
+    started: Mutex<Option<std::time::Instant>>,
+    downloaded: AtomicUsize,
+    retries: AtomicUsize,
+    stalled: AtomicBool,
     progress: Mutex<(usize, usize, usize, bool)>,
     pub(super) preview: Mutex<Option<(String, String)>>,
     pub(super) phase: AtomicUsize,
@@ -114,7 +118,97 @@ pub(super) fn classify(
 
 // Follow marker boundaries, including byte stuffing and multiple scans. Never truncate
 // the file at the first FF D9 inside a thumbnail or treat appended motion data as padding.
-fn jpeg_start(bytes: &[u8]) -> Result<usize, &'static str> {
+// Compare metadata by complete segment content. Never persist the digests,
+// XML, vendor field names or field values in the diagnostic report.
+#[derive(Default)]
+struct Segments {
+    hashes: BTreeMap<&'static str, Sha1>,
+    categories: std::collections::BTreeSet<&'static str>,
+    packets: usize,
+}
+impl Segments {
+    fn add(&mut self, marker: u8, body: &[u8]) {
+        let name = match marker {
+            0xe1 if body.starts_with(b"http://ns.adobe.com/") => {
+                self.packets += 1;
+                if self.packets <= 8 {
+                    self.xmp(body)
+                } else {
+                    self.categories.insert("分片过多");
+                }
+                "XMP 内容"
+            }
+            0xe1 if body.starts_with(b"Exif\0\0") => "EXIF 段",
+            0xe2 if body.starts_with(b"ICC_PROFILE\0") => "ICC 色彩配置",
+            0xfe => "JPEG 注释",
+            0xe0..=0xef => "其他 APP 段",
+            _ => return,
+        };
+        let hash = self.hashes.entry(name).or_default();
+        hash.update([marker]);
+        hash.update((body.len() as u64).to_be_bytes());
+        hash.update(body);
+    }
+
+    fn xmp(&mut self, body: &[u8]) {
+        let doc = body
+            .strip_prefix(b"http://ns.adobe.com/xap/1.0/\0")
+            .and_then(|xml| std::str::from_utf8(xml).ok())
+            .and_then(|xml| {
+                roxmltree::Document::parse_with_options(
+                    xml.trim_matches('\0'),
+                    roxmltree::ParsingOptions {
+                        allow_dtd: false,
+                        nodes_limit: 4096,
+                        ..Default::default()
+                    },
+                )
+                .ok()
+            });
+        let Some(doc) = doc else {
+            self.categories.insert("扩展或解析失败");
+            return;
+        };
+        for node in doc.descendants().filter(|n| n.is_element()) {
+            for (ns, key) in std::iter::once((node.tag_name().namespace(), node.tag_name().name()))
+                .chain(node.attributes().map(|a| (a.namespace(), a.name())))
+            {
+                let label = match key {
+                    "xmpmeta" | "RDF" | "Description" | "Bag" | "Seq" | "Alt" | "li" | "about"
+                    | "lang" | "parseType" => continue,
+                    "CreatorTool" | "Software" | "toolkit" | "xmptk" | "History"
+                    | "softwareAgent" => "软件或历史",
+                    "CreateDate" | "ModifyDate" | "MetadataDate" | "DateTimeOriginal"
+                    | "DateCreated" | "OffsetTimeOriginal" => "时间",
+                    "Orientation" => "方向",
+                    "Rating"
+                    | "Label"
+                    | "subject"
+                    | "title"
+                    | "description"
+                    | "HierarchicalSubject" => "评分或描述",
+                    k if k.starts_with("GPS") => "位置",
+                    k if k.starts_with("Crop")
+                        || ns == Some("http://ns.adobe.com/camera-raw-settings/1.0/") =>
+                    {
+                        "编辑参数"
+                    }
+                    _ => "其他字段",
+                };
+                self.categories.insert(label);
+            }
+        }
+    }
+
+    fn finish(self) -> BTreeMap<&'static str, String> {
+        self.hashes
+            .into_iter()
+            .map(|(key, h)| (key, hex::encode(h.finalize())))
+            .collect()
+    }
+}
+
+fn jpeg_start(bytes: &[u8], mut segments: Option<&mut Segments>) -> Result<usize, &'static str> {
     let mut pos = 2;
     let mut start = 2;
     let mut scan = false;
@@ -181,6 +275,9 @@ fn jpeg_start(bytes: &[u8]) -> Result<usize, &'static str> {
         {
             return Err("motion_metadata");
         }
+        if let Some(s) = segments.as_deref_mut() {
+            s.add(marker, body);
+        }
         pos += len;
         if prefix == start && marker == 0xfe && body.iter().all(|&b| b == 0 || b == 32) {
             start = pos;
@@ -190,7 +287,7 @@ fn jpeg_start(bytes: &[u8]) -> Result<usize, &'static str> {
 }
 pub(super) fn structure(bytes: &[u8]) -> Result<usize, &'static str> {
     if bytes.starts_with(b"\xff\xd8") {
-        return jpeg_start(bytes);
+        return jpeg_start(bytes, None);
     }
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("format");
@@ -222,6 +319,7 @@ pub(super) fn structure(bytes: &[u8]) -> Result<usize, &'static str> {
 }
 
 struct Inspection {
+    hashes: BTreeMap<&'static str, String>,
     evidence: OriginalEvidence,
     fields: Vec<Option<String>>,
     normalized: String,
@@ -231,7 +329,12 @@ fn inspect(bytes: &[u8], item: &DedupAssetItem, tz: i32) -> Result<Inspection, &
     if !hex::encode(Sha1::digest(bytes)).eq_ignore_ascii_case(raw) {
         return Err("raw_mismatch");
     }
-    let start = structure(bytes)?;
+    let mut segments = Segments::default();
+    let start = if bytes.starts_with(b"\xff\xd8") {
+        jpeg_start(bytes, Some(&mut segments))?
+    } else {
+        structure(bytes)?
+    };
     let mut xmp_bytes = 0;
     let actual = crate::exifnorm::inspect_payload(bytes, |kind, n| {
         if kind == "jpeg_xmp" {
@@ -295,6 +398,7 @@ fn inspect(bytes: &[u8], item: &DedupAssetItem, tz: i32) -> Result<Inspection, &
         _ => "uncertain",
     };
     let evidence = OriginalEvidence {
+        xmp_categories: segments.categories.iter().map(|s| s.to_string()).collect(),
         xmp_bytes,
         original_time,
         offset,
@@ -303,6 +407,7 @@ fn inspect(bytes: &[u8], item: &DedupAssetItem, tz: i32) -> Result<Inspection, &
         camera_fields: fields[..7].iter().flatten().count(),
     };
     Ok(Inspection {
+        hashes: segments.finish(),
         evidence,
         fields,
         normalized: hex::encode(Sha1::digest(&bytes[start..])),
@@ -325,6 +430,9 @@ impl SyncEngine {
                         AppError::BadRequest(_) => "over_limit",
                         _ => "read_error",
                     })?;
+            self.audit
+                .downloaded
+                .fetch_add(bytes.len(), Ordering::Relaxed);
             let item = item.clone();
             let tz = self.config.default_tz_offset_seconds;
             tokio::task::spawn_blocking(move || {
@@ -339,7 +447,7 @@ impl SyncEngine {
             .map_err(|_| "timeout")?
     }
 
-    async fn audit_group(&self, g: &DedupGroup) -> AppResult<OriginalAudit> {
+    async fn audit_group(&self, g: &DedupGroup, retry: bool) -> AppResult<OriginalAudit> {
         let mut a = OriginalAudit {
             status: "verified".into(),
             ..Default::default()
@@ -348,7 +456,20 @@ impl SyncEngine {
         let mut items: Vec<_> = g.items.iter().collect();
         items.sort_by_key(|m| &m.immich_asset_id);
         for m in items {
-            match self.inspect_original(m).await {
+            let mut result = self.inspect_original(m).await;
+            if retry {
+                for seconds in [1, 3] {
+                    if !matches!(result, Err("busy" | "timeout" | "read_error"))
+                        || self.audit.pause.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    self.audit.retries.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    result = self.inspect_original(m).await;
+                }
+            }
+            match result {
                 Ok(result) => checks.push(result),
                 Err(reason) => {
                     a.status = reason.into();
@@ -383,6 +504,20 @@ impl SyncEngine {
             {
                 a.differences.push("XMP 长度".into());
             }
+            for name in [
+                "XMP 内容",
+                "EXIF 段",
+                "ICC 色彩配置",
+                "JPEG 注释",
+                "其他 APP 段",
+            ] {
+                if checks
+                    .iter()
+                    .any(|c| c.hashes.get(name) != first.hashes.get(name))
+                {
+                    a.differences.push(name.into());
+                }
+            }
             a.padding_only = checks.iter().all(|c| c.normalized == first.normalized);
             a.members = checks.into_iter().map(|c| c.evidence).collect();
         }
@@ -394,16 +529,24 @@ impl SyncEngine {
     }
 
     pub(super) async fn ensure_originals(&self, g: &DedupGroup) -> AppResult<()> {
-        let a = self.audit_group(g).await?;
+        let a = self.audit_group(g, false).await?;
         if a.status != "verified" || (g.grade == "A" && !eligible(g, &a)) {
             return Err(AppError::Conflict(format!("原图复核未通过：{}", a.status)));
         }
         Ok(())
     }
 
+    pub(super) fn audit_running(&self) -> bool {
+        self.audit.progress.lock().unwrap().3
+    }
+
     pub(crate) fn audit_status(&self) -> Value {
         let (total, done, blocked, running) = *self.audit.progress.lock().unwrap();
         json!({"total":total,"done":done,"blocked":blocked,"running":running,
+            "elapsed":self.audit.started.lock().unwrap().map(|t|t.elapsed().as_secs()),
+            "downloaded":self.audit.downloaded.load(Ordering::Relaxed),
+            "stalled":self.audit.stalled.load(Ordering::Acquire),
+            "retries":self.audit.retries.load(Ordering::Relaxed),
             "phase":self.audit.phase.load(Ordering::Relaxed)})
     }
 
@@ -412,13 +555,18 @@ impl SyncEngine {
         scan: &str,
         action: &str,
         count: usize,
+        filters: Option<DedupFilters>,
+        continuous: bool,
+        delay_ms: u64,
     ) -> AppResult<Value> {
         if action == "pause" {
             self.audit.pause.store(true, Ordering::Release);
             return Ok(self.audit_status());
         }
-        if !matches!(action, "start" | "retry") || !(1..=500).contains(&count) {
-            return Err(AppError::BadRequest("每批 1–500 组".into()));
+        if !matches!(action, "start" | "retry") || !(1..=500).contains(&count) || delay_ms > 5000 {
+            return Err(AppError::BadRequest(
+                "每批 1–500 组，间隔上限 5000 ms".into(),
+            ));
         }
         let guard = self
             .maintenance_lock
@@ -432,10 +580,18 @@ impl SyncEngine {
             .clone()
             .filter(|c| c.id == scan && Utc::now().timestamp() - c.scanned_at <= 900)
             .ok_or_else(|| AppError::Conflict("请刷新分组".into()))?;
-        let groups: Vec<_> = cache
-            .groups
-            .iter()
-            .filter(|g| {
+        if self.audit_running() {
+            return Err(AppError::Conflict("已有复核任务".into()));
+        }
+        // Retain a single immutable snapshot. Queue positions, not cloned groups.
+        let positions: Vec<usize> = filters
+            .as_ref()
+            .map(|f| filter_positions(&cache.groups, f))
+            .unwrap_or_else(|| (0..cache.groups.len()).collect());
+        let queue: Vec<_> = positions
+            .into_iter()
+            .filter(|&i| {
+                let g = &cache.groups[i];
                 g.tier == "T1"
                     && !g.protected
                     && if action == "retry" {
@@ -444,18 +600,23 @@ impl SyncEngine {
                         g.audit == "pending"
                     }
             })
-            .take(count)
-            .cloned()
+            .take(if continuous { usize::MAX } else { count })
             .collect();
-        if groups.is_empty() {
-            return Err(AppError::BadRequest("当前没有符合条件的 T1 组".into()));
+        if queue.is_empty() {
+            return Err(AppError::BadRequest("当前范围没有符合条件的 T1 组".into()));
         }
-        *self.audit.progress.lock().unwrap() = (groups.len(), 0, 0, true);
+        let total = queue.len();
+        *self.audit.progress.lock().unwrap() = (total, 0, 0, true);
+        *self.audit.started.lock().unwrap() = Some(std::time::Instant::now());
+        self.audit.downloaded.store(0, Ordering::Relaxed);
+        self.audit.retries.store(0, Ordering::Relaxed);
+        self.audit.stalled.store(false, Ordering::Release);
         self.audit.pause.store(false, Ordering::Release);
+        self.store.dedup_event("audit_start", total, 0, 0);
         self.dedup_cache.write().unwrap().take();
+        drop(guard);
         let engine = self.clone();
         tokio::spawn(async move {
-            let _guard = guard;
             struct Finish<'a>(&'a Runtime);
             impl Drop for Finish<'_> {
                 fn drop(&mut self) {
@@ -463,18 +624,54 @@ impl SyncEngine {
                 }
             }
             let _finish = Finish(&engine.audit);
-            for g in &groups {
+            let mut done = 0;
+            let mut blocked = 0;
+            let mut event = "audit_pause";
+            let mut unavailable = 0;
+            for i in queue {
                 if engine.audit.pause.load(Ordering::Acquire) {
                     break;
                 }
-                let result = engine.audit_group(g).await;
-                let mut p = engine.audit.progress.lock().unwrap();
-                p.1 += 1;
-                p.2 += usize::from(!result.as_ref().is_ok_and(|r| r.status == "verified"));
-                if result.is_err() {
+                let guard = engine.maintenance_lock.lock().await;
+                if engine.audit.pause.load(Ordering::Acquire) {
                     break;
                 }
+                let result = engine.audit_group(&cache.groups[i], true).await;
+                engine.dedup_cache.write().unwrap().take();
+                drop(guard);
+                let Ok(a) = result else {
+                    event = "audit_error";
+                    break;
+                };
+                done += 1;
+                blocked += usize::from(a.status != "verified");
+                *engine.audit.progress.lock().unwrap() = (total, done, blocked, true);
+                if done == total {
+                    event = "audit_end";
+                    break;
+                }
+                if matches!(a.status.as_str(), "read_error" | "busy" | "timeout") {
+                    unavailable += 1;
+                    if unavailable >= 3 {
+                        engine.audit.stalled.store(true, Ordering::Release);
+                        event = "audit_unavailable";
+                        break;
+                    }
+                } else {
+                    unavailable = 0;
+                }
+                if done.is_multiple_of(count) {
+                    engine
+                        .store
+                        .dedup_event("audit_progress", total, done, blocked);
+                }
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await
+                } else {
+                    tokio::task::yield_now().await;
+                }
             }
+            engine.store.dedup_event(event, total, done, blocked);
         });
         Ok(self.audit_status())
     }
@@ -483,6 +680,27 @@ impl SyncEngine {
 #[cfg(test)]
 mod tests {
     use super::structure;
+    #[test]
+    fn xmp_differences_are_detected_without_exporting_values() {
+        let parse = |value: &str| {
+            let mut s = super::Segments::default();
+            let body = format!(
+                "http://ns.adobe.com/xap/1.0/\0<root CreatorTool='private' Rating='{value}' GPSLatitude='secret'/>"
+            );
+            s.add(0xe1, body.as_bytes());
+            assert!(s.categories.contains("位置"));
+            assert!(s.categories.contains("评分或描述"));
+            assert!(!format!("{:?}", s.categories).contains("secret"));
+            s.finish()
+        };
+        assert_ne!(parse("1"), parse("2"));
+        let mut invalid = super::Segments::default();
+        invalid.add(
+            0xe1,
+            b"http://ns.adobe.com/xap/1.0/\0<!DOCTYPE x [<!ENTITY a 'b'>]><x>&a;</x>",
+        );
+        assert!(invalid.categories.contains("扩展或解析失败"));
+    }
     #[test]
     fn reject_motion_trailers_and_incomplete_streams() {
         let plain = [255, 216, 255, 218, 0, 2, 42, 255, 0, 255, 217];

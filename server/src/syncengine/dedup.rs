@@ -327,6 +327,11 @@ fn filter_positions(groups: &[DedupGroup], filters: &DedupFilters) -> Vec<usize>
                         .items
                         .iter()
                         .any(|m| m.evidence.as_ref().is_some_and(|e| e.xmp_bytes == 2858)),
+                    "xmp_diff" => g
+                        .differences
+                        .iter()
+                        .any(|k| k == "XMP 内容" || k == "XMP 长度"),
+                    "shift_8h" => g.items.iter().all(|m| m.taken_at > 0) && g.time_span_seconds.abs_diff(28800) <= 60,
                     "pending" => g.audit == "pending",
                     "failed" => audit::failed(g),
                     "trusted" | "uncertain" | "conflict" => g
@@ -475,6 +480,9 @@ impl SyncEngine {
             .maintenance_lock
             .try_lock()
             .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
+        if self.audit_running() {
+            return Err(AppError::Conflict("后台原图复核运行中，请暂停后刷新".into()));
+        }
         let priority = query.priority.as_deref().unwrap_or(DEFAULT_PRIORITY);
         validate_priority(priority)?;
         let refresh = query.refresh.unwrap_or(false);
@@ -1299,6 +1307,18 @@ impl SyncEngine {
                 st.running = false;
                 st.paused = false;
                 st.finished_at = Some(Utc::now().timestamp());
+                engine.store.dedup_event(
+                    if st.last_error.is_some() {
+                        "cleanup_error"
+                    } else if st.cancelled {
+                        "cleanup_cancel"
+                    } else {
+                        "cleanup_end"
+                    },
+                    st.total_groups,
+                    st.processed_groups,
+                    st.failure_reasons.values().sum(),
+                );
                 engine.record_info(format!(
                     "去重结束：移入回收站 {}，失败 {}，{}",
                     st.trashed_count,
@@ -1312,6 +1332,8 @@ impl SyncEngine {
     }
 
     async fn run_dedup(&self, scan: &str, groups: Vec<DedupGroup>) -> AppResult<()> {
+        let mut task = None;
+        self.store.dedup_event("cleanup_start", groups.len(), 0, 0);
         let mut control = self.dedup_control.subscribe();
         let mut albums = self.immich.fetch_full_asset_albums_map().await?;
         for g in groups {
@@ -1334,7 +1356,8 @@ impl SyncEngine {
             if *control.borrow() == Control::Cancel {
                 break;
             }
-            let record_id = self.store.begin_dedup(scan, &g)?;
+            let record_id = self.store.begin_dedup(scan, &g, task)?;
+            task.get_or_insert(record_id);
             let mut failure_stage = "asset_check";
             let mut migration_error = false;
             let mut migrated = 0;
@@ -1435,7 +1458,10 @@ impl SyncEngine {
                 }
                 for chunk in g.trash_asset_ids.chunks(500) {
                     failure_stage = "trash";
+                    let end = trashed + chunk.len();
+                    self.store.mark_chunk(record_id, trashed, end, false)?;
                     self.immich.trash_assets(chunk).await?;
+                    self.store.mark_chunk(record_id, trashed, end, true)?;
                     failure_stage = "local_index";
                     trashed += chunk.len();
                     let store = self.store.clone();
@@ -1450,8 +1476,11 @@ impl SyncEngine {
                 Ok(())
             }
             .await;
-            self.store
-                .finish_dedup(record_id, result.is_ok(), trashed)?;
+            self.store.finish_dedup(
+                record_id,
+                result.is_err().then_some(failure_stage),
+                trashed,
+            )?;
             let mut st = self
                 .dedup_job_status
                 .write()

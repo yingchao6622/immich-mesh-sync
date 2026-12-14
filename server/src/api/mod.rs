@@ -85,6 +85,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/admin/dedup/ignored", get(handle_ignored_groups).post(handle_set_ignored))
         .route("/api/v1/admin/dedup/control", post(handle_dedup_control))
         .route("/api/v1/admin/dedup/history", get(handle_dedup_history))
+        .route("/api/v1/admin/dedup/recovery-check", get(recovery_check))
         .route("/api/v1/admin/dedup/scan", get(handle_dedup_scan))
         .route("/api/v1/admin/dedup/diagnostics", get(handle_dedup_report))
         .route(
@@ -414,19 +415,53 @@ async fn handle_time_fix_job_status(
 
 #[derive(Deserialize)]
 struct DedupHistoryPage {
+    task: Option<i64>,
     before: Option<i64>,
 }
 
 async fn handle_dedup_history(
     State(state): State<AppState>,
     Query(query): Query<DedupHistoryPage>,
-) -> AppResult<Json<Vec<serde_json::Value>>> {
+) -> AppResult<impl IntoResponse> {
     let store = state.engine.store.clone();
-    let rows =
-        tokio::task::spawn_blocking(move || store.dedup_history(query.before.unwrap_or(i64::MAX)))
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))??;
-    Ok(Json(rows))
+    let rows = tokio::task::spawn_blocking(move || {
+        store.recovery_page(query.before.unwrap_or(i64::MAX), query.task)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+    if query.task.is_some() {
+        let job = state.engine.dedup_job_status();
+        if job.running && rows.iter().any(|row| row["scan_id"].as_str() == job.scan_id.as_deref()) {
+            return Err(AppError::Conflict("任务仍在执行，请结束后导出".into()));
+        }
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(rows)))
+}
+
+#[derive(Deserialize)]
+struct RecoveryCheck {
+    record: i64,
+    #[serde(default)]
+    offset: usize,
+}
+
+// Only check targets recorded locally. Current state is not proof of who deleted an asset.
+async fn recovery_check(
+    State(state): State<AppState>,
+    Query(query): Query<RecoveryCheck>,
+) -> AppResult<impl IntoResponse> {
+    let targets = state.engine.store.recovery_targets(query.record)?;
+    let mut results = Vec::new();
+    for id in targets.iter().skip(query.offset).take(20) {
+        let _slot = state.engine.media_slot().await?;
+        let status = match state.engine.immich.get_asset_info(id).await {
+            Ok(Some(a)) if a.id == *id && a.global_status == crate::models::GlobalStatus::Trashed => "trashed",
+            Ok(Some(a)) if a.id == *id => "not_confirmed",
+            _ => "unknown",
+        };
+        results.push(serde_json::json!({"id":id,"status":status}));
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(results)))
 }
 
 async fn handle_dedup_scan(
@@ -466,13 +501,34 @@ async fn audit_status(State(state): State<AppState>) -> impl IntoResponse {
         Json(state.engine.audit_status()),
     )
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditRequest {
+    scan_id: String,
+    action: String,
+    #[serde(default)]
+    count: usize,
+    filters: Option<crate::models::DedupFilters>,
+    #[serde(default)]
+    continuous: bool,
+    #[serde(default)]
+    delay_ms: u64,
+}
+
 async fn audit_control(
     State(state): State<AppState>,
-    Json(req): Json<VerificationControl>,
+    Json(req): Json<AuditRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
     state
         .engine
-        .control_audit(&req.scan_id, &req.action, req.count)
+        .control_audit(
+            &req.scan_id,
+            &req.action,
+            req.count,
+            req.filters,
+            req.continuous,
+            req.delay_ms,
+        )
         .map(Json)
 }
 

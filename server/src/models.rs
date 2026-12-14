@@ -901,6 +901,8 @@ pub struct DedupAssetItem {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OriginalEvidence {
+    #[serde(default)]
+    pub xmp_categories: Vec<String>,
     pub xmp_bytes: usize,
     pub original_time: Option<i64>,
     pub offset: Option<i32>,

@@ -714,13 +714,28 @@ impl Store {
         Ok(())
     }
 
-    pub fn begin_dedup(&self, scan: &str, group: &crate::models::DedupGroup) -> AppResult<i64> {
-        let targets = serde_json::to_string(&group.trash_asset_ids)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO dedup_history(scan_id, group_id, keep_id, targets, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
+    pub fn begin_dedup(
+        &self,
+        scan: &str,
+        group: &crate::models::DedupGroup,
+        task: Option<i64>,
+    ) -> AppResult<i64> {
+        let targets = serde_json::json!(group.trash_asset_ids).to_string();
+        let albums = group
+            .items
+            .iter()
+            .map(|m| {
+                (
+                    &m.immich_asset_id,
+                    m.albums.iter().map(|a| &a.id).collect::<Vec<_>>(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO dedup_history(scan_id,group_id,keep_id,targets,state,created_at)
+            VALUES (?1,?2,?3,?4,'running',?5)",
             params![
                 scan,
                 group.group_id,
@@ -729,41 +744,143 @@ impl Store {
                 Utc::now().timestamp()
             ],
         )?;
-        Ok(conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO dedup_receipts(history_id,task_id,albums_before) VALUES(?1,?2,?3)",
+            params![
+                id,
+                task.unwrap_or(id),
+                serde_json::json!(albums).to_string()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(id)
     }
 
-    pub fn finish_dedup(&self, id: i64, complete: bool, count: usize) -> AppResult<()> {
-        let state = if complete {
+    // Chunks are sent in order. A gap between the two cursors is indeterminate,
+    // including a crash after sending DELETE but before committing the receipt.
+    pub fn mark_chunk(&self, id: i64, from: usize, to: usize, ack: bool) -> AppResult<()> {
+        let sql = if ack {
+            "UPDATE dedup_receipts SET acknowledged=?3 WHERE history_id=?1 AND acknowledged=?2 AND submitted=?3"
+        } else {
+            "UPDATE dedup_receipts SET submitted=?3 WHERE history_id=?1 AND acknowledged=?2 AND submitted=?2"
+        };
+        if to <= from
+            || self
+                .lock()?
+                .execute(sql, params![id, from as i64, to as i64])?
+                != 1
+        {
+            return Err(AppError::Internal("回收站请求记录不连续，已停止".into()));
+        }
+        Ok(())
+    }
+
+    pub fn finish_dedup(&self, id: i64, failure: Option<&str>, count: usize) -> AppResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let state = if failure.is_none() {
             "completed"
         } else {
             "needs_review"
         };
-        if self.lock()?.execute(
+        if tx.execute(
             "UPDATE dedup_history SET state=?2, trashed_count=?3 WHERE id=?1 AND state='running'",
             params![id, state, count as i64],
         )? != 1
         {
             return Err(AppError::Conflict("去重记录已变化，需核对回收站".into()));
         }
+        tx.execute(
+            "UPDATE dedup_receipts SET failure_stage=?2 WHERE history_id=?1",
+            params![id, failure],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
+    pub(crate) fn recovery_targets(&self, record: i64) -> AppResult<Vec<String>> {
+        let raw: Option<String> = self.lock()?.query_row(
+            "SELECT targets FROM dedup_history WHERE id=?1 AND state!='running'",
+            [record], |r| r.get(0),
+        ).optional()?;
+        let raw = raw.ok_or_else(|| AppError::Conflict("记录不存在或尚未结束".into()))?;
+        serde_json::from_str(&raw).map_err(|_| AppError::Internal("无法读取清理计划".into()))
+    }
+
     pub fn dedup_history(&self, before: i64) -> AppResult<Vec<serde_json::Value>> {
+        self.recovery_page(before, None)
+    }
+
+    pub fn recovery_page(
+        &self,
+        before: i64,
+        task: Option<i64>,
+    ) -> AppResult<Vec<serde_json::Value>> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT id,scan_id,group_id,keep_id,targets,state,trashed_count,created_at
-             FROM dedup_history WHERE id < ?1 ORDER BY id DESC LIMIT 50",
-        )?;
-        let rows = stmt.query_map([before], |r| {
+        let base = "SELECT h.id,scan_id,group_id,keep_id,targets,state,trashed_count,created_at,
+            task_id,albums_before,acknowledged,submitted,failure_stage FROM dedup_history h ";
+        let join = if task.is_some() {
+            "JOIN dedup_receipts r ON r.history_id=h.id WHERE h.id<?1 AND r.task_id=?2"
+        } else {
+            "LEFT JOIN dedup_receipts r ON r.history_id=h.id WHERE h.id<?1 AND ?2 IS NULL"
+        };
+        let mut stmt = conn.prepare(&format!("{base}{join} ORDER BY h.id DESC LIMIT 50"))?;
+        let rows=stmt.query_map(params![before,task],|r|{
             let targets: String = r.get(4)?;
+            let ids:Vec<String>=serde_json::from_str(&targets).map_err(|_|rusqlite::Error::InvalidQuery)?;
+            let ack=r.get::<_,Option<u32>>(10)?.map(|n|n as usize);
+            let sent=r.get::<_,Option<u32>>(11)?.map(|n|n as usize);
+            let split=ack.zip(sent).filter(|&(a,b)|a<=b && b<=ids.len());
+            let albums=r.get::<_,Option<String>>(9)?.and_then(|v|serde_json::from_str::<serde_json::Value>(&v).ok());
             Ok(serde_json::json!({
-                "id": r.get::<_,i64>(0)?, "scan_id": r.get::<_,String>(1)?,
-                "group_id": r.get::<_,String>(2)?, "keep_id": r.get::<_,String>(3)?,
-                "planned_ids": serde_json::from_str::<Vec<String>>(&targets).ok(),
-                "state": r.get::<_,String>(5)?, "trashed_count": r.get::<_,i64>(6)?,
-                "created_at": r.get::<_,i64>(7)?,
+                "id":r.get::<_,i64>(0)?, "scan_id":r.get::<_,String>(1)?,
+                "group_id":r.get::<_,String>(2)?, "keep_id":r.get::<_,String>(3)?,
+                "planned_ids":ids, "state":r.get::<_,String>(5)?,
+                "trashed_count":ack.unwrap_or(r.get::<_,u32>(6)? as usize),"created_at":r.get::<_,i64>(7)?,
+                "task_id":r.get::<_,Option<i64>>(8)?,"albums_before":albums,
+                "acknowledged_ids":split.map(|(a,_)|&ids[..a]),
+                "unknown_ids":split.map(|(a,b)|&ids[a..b]).unwrap_or(&ids),
+                "unsent_ids":split.map(|(_,b)|&ids[b..]),
+                "failure_stage":r.get::<_,Option<String>>(12)?
             }))
         })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn dedup_event(
+        &self,
+        kind: &'static str,
+        total: usize,
+        done: usize,
+        blocked: usize,
+    ) {
+        let save = || -> AppResult<()> {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT INTO dedup_events(at,kind,total,done,blocked) VALUES(?1,?2,?3,?4,?5)",
+                params![now, kind, total as i64, done as i64, blocked as i64],
+            )?;
+            tx.execute(
+                "DELETE FROM dedup_events WHERE id<=?1 OR at<?2",
+                params![tx.last_insert_rowid() - 2000, now - 30 * 86400],
+            )?;
+            tx.commit()?;
+            Ok(())
+        };
+        if save().is_err() {
+            tracing::warn!("cannot persist dedup diagnostic event");
+        }
+    }
+
+    pub(crate) fn dedup_timeline(&self) -> AppResult<Vec<serde_json::Value>> {
+        let conn = self.lock()?;
+        let mut stmt=conn.prepare("SELECT at,kind,total,done,blocked FROM dedup_events WHERE at>=?1 ORDER BY id DESC LIMIT 200")?;
+        let rows=stmt.query_map([Utc::now().timestamp()-30*86400],|r|Ok(serde_json::json!({
+            "at":r.get::<_,i64>(0)?,"event":r.get::<_,String>(1)?,"total":r.get::<_,i64>(2)?,"done":r.get::<_,i64>(3)?,"blocked":r.get::<_,i64>(4)?
+        })))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

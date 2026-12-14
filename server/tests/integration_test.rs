@@ -3586,6 +3586,26 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
     assert_eq!(records[4]["trashed_count"], 0);
     assert_eq!(records[0]["state"], "completed");
     assert_eq!(records[0]["trashed_count"], 1);
+    assert_eq!(records[0]["acknowledged_ids"], records[0]["planned_ids"]);
+    assert_eq!(records[4]["unsent_ids"], records[4]["planned_ids"]);
+    assert_eq!(records[4]["failure_stage"], "album_migration");
+    assert!(records[0]["albums_before"].is_object());
+    let (_, task) = send_json(
+        &app,
+        "GET",
+        &format!("/api/v1/admin/dedup/history?task={}", records[3]["task_id"]),
+        json!({}),
+    )
+    .await;
+    assert_eq!(task.as_array().unwrap().len(), 2);
+    let (status, checked) = send_json(
+        &app, "GET",
+        &format!("/api/v1/admin/dedup/recovery-check?record={}", records[0]["id"]),
+        json!({}),
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(checked[0]["id"],records[0]["planned_ids"][0]);
+    assert_eq!(checked[0]["status"], "not_confirmed");
 
     // Confirm album migration called PUT /api/albums/alb-extra/assets with t1-a
     {
@@ -3902,7 +3922,7 @@ async fn exact_dedup_requires_current_snapshot_and_preserves_surviving_alias() {
             current["scan_id"].as_str().unwrap()
         );
         let (_, report) = send_json(&app, "GET", &path, json!({})).await;
-        assert_eq!(report["schema"], "mesh-dedup-v4");
+        assert_eq!(report["schema"], "mesh-dedup-v5");
         assert_eq!(report["last_job"]["failure_groups"][reason], 1);
         assert!(report["last_job"].get("last_error").is_none());
     }
@@ -3932,10 +3952,18 @@ async fn exact_dedup_requires_current_snapshot_and_preserves_surviving_alias() {
         Some(("b".into(), GlobalStatus::Active))
     );
     let group = serde_json::from_value(plain.clone()).unwrap();
-    engine.store.begin_dedup("interrupted", &group).unwrap();
+    let interrupted = engine
+        .store
+        .begin_dedup("interrupted", &group, None)
+        .unwrap();
+    engine.store.mark_chunk(interrupted, 0, 1, false).unwrap();
+    assert!(engine.store.mark_chunk(interrupted, 0, 1, false).is_err());
     drop(app);
     drop(engine);
     let reopened = Store::open(&tmp.path().join("coordinator.db")).unwrap();
+    let rows = reopened.dedup_history(i64::MAX).unwrap();
+    assert_eq!(rows[0]["unknown_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["acknowledged_ids"], json!([]));
     assert_eq!(
         reopened.dedup_history(i64::MAX).unwrap()[0]["state"],
         "needs_review"
@@ -4343,8 +4371,13 @@ async fn original_audit_resumes_and_binds_grade_a_to_preview_and_live_bytes() {
     }
     let scan = "/api/v1/admin/dedup/scan";
     let audit = "/api/v1/admin/dedup/audit";
-    for i in 0..3 {
+    for i in 0..2 {
         let (_, before) = send_json(&app, "GET", scan, json!({})).await;
+        let request = json!({"scan_id":before["scan_id"],"action":"start","count":1,"continuous":true,"filters":{"tier":"T2"}});
+        assert_eq!(
+            send_json(&app, "POST", audit, request).await.0,
+            StatusCode::BAD_REQUEST
+        );
         assert_eq!(before["summary"]["audits"]["pending"], 3 - i);
         if i == 1 {
             assert_eq!(before["summary"]["reused_sources"], true);
@@ -4353,7 +4386,7 @@ async fn original_audit_resumes_and_binds_grade_a_to_preview_and_live_bytes() {
             &app,
             "POST",
             audit,
-            json!({"scan_id":before["scan_id"],"action":"start","count":1}),
+            json!({"scan_id":before["scan_id"],"action":"start","count":1,"continuous":i==1,"filters":{"tier":"T1"}}),
         )
         .await;
         assert_eq!(code, StatusCode::OK);
@@ -4449,4 +4482,34 @@ async fn original_audit_resumes_and_binds_grade_a_to_preview_and_live_bytes() {
         "{:?}",
         engine.dedup_job_status()
     );
+}
+
+#[test]
+fn recovery_separates_partial_batches_and_pages_by_task() {
+    let store = Store::open_in_memory().unwrap();
+    let mut group: coordinator::models::DedupGroup = serde_json::from_value(json!({
+        "group_id":"g","grade":"S","audit":"","differences":[],"conflicts":[],
+        "metadata_complete":true,"protected":false,"tier":"T0","rule":"original",
+        "time_span_seconds":0,"match_reason":"","media_type":"IMAGE","keep_asset_id":"keep",
+        "trash_asset_ids":["ok","uncertain","unsent"],"reclaimable_bytes":0,
+        "albums_to_migrate":[],"items":[]
+    })).unwrap();
+    let task = store.begin_dedup("scan", &group, None).unwrap();
+    store.mark_chunk(task, 0, 1, false).unwrap();
+    store.mark_chunk(task, 0, 1, true).unwrap();
+    store.mark_chunk(task, 1, 2, false).unwrap();
+    store.finish_dedup(task, Some("trash"), 1).unwrap();
+    for i in 0..50 {
+        group.group_id = format!("group-{i}");
+        let id = store.begin_dedup("scan", &group, Some(task)).unwrap();
+        store.finish_dedup(id, Some("asset_check"), 0).unwrap();
+    }
+    store.begin_dedup("other", &group, None).unwrap();
+    let first = store.recovery_page(i64::MAX, Some(task)).unwrap();
+    assert_eq!(first.len(), 50);
+    let last = store.recovery_page(first[49]["id"].as_i64().unwrap(), Some(task)).unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0]["acknowledged_ids"],json!(["ok"]));
+    assert_eq!(last[0]["unknown_ids"],json!(["uncertain"]));
+    assert_eq!(last[0]["unsent_ids"],json!(["unsent"]));
 }

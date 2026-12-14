@@ -111,3 +111,24 @@ CREATE TABLE IF NOT EXISTS ignored_dedup_groups (
     group_id TEXT PRIMARY KEY,
     ignored_at INTEGER NOT NULL
 );
+
+-- Keep private recovery data separate from shareable diagnostics.
+CREATE TABLE IF NOT EXISTS dedup_receipts (
+    history_id INTEGER PRIMARY KEY REFERENCES dedup_history(id),
+    task_id INTEGER NOT NULL,
+    albums_before TEXT NOT NULL,
+    acknowledged INTEGER NOT NULL DEFAULT 0,
+    submitted INTEGER NOT NULL DEFAULT 0,
+    failure_stage TEXT,
+    CHECK(acknowledged >= 0 AND acknowledged <= submitted)
+);
+CREATE INDEX IF NOT EXISTS dedup_receipts_task ON dedup_receipts(task_id, history_id);
+
+CREATE TABLE IF NOT EXISTS dedup_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    done INTEGER NOT NULL,
+    blocked INTEGER NOT NULL
+);

@@ -280,6 +280,9 @@ struct Target {
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Diagnostics {
+    differences: BTreeMap<String, usize>,
+    xmp_categories: BTreeMap<String, usize>,
+    time_offsets: BTreeMap<String, usize>,
     scan: ScanStats,
     hash: HashStats,
     tiers: BTreeMap<&'static str, Breakdown>,
@@ -371,7 +374,19 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
     let mut pools = BTreeMap::<_, Vec<_>>::new();
     let mut pairs = Vec::new();
     let mut patterns = BTreeMap::new();
+    let mut differences = BTreeMap::new();
+    let mut xmp_categories = BTreeMap::new();
+    let mut time_offsets = BTreeMap::new();
     for g in groups {
+        for name in &g.differences {
+            *differences.entry(name.clone()).or_default() += 1;
+        }
+        for e in g.items.iter().filter_map(|m| m.evidence.as_ref()) {
+            for name in &e.xmp_categories {
+                *xmp_categories.entry(name.clone()).or_default() += 1;
+            }
+        }
+        *time_offsets.entry(time_bin(g).to_string()).or_default() += 1;
         let (tier, rule) = match g.rule {
             DedupRule::Original => ("T0", "original"),
             DedupRule::Payload => ("T1", "payload"),
@@ -518,6 +533,9 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
         .collect();
     scan.finish("diagnostics", &mut start);
     Diagnostics {
+        differences,
+        xmp_categories,
+        time_offsets,
         scan,
         hash,
         tiers,
@@ -551,7 +569,9 @@ impl SyncEngine {
         summary["immich_no_new_candidates"] = legacy.unwrap_or_default();
         let job = self.dedup_job_status();
         Ok(json!({
-            "schema":"mesh-dedup-v4",
+            "schema":"mesh-dedup-v5",
+            "timeline":self.store.dedup_timeline()?,
+            "environment":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"version":env!("CARGO_PKG_VERSION")},
             "last_job":job.scan_id.as_ref().map(|_| json!({
                 "running":job.running, "cancelled":job.cancelled, "processed":job.processed_groups,
                 "total":job.total_groups,"trashed":job.trashed_count,"failed":job.failed_count,
