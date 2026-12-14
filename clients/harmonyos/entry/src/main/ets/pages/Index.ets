@@ -422,6 +422,7 @@ struct Index {
         }
       }
       const nextManifest: ManifestResponse = {
+        manifest_id: currentPlan.manifest.manifest_id,
         need_hash_local_ids: currentPlan.manifest.need_hash_local_ids,
         deleted_candidates: currentPlan.manifest.deleted_candidates,
         requires_delete_confirm: currentPlan.manifest.requires_delete_confirm,

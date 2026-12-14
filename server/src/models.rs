@@ -55,6 +55,7 @@ impl ExifStatus {
 pub enum GlobalStatus {
     Active,
     ArchivedRetention,
+    Trashed,
     DeletedPermanent,
 }
 
@@ -63,6 +64,7 @@ impl GlobalStatus {
         match self {
             GlobalStatus::Active => "ACTIVE",
             GlobalStatus::ArchivedRetention => "ARCHIVED_RETENTION",
+            GlobalStatus::Trashed => "TRASHED",
             GlobalStatus::DeletedPermanent => "DELETED_PERMANENT",
         }
     }
@@ -70,6 +72,7 @@ impl GlobalStatus {
     pub fn from_db(s: &str) -> Self {
         match s {
             "ARCHIVED_RETENTION" => GlobalStatus::ArchivedRetention,
+            "TRASHED" => GlobalStatus::Trashed,
             "DELETED_PERMANENT" => GlobalStatus::DeletedPermanent,
             _ => GlobalStatus::Active,
         }
@@ -261,6 +264,8 @@ pub struct ManifestItem {
 
 #[derive(Debug, Deserialize)]
 pub struct ManifestRequest {
+    #[serde(default)]
+    pub scan_complete: bool,
     pub device_id: String,
     pub available_storage_bytes: Option<i64>,
     pub items: Vec<ManifestItem>,
@@ -301,6 +306,7 @@ pub struct PullSummary {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ManifestResponse {
+    pub manifest_id: Option<String>,
     pub need_hash_local_ids: Vec<String>,
     pub deleted_candidates: Vec<DeletedCandidate>,
     pub requires_delete_confirm: bool,
@@ -312,6 +318,7 @@ pub struct ManifestResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct ConfirmDeletesRequest {
+    pub manifest_id: Option<String>,
     pub device_id: String,
     pub local_ids: Vec<String>,
 }
@@ -507,6 +514,11 @@ pub struct AdminDeviceSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminAssetStats {
+    pub trashed_count: i64,
+    pub untracked_companions: i64,
+    pub active_bytes: i64,
+    pub missing_checksums: i64,
+    pub skipped_images: i64,
     pub active_count: i64,
     pub archived_retention_count: i64,
     pub deleted_permanent_count: i64,
@@ -531,6 +543,7 @@ pub struct SetAutoBootstrapRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AdminOverviewResponse {
+    pub separate_admin: bool,
     pub version: String,
     pub immich_base_url: String,
     pub immich_reachable: bool,
@@ -783,6 +796,7 @@ pub struct DedupScanSummary {
     pub total_groups: usize,
     pub total_trash_candidates: usize,
     pub reclaimable_bytes: i64,
+    pub t0_groups: usize,
     pub t1_groups: usize,
     pub t2_groups: usize,
     pub t3_groups: usize,
@@ -808,6 +822,7 @@ pub struct DedupAssetItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupGroup {
+    pub protected: bool,
     pub group_id: String,
     /// `T1` (pixel SHA-1), `T2` (exact filename + size / Immich group), `T3` (AI + exact second + resolution)
     pub tier: String,
@@ -822,6 +837,7 @@ pub struct DedupGroup {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DedupScanResponse {
+    pub scan_id: String,
     pub summary: DedupScanSummary,
     pub total_matched: usize,
     pub items: Vec<DedupGroup>,
@@ -829,6 +845,8 @@ pub struct DedupScanResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DedupExecuteRequest {
+    pub keep_asset_id: Option<String>,
+    pub scan_id: Option<String>,
     /// Specific group IDs to execute (when `apply_all_filtered` is false)
     #[serde(default)]
     pub group_ids: Vec<String>,
@@ -849,6 +867,11 @@ fn default_true() -> bool {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DedupJobStatus {
+    pub scan_id: Option<String>,
+    pub paused: bool,
+    pub cancelled: bool,
+    #[serde(default)]
+    pub migration_failed_count: usize,
     pub running: bool,
     pub total_groups: usize,
     pub processed_groups: usize,

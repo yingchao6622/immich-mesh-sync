@@ -6,6 +6,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct LocalMediaItem: Identifiable, Hashable {
+    let isLive: Bool
     let localId: String
     let displayName: String
     let mimeType: String
@@ -27,6 +28,7 @@ struct PreparedPullFile {
     let exifPatched: Bool
     let extOrExifRepaired: Bool
     let extraTempURLToDelete: URL?
+    var pairedVideo: URL? = nil
 }
 
 struct InsertedAssetResult {
@@ -134,7 +136,8 @@ final class GalleryRepository {
 
     // MARK: - Lightweight Gallery Scan (with Disk Meta Cache for 50k–100k+ Galleries)
 
-    func scanAllMedia() throws -> [LocalMediaItem] {
+    func scanAllMedia() throws -> ([LocalMediaItem], Bool) {
+        let fullAccess = authorizationStatus() == .authorized
         guard hasFullPhotoAccess() else {
             throw GalleryRepositoryError.permissionDenied
         }
@@ -182,11 +185,12 @@ final class GalleryRepository {
                 let takenSec = Int64((asset.creationDate ?? asset.modificationDate ?? Date()).timeIntervalSince1970)
                 let modSec = Int64((asset.modificationDate ?? asset.creationDate ?? Date()).timeIntervalSince1970)
 
-                if let cached = oldCache[localId], cached.modifiedAt == modSec {
+                if let cached = oldCache[localId], cached.modifiedAt == modSec, cached.locallyAvailable, cached.fileSize > 0 {
                     newCache[localId] = cached
                     guard cached.locallyAvailable, cached.fileSize > 0 else { return }
                     results.append(
                         LocalMediaItem(
+                            isLive: asset.mediaSubtypes.contains(.photoLive),
                             localId: localId,
                             displayName: cached.displayName,
                             mimeType: cached.mimeType,
@@ -220,6 +224,7 @@ final class GalleryRepository {
                 guard locallyAvailable, fileSize > 0 else { return }
                 results.append(
                     LocalMediaItem(
+                            isLive: asset.mediaSubtypes.contains(.photoLive),
                         localId: localId,
                         displayName: filename,
                         mimeType: mimeType,
@@ -236,7 +241,9 @@ final class GalleryRepository {
         if let encoded = try? JSONEncoder().encode(newCache) {
             try? encoded.write(to: metaCacheURL, options: .atomic)
         }
-        return results
+        // A cloud-only or unreadable asset must never become evidence of deletion.
+        return (results, fullAccess && authorizationStatus() == .authorized &&
+                results.count == allAssets.count && !results.isEmpty)
     }
 
     // MARK: - Streaming O(1)-Memory SHA-1 & Temp Export for Upload
@@ -268,6 +275,18 @@ final class GalleryRepository {
 
     func exportAssetToTempFile(localId: String, filename: String) async throws -> URL {
         let resource = try fetchPrimaryResource(localId: localId)
+        return try await export(resource, filename: filename)
+    }
+
+    func exportCompanion(_ localId: String) async throws -> URL {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localId], options: nil).firstObject,
+              let video = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .pairedVideo }) else {
+            throw GalleryRepositoryError.resourceUnavailable(localId)
+        }
+        return try await export(video, filename: video.originalFilename)
+    }
+
+    private func export(_ resource: PHAssetResource, filename: String) async throws -> URL {
         let cleanExt = URL(fileURLWithPath: filename).pathExtension
         let extSuffix = cleanExt.isEmpty ? "" : ".\(cleanExt)"
         let tempURL = FileManager.default.temporaryDirectory
@@ -486,6 +505,9 @@ final class GalleryRepository {
 
             let resourceType: PHAssetResourceType = isVideo ? .video : .photo
             request.addResource(with: resourceType, fileURL: prepared.fileURL, options: resourceOptions)
+            if let video = prepared.pairedVideo {
+                request.addResource(with: .pairedVideo, fileURL: video, options: nil)
+            }
             createdLocalId = request.placeholderForCreatedAsset?.localIdentifier
         }
 
@@ -495,6 +517,9 @@ final class GalleryRepository {
 
         // Fetch actual modificationDate stored by PhotoKit so next manifest matches without re-hashing
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localId], options: nil).firstObject
+        if prepared.pairedVideo != nil && fetched?.mediaSubtypes.contains(.photoLive) != true {
+            throw GalleryRepositoryError.insertFailed("系统未确认实况配对，请检查图库后再重试")
+        }
         let actualModSec = Int64((fetched?.modificationDate ?? creationDate).timeIntervalSince1970)
         return InsertedAssetResult(localId: localId, actualModifiedAtSeconds: actualModSec)
     }

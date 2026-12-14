@@ -47,6 +47,7 @@ struct MockImmichState {
     major: u32,
     minor: u32,
     patch: u32,
+    companions: HashMap<String, String>,
     assets: HashMap<String, MockImmichAsset>,
     albums: HashMap<String, (String, HashSet<String>)>, // album_id -> (name, asset_ids)
     last_update_payload: Option<Value>,
@@ -61,6 +62,7 @@ impl MockImmichState {
             major,
             minor,
             patch,
+            companions: HashMap::new(),
             assets: HashMap::new(),
             albums: HashMap::new(),
             last_update_payload: None,
@@ -158,10 +160,12 @@ async fn mock_upload_asset(
     let mut filename = "file.jpg".to_string();
     let mut mime = "image/jpeg".to_string();
     let mut created_at = Utc::now().to_rfc3339();
+    let mut companion = None;
     let mut data = Vec::new();
 
     while let Ok(Some(field)) = multipart.next_field().await {
         match field.name().unwrap_or_default() {
+            "livePhotoVideoId" => companion = field.text().await.ok(),
             "fileCreatedAt" => {
                 created_at = field.text().await.unwrap_or(created_at);
             }
@@ -189,6 +193,9 @@ async fn mock_upload_asset(
 
     let id = format!("immich-asset-{:04}", st.next_id);
     st.next_id += 1;
+    if let Some(vid) = companion {
+        st.companions.insert(id.clone(), vid);
+    }
     st.assets.insert(
         id.clone(),
         MockImmichAsset {
@@ -270,6 +277,7 @@ async fn mock_get_asset(
     let a = st.assets.get(&id).ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(json!({
         "id": a.id,
+        "livePhotoVideoId": st.companions.get(&id),
         "checksum": a.sha1_hex,
         "type": if a.mime_type.starts_with("video/") { "VIDEO" } else { "IMAGE" },
         "originalMimeType": a.mime_type,
@@ -385,6 +393,7 @@ fn build_test_app(
         bind_addr: "127.0.0.1:0".to_string(),
         data_dir: temp_dir.path().to_path_buf(),
         sync_token: "secret-sync-token".to_string(),
+        admin_token: None,
         immich_base_url: immich_url,
         immich_api_key: "test-immich-key".to_string(),
         retention_album_name: "本地已删-待复核".to_string(),
@@ -671,12 +680,25 @@ async fn test_end_to_end_full_mirror_lifecycle() {
     assert_eq!(chk.linked.len(), 1);
     assert_eq!(chk.linked[0].immich_asset_id, up2.immich_asset_id);
 
+    let (_, duplicate) = send_json(&app, "POST", "/api/v1/sync/manifest", json!({
+        "device_id":"ios-b", "scan_complete":true, "items":[
+            {"local_id":"ios-local-older","file_size":patched_bytes.len(),"modified_at":0,"taken_at":0},
+            {"local_id":"ios-local-newer","file_size":1,"modified_at":0,"taken_at":0}
+        ]
+    })).await;
+    assert_eq!(
+        duplicate["deleted_candidates"],
+        json!([]),
+        "one remaining local copy protects the asset"
+    );
+
     // 7. Device B deletes `ios-local-newer` locally -> manifest reports deleted_candidates
     let (st, m_val) = send_json(
         &app,
         "POST",
         "/api/v1/sync/manifest",
         json!({
+            "scan_complete": true,
             "device_id": "ios-b",
             "items": [
                 {"local_id": "ios-local-older", "file_size": patched_bytes.len(), "modified_at": up2.canonical_taken_at, "taken_at": up2.canonical_taken_at},
@@ -699,6 +721,7 @@ async fn test_end_to_end_full_mirror_lifecycle() {
         "/api/v1/sync/confirm-deletes",
         json!({
             "device_id": "ios-b",
+            "manifest_id": m_val["manifest_id"],
             "local_ids": ["ios-local-newer"]
         }),
     )
@@ -822,6 +845,14 @@ async fn test_delete_circuit_breaker_and_gzip_manifest() {
             .unwrap();
     }
 
+    for body in [
+        json!({"device_id":"dev-cb","items":[]}),
+        json!({"device_id":"dev-cb","scan_complete":false,"items":[]}),
+    ] {
+        let (_, incomplete) = send_json(&app, "POST", "/api/v1/sync/manifest", body).await;
+        assert_eq!(incomplete["deleted_candidates"], json!([]));
+        assert!(incomplete["manifest_id"].is_null());
+    }
     // Send GZIP-compressed manifest missing 10 items (10% > 5% threshold) -> must trip circuit breaker
     let kept_items: Vec<Value> = (10..100)
         .map(|i| {
@@ -833,7 +864,8 @@ async fn test_delete_circuit_breaker_and_gzip_manifest() {
             })
         })
         .collect();
-    let raw_json = json!({ "device_id": "dev-cb", "items": kept_items }).to_string();
+    let raw_json =
+        json!({ "device_id": "dev-cb", "scan_complete": true, "items": kept_items }).to_string();
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     enc.write_all(raw_json.as_bytes()).unwrap();
     let gz_bytes = enc.finish().unwrap();
@@ -864,11 +896,19 @@ async fn test_delete_circuit_breaker_and_gzip_manifest() {
         &app,
         "POST",
         "/api/v1/sync/manifest",
-        json!({ "device_id": "dev-cb", "items": [] }),
+        json!({ "device_id": "dev-cb", "scan_complete": true, "items": [] }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(empty_val["requires_delete_confirm"], true);
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/confirm-deletes",
+        json!({"device_id":"dev-cb","manifest_id":val["manifest_id"],"local_ids":["loc-0000"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -904,11 +944,20 @@ async fn test_legacy_immich_v1_archive_compatibility() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
+    let (status, preview) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/manifest",
+        json!({"device_id":"legacy-dev","scan_complete":true,"items":[]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(preview["manifest_id"].is_string());
     let (st, _) = send_json(
         &app,
         "POST",
         "/api/v1/sync/confirm-deletes",
-        json!({"device_id": "legacy-dev", "local_ids": ["loc-1"]}),
+        json!({"device_id": "legacy-dev", "manifest_id":preview["manifest_id"], "local_ids": ["loc-1"]}),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -979,10 +1028,13 @@ async fn test_100k_manifest_diff_performance() {
         .register_device("perf-100k", Platform::Android, "1TB Flagship")
         .unwrap();
 
-    // Seed 100,000 synced assets directly using SQLite batch transaction
-    const N: usize = 100_000;
+    // The default CI budget stays at 100k. Run larger, isolated cases with MESH_PERF_COUNT.
+    let count: usize = std::env::var("MESH_PERF_COUNT")
+        .map(|s| s.parse().expect("invalid MESH_PERF_COUNT"))
+        .unwrap_or(100_000);
+    assert!(matches!(count, 100_000 | 300_000 | 500_000 | 1_000_000));
     let now = Utc::now().timestamp();
-    let assets: Vec<AssetRecord> = (0..N)
+    let assets: Vec<AssetRecord> = (0..count)
         .map(|i| AssetRecord {
             immich_asset_id: format!("id-{i:06}"),
             raw_sha1: format!("{i:040x}"),
@@ -1001,10 +1053,11 @@ async fn test_100k_manifest_diff_performance() {
         .collect();
     let t0 = Instant::now();
     engine.store.upsert_assets_batch(&assets).unwrap();
-    eprintln!("seed 100k assets: {:?}", t0.elapsed());
+    eprintln!("seed {count} assets: {:?}", t0.elapsed());
 
+    drop(assets);
     let t1 = Instant::now();
-    let ack_items: Vec<coordinator::models::AckPulledItem> = (0..N)
+    let ack_items: Vec<coordinator::models::AckPulledItem> = (0..count)
         .map(|i| coordinator::models::AckPulledItem {
             immich_asset_id: format!("id-{i:06}"),
             local_id: format!("loc-{i:06}"),
@@ -1018,10 +1071,11 @@ async fn test_100k_manifest_diff_performance() {
         .store
         .ack_pulled_batch("perf-100k", &ack_items, None, None)
         .unwrap();
-    eprintln!("seed 100k device_assets: {:?}", t1.elapsed());
+    eprintln!("seed {count} device_assets: {:?}", t1.elapsed());
 
-    // Build 100k manifest: omit 3 items (local deletions) and add 20 new items
-    let mut manifest_items: Vec<ManifestItem> = (3..N)
+    drop(ack_items);
+    // Build manifest: omit 3 items (local deletions) and add 20 new items
+    let mut manifest_items: Vec<ManifestItem> = (3..count)
         .map(|i| ManifestItem {
             local_id: format!("loc-{i:06}"),
             file_size: 4_000_000,
@@ -1042,13 +1096,14 @@ async fn test_100k_manifest_diff_performance() {
     let res = engine
         .process_manifest(ManifestRequest {
             device_id: "perf-100k".to_string(),
+            scan_complete: true,
             available_storage_bytes: Some(500_000_000_000),
             items: manifest_items,
         })
         .await
         .unwrap();
     let elapsed = start.elapsed();
-    eprintln!("100,000-asset manifest diff completed in {:?}", elapsed);
+    eprintln!("{count}-asset manifest diff completed in {:?}", elapsed);
 
     assert_eq!(res.need_hash_local_ids.len(), 20);
     assert_eq!(res.deleted_candidates.len(), 3);
@@ -1056,9 +1111,10 @@ async fn test_100k_manifest_diff_performance() {
     assert_eq!(res.pull_summary.missing_count, 0);
     assert!(res.pull_summary.storage_sufficient);
     let max_secs = if cfg!(debug_assertions) { 10.0 } else { 3.0 };
+    let max_secs = max_secs * (count / 100_000) as f64;
     assert!(
         elapsed.as_secs_f64() < max_secs,
-        "100k manifest diff took too long: {:?} (limit: {}s)",
+        "{count} manifest diff took too long: {:?} (limit: {}s)",
         elapsed,
         max_secs
     );
@@ -1920,11 +1976,20 @@ async fn test_payload_sha1_dedup_ghost_pruning_and_web_admin() {
     );
 
     // 5. Retention list + restore via Web Admin API
+    let (status, preview) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/manifest",
+        json!({"device_id":"android-b","scan_complete":true,"items":[]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(preview["manifest_id"].is_string());
     let (st, _) = send_json(
         &app,
         "POST",
         "/api/v1/sync/confirm-deletes",
-        json!({ "device_id": "android-b", "local_ids": ["img:999"] }),
+        json!({ "device_id": "android-b", "manifest_id":preview["manifest_id"], "local_ids": ["img:999"] }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -2217,11 +2282,20 @@ async fn test_admin_v09_retention_trash_device_delete_autobootstrap_and_logs() {
     let uploaded: UploadResponse =
         serde_json::from_slice(&up_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
 
+    let (status, preview) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/manifest",
+        json!({"device_id":"old-phone","scan_complete":true,"items":[]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(preview["manifest_id"].is_string());
     let (st, _) = send_json(
         &app,
         "POST",
         "/api/v1/sync/confirm-deletes",
-        json!({"device_id": "old-phone", "local_ids": ["img:1"]}),
+        json!({"device_id": "old-phone", "manifest_id":preview["manifest_id"], "local_ids": ["img:1"]}),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -2243,7 +2317,7 @@ async fn test_admin_v09_retention_trash_device_delete_autobootstrap_and_logs() {
         assert!(ms.assets.get(&uploaded.immich_asset_id).unwrap().is_trashed);
     }
     let rec = engine.store.get_asset(&uploaded.immich_asset_id).unwrap().unwrap();
-    assert_eq!(rec.global_status, GlobalStatus::DeletedPermanent);
+    assert_eq!(rec.global_status, GlobalStatus::Trashed);
 
     // 3. Configure & persist auto-bootstrap schedule
     let (st, ab_val) = send_json(
@@ -2567,6 +2641,21 @@ async fn test_admin_sqlite_backup_and_auth_rejection() {
 
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     assert!(bytes.starts_with(b"SQLite format 3\0"));
+    let dir = tmp.path().join("tmp");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    // Dropping a download before the first chunk must release the private snapshot.
+    let interrupted = app.clone().oneshot(
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/admin/backup")
+            .header(header::AUTHORIZATION, "Bearer secret-sync-token")
+            .body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    assert_eq!(interrupted.status(), StatusCode::OK);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    drop(interrupted);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
     // 4. Write downloaded snapshot to disk and verify it opens cleanly and contains our device.
     let verify_path = tmp.path().join("verified-snapshot.db");
@@ -2692,10 +2781,42 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
             wrong_ts,
             Some(28800),
         ),
-        ("tf-qq-live-vid", "QQ图片20220815143000.mp4", MediaType::Video, None, ExifStatus::Ok, wrong_ts, Some(28800)),
-        ("tf-pixel-ok", "PXL_20240501_043000123.jpg", MediaType::Image, None, ExifStatus::Ok, 1_714_537_800, Some(28800)),
-        ("tf-id-ok", "1523456789.jpg", MediaType::Image, None, ExifStatus::Ok, 1_738_368_000, Some(28800)),
-        ("tf-tokyo-ok", "IMG_20240501_120000.jpg", MediaType::Image, None, ExifStatus::Ok, 1_714_532_400, Some(32400)),
+        (
+            "tf-qq-live-vid",
+            "QQ图片20220815143000.mp4",
+            MediaType::Video,
+            None,
+            ExifStatus::Ok,
+            wrong_ts + 5,
+            Some(28800),
+        ),
+        (
+            "tf-pixel-ok",
+            "PXL_20240501_043000123.jpg",
+            MediaType::Image,
+            None,
+            ExifStatus::Ok,
+            1_714_537_800,
+            Some(28800),
+        ),
+        (
+            "tf-id-ok",
+            "1523456789.jpg",
+            MediaType::Image,
+            None,
+            ExifStatus::Ok,
+            1_738_368_000,
+            Some(28800),
+        ),
+        (
+            "tf-tokyo-ok",
+            "IMG_20240501_120000.jpg",
+            MediaType::Image,
+            None,
+            ExifStatus::Ok,
+            1_714_532_400,
+            Some(32400),
+        ),
         // Real-world QQ hex hash & QQ numeric ID MUST NOT match as 13-digit ms timestamps
         ("tf-qq-hex-ok", "-1151253683271aa6.jpg", MediaType::Image, None, ExifStatus::Ok, 1_657_746_057, Some(28800)),
         ("tf-qq-imgid-ok", "Image_1335803950478.jpg", MediaType::Image, None, ExifStatus::Ok, 1_751_329_829, Some(0)),
@@ -2862,7 +2983,7 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
         serde_json::from_value(hist_val).unwrap();
     assert_eq!(hist.batches.len(), 1);
     assert_eq!(hist.batches[0].batch_id, apply_res.batch_id);
-    assert_eq!(hist.batches[0].item_count, 2);
+    assert_eq!(hist.batches[0].item_count, 3);
     assert!(hist.batches[0].reverted_at.is_none());
 
     // 4. Simulate partial failure during undo: temporarily remove tf-wx-1 from MockImmich
@@ -2877,7 +2998,7 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     assert_eq!(st, StatusCode::OK);
     let partial_undo: coordinator::models::TimeFixUndoResponse =
         serde_json::from_value(partial_undo_val).unwrap();
-    assert_eq!(partial_undo.reverted_count, 1);
+    assert_eq!(partial_undo.reverted_count, 2);
     assert_eq!(partial_undo.failed_count, 1);
     assert_eq!(partial_undo.errors.len(), 1);
 
@@ -2914,8 +3035,16 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     assert_eq!(restored_wx.exif_status, ExifStatus::MissingExif);
     {
         let st = mock_state.lock().unwrap();
-        assert!(st.assets["tf-wx-1"].created_at_rfc3339.starts_with("2025-11-01T02:00:00+00:00"));
-        assert!(st.assets["tf-qq-live-vid"].created_at_rfc3339.starts_with("2025-11-01T10:00:00+08:00"));
+        assert!(
+            st.assets["tf-wx-1"]
+                .created_at_rfc3339
+                .starts_with("2025-11-01T02:00:00+00:00")
+        );
+        assert!(
+            st.assets["tf-qq-live-vid"]
+                .created_at_rfc3339
+                .starts_with("2025-11-01T10:00:05+08:00")
+        );
     }
 }
 
@@ -2930,6 +3059,8 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
     let updated_times: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
 
     let tb_c = trashed_batches.clone();
+    let fail_migration = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_handle = fail_migration.clone();
     let ma_c = migrated_albums.clone();
     let ut_c = updated_times.clone();
 
@@ -2961,6 +3092,7 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
             "/api/albums/{id}/assets",
             put(move |axum::extract::Path(id): axum::extract::Path<String>, Json(body): Json<Value>| {
                 let ma = ma_c.clone();
+                let fail = fail_handle.load(std::sync::atomic::Ordering::Relaxed);
                 async move {
                     let ids: Vec<String> = body["ids"]
                         .as_array()
@@ -2968,8 +3100,11 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
                         .iter()
                         .map(|v| v.as_str().unwrap().to_string())
                         .collect();
-                    ma.lock().unwrap().push((id, ids));
-                    Json(json!([]))
+                    if fail {
+                        return Json(json!([{"id":"t1-a","success":false,"error":"permission"}]));
+                    }
+                    ma.lock().unwrap().push((id, ids.clone()));
+                    Json(json!(ids.iter().map(|id| json!({"id":id,"success":true})).collect::<Vec<_>>()))
                 }
             }),
         )
@@ -3068,6 +3203,8 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
                     }
                     Json(json!({ "ok": true }))
                 }
+            }).get(|AxumPath(id): AxumPath<String>| async move {
+                Json(json!({"id":id,"visibility":"timeline","isTrashed":false}))
             }),
         );
 
@@ -3142,31 +3279,85 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
     assert_eq!(t1_g.albums_to_migrate.len(), 1);
     assert_eq!(t1_g.albums_to_migrate[0].id, "alb-extra");
 
-    // 2. Execute all filtered safe duplicates
+    // Unreviewed and stale operations must fail before touching Immich.
+    for payload in [
+        json!({"apply_all_filtered":true,"tier":"all","scan_id":scan.scan_id}),
+        json!({"group_ids":[t1_g.group_id],"scan_id":"old-scan"}),
+        json!({"group_ids":[t1_g.group_id],"scan_id":scan.scan_id,"migrate_albums":false}),
+    ] {
+        let (st, _) = send_json(&app, "POST", "/api/v1/admin/dedup/execute", payload).await;
+        assert!(st.is_client_error());
+    }
+    assert!(trashed_batches.lock().unwrap().is_empty());
     let (st, _) = send_json(
         &app,
         "POST",
         "/api/v1/admin/dedup/execute",
-        json!({ "apply_all_filtered": true, "tier": "all", "migrate_albums": true }),
+        json!({"scan_id":scan.scan_id,"group_ids":[t1_g.group_id]}),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-
-    // Poll until background dedup job finishes
-    let mut final_dd = coordinator::models::DedupJobStatus::default();
-    for _ in 0..40 {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        let (st, v) = send_json(&app, "GET", "/api/v1/admin/dedup/job-status", json!({})).await;
-        assert_eq!(st, StatusCode::OK);
-        final_dd = serde_json::from_value(v).unwrap();
-        if !final_dd.running && final_dd.finished_at.is_some() {
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while engine.dedup_job_status().running {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    })
+    .await
+    .unwrap();
+    assert_eq!(engine.dedup_job_status().migration_failed_count, 1);
+    assert_eq!(engine.dedup_job_status().trashed_count, 0);
+    assert!(trashed_batches.lock().unwrap().is_empty());
+    assert_eq!(
+        engine
+            .store
+            .get_asset("t1-b")
+            .unwrap()
+            .unwrap()
+            .global_status,
+        GlobalStatus::Active
+    );
+    fail_migration.store(false, std::sync::atomic::Ordering::Relaxed);
+    // Review each weak match individually. A completed job invalidates its snapshot.
+    let mut total = 0;
+    for group in &scan.items {
+        let (_, fresh) = send_json(
+            &app,
+            "GET",
+            "/api/v1/admin/dedup/scan?refresh=true",
+            json!({}),
+        )
+        .await;
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/admin/dedup/execute",
+            json!({"group_ids":[group.group_id],"scan_id":fresh["scan_id"]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let mut final_dd = coordinator::models::DedupJobStatus::default();
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let (st, v) = send_json(&app, "GET", "/api/v1/admin/dedup/job-status", json!({})).await;
+            assert_eq!(st, StatusCode::OK);
+            final_dd = serde_json::from_value(v).unwrap();
+            if !final_dd.running && final_dd.finished_at.is_some() {
+                break;
+            }
+        }
+        assert!(!final_dd.running);
+        assert_eq!(final_dd.failed_count, 0, "{:?}", final_dd.last_error);
+        assert_eq!(final_dd.trashed_count, 1);
+        total += final_dd.trashed_count;
     }
-    assert!(!final_dd.running);
-    assert_eq!(final_dd.trashed_count, 4);
-    assert_eq!(final_dd.albums_migrated_count, 1);
-    assert_eq!(final_dd.failed_count, 0);
+    assert_eq!(total, 4);
+    let (status, records) = send_json(&app, "GET", "/api/v1/admin/dedup/history", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(records.as_array().unwrap().len(), 5);
+    assert_eq!(records[4]["state"], "needs_review");
+    assert_eq!(records[4]["trashed_count"], 0);
+    assert_eq!(records[0]["state"], "completed");
+    assert_eq!(records[0]["trashed_count"], 1);
 
     // Confirm album migration called PUT /api/albums/alb-extra/assets with t1-a
     {
@@ -3220,5 +3411,364 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
     }
 }
 
+#[tokio::test]
+async fn admin_token_separates_backup_and_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, engine) = build_test_app("http://127.0.0.1:1".into(), &tmp);
+    let mut cfg = engine.config.clone();
+    cfg.admin_token = Some("admin-only".into());
+    let app = build_router(AppState {
+        engine: Arc::new(SyncEngine::new(
+            cfg,
+            engine.store.clone(),
+            engine.immich.clone(),
+        )),
+    });
+    let (st, _) = send_json(&app, "GET", "/api/v1/admin/logs", json!({})).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let req = Request::builder()
+        .uri("/api/v1/admin/logs")
+        .header(header::AUTHORIZATION, "Bearer admin-only")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
+}
 
+#[test]
+fn bootstrap_protects_new_assets_and_rolls_back_suspicious_pruning() {
+    let store = Store::open_in_memory().unwrap();
+    let make = |id: &str, updated_at| AssetRecord {
+        immich_asset_id: id.into(),
+        raw_sha1: format!("raw-{id}"),
+        media_type: MediaType::Image,
+        mime_type: "image/jpeg".into(),
+        original_filename: format!("{id}.jpg"),
+        file_size: 4,
+        canonical_taken_at: 1,
+        tz_offset_seconds: None,
+        exif_status: ExifStatus::Ok,
+        global_status: GlobalStatus::Active,
+        live_photo_video_id: None,
+        album_name: None,
+        updated_at,
+    };
+    store
+        .upsert_assets_batch(&[make("old", 1), make("during", 12)])
+        .unwrap();
+    assert_eq!(
+        store
+            .upsert_assets_batch_authoritative(&[make("old", 10)], 10)
+            .unwrap()
+            .1,
+        0
+    );
+    assert_eq!(
+        store.get_asset("during").unwrap().unwrap().global_status,
+        GlobalStatus::Active
+    );
+    assert!(
+        store
+            .upsert_assets_batch_authoritative(&[make("partial", 20)], 20)
+            .is_err()
+    );
+    assert!(store.get_asset("partial").unwrap().is_none());
+    assert_eq!(
+        store.get_asset("old").unwrap().unwrap().global_status,
+        GlobalStatus::Active
+    );
+}
 
+#[test]
+fn later_history_blocks_undo_even_if_current_time_matches() {
+    let store = Store::open_in_memory().unwrap();
+    let asset = AssetRecord {
+        immich_asset_id: "asset".into(),
+        raw_sha1: "raw".into(),
+        media_type: MediaType::Image,
+        mime_type: "image/jpeg".into(),
+        original_filename: "test.jpg".into(),
+        file_size: 4,
+        canonical_taken_at: 1,
+        tz_offset_seconds: Some(0),
+        exif_status: ExifStatus::Ok,
+        global_status: GlobalStatus::Active,
+        live_photo_video_id: None,
+        album_name: None,
+        updated_at: 1,
+    };
+    store.upsert_asset(&asset).unwrap();
+    for (batch, from, to) in [("a", 1, 2), ("b", 2, 3), ("c", 3, 2)] {
+        store
+            .apply_asset_time_fix_and_record_history(
+                batch,
+                "asset",
+                "test.jpg",
+                from,
+                0,
+                Some(0),
+                ExifStatus::Ok,
+                to,
+                0,
+                ExifStatus::Ok,
+                "test",
+            )
+            .unwrap();
+    }
+    assert!(
+        !store
+            .can_undo(&store.get_time_fix_batch_items("a").unwrap()[0])
+            .unwrap()
+    );
+    assert!(
+        store
+            .can_undo(&store.get_time_fix_batch_items("c").unwrap()[0])
+            .unwrap()
+    );
+    assert_eq!(store.list_time_fix_batches(1, 1).unwrap()[0].batch_id, "b");
+}
+
+#[tokio::test]
+async fn exact_dedup_requires_current_snapshot_and_preserves_surviving_alias() {
+    let mock = Router::new()
+        .route("/api/albums", get(|| async { Json(json!([])) }))
+        .route("/api/duplicates", get(|| async { Json(json!([])) }))
+        .route("/api/assets/{id}", get(|AxumPath(id): AxumPath<String>| async move {
+            Json(json!({"id":id,"checksum":"a".repeat(40),"visibility":"timeline","isTrashed":false}))
+        }))
+        .route("/api/assets", axum::routing::delete(|Json(body): Json<Value>| async move {
+            assert_eq!(body, json!({"ids":["a"],"force":false}));
+            StatusCode::NO_CONTENT
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(url, &tmp);
+    for id in ["a", "b", "c", "d"] {
+        let live = id == "c";
+        engine
+            .store
+            .upsert_asset(&AssetRecord {
+                immich_asset_id: id.into(),
+                raw_sha1: if id <= "b" {
+                    "a".repeat(40)
+                } else {
+                    "b".repeat(40)
+                },
+                media_type: MediaType::Image,
+                mime_type: "image/jpeg".into(),
+                original_filename: format!("{id}.jpg"),
+                file_size: 1000,
+                canonical_taken_at: 1_720_000_000,
+                tz_offset_seconds: Some(0),
+                exif_status: ExifStatus::Ok,
+                global_status: GlobalStatus::Active,
+                live_photo_video_id: live.then(|| "companion".into()),
+                album_name: None,
+                updated_at: 1_720_000_000,
+            })
+            .unwrap();
+    }
+    let scan = "/api/v1/admin/dedup/scan?refresh=true";
+    let execute = "/api/v1/admin/dedup/execute";
+    let (_, old) = send_json(&app, "GET", scan, json!({})).await;
+    let (_, new) = send_json(&app, "GET", scan, json!({})).await;
+    assert_eq!(new["summary"]["t0_groups"], 2, "{new}");
+    assert_ne!(old["scan_id"], new["scan_id"]);
+    assert_eq!(old["items"], new["items"]);
+    let groups = new["items"].as_array().unwrap();
+    let plain = groups.iter().find(|g| g["protected"] == false).unwrap();
+    let live = groups.iter().find(|g| g["protected"] == true).unwrap();
+    for payload in [
+        json!({"scan_id": old["scan_id"],"group_ids":[plain["group_id"]]}),
+        json!({"scan_id": new["scan_id"],"group_ids":[live["group_id"]]}),
+        json!({"scan_id": new["scan_id"],"apply_all_filtered":true,"tier":"t0"}),
+    ] {
+        assert_eq!(
+            send_json(&app, "POST", execute, payload).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    // The current-thread runtime keeps the new worker queued until we yield.
+    let payload =
+        json!({"scan_id":new["scan_id"],"group_ids":[plain["group_id"]],"keep_asset_id":"b"});
+    engine
+        .start_dedup_execute(serde_json::from_value(payload).unwrap())
+        .await
+        .unwrap();
+    let batch = new["scan_id"].as_str().unwrap();
+    assert!(engine.control_dedup("stale", "pause").is_err());
+    assert!(engine.control_dedup(batch, "pause").unwrap().paused);
+    assert!(!engine.control_dedup(batch, "resume").unwrap().paused);
+    assert!(engine.control_dedup(batch, "cancel").unwrap().cancelled);
+    assert!(engine.control_dedup(batch, "resume").is_err());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while engine.dedup_job_status().running {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(engine.dedup_job_status().trashed_count, 0);
+    let (_, fresh) = send_json(&app, "GET", scan, json!({})).await;
+    let payload =
+        json!({"scan_id":fresh["scan_id"],"group_ids":[plain["group_id"]],"keep_asset_id":"b"});
+    assert_eq!(
+        send_json(&app, "POST", execute, payload).await.0,
+        StatusCode::OK
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while engine.dedup_job_status().running {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        engine.dedup_job_status().trashed_count,
+        1,
+        "{:?}",
+        engine.dedup_job_status()
+    );
+    assert_eq!(
+        engine.store.lookup_asset_by_sha1(&"a".repeat(40)).unwrap(),
+        Some(("b".into(), GlobalStatus::Active))
+    );
+    let group = serde_json::from_value(plain.clone()).unwrap();
+    engine.store.begin_dedup("interrupted", &group).unwrap();
+    drop(app);
+    drop(engine);
+    let reopened = Store::open(&tmp.path().join("coordinator.db")).unwrap();
+    assert_eq!(
+        reopened.dedup_history(i64::MAX).unwrap()[0]["state"],
+        "needs_review"
+    );
+}
+
+#[tokio::test]
+async fn confirm_deletes_retains_plan_on_transient_immich_failure_for_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let put_attempts = Arc::new(AtomicUsize::new(0));
+    let pa = put_attempts.clone();
+
+    let app_mock = Router::new()
+        .route(
+            "/api/server/version",
+            get(|| async { Json(json!({"major": 3, "minor": 4, "patch": 0})) }),
+        )
+        .route(
+            "/api/albums",
+            get(|| async {
+                Json(json!([{ "id": "ret-alb", "albumName": "MeshSync-待复核留存", "assetCount": 0 }]))
+            })
+            .post(|| async {
+                Json(json!({ "id": "ret-alb", "albumName": "MeshSync-待复核留存" }))
+            }),
+        )
+        .route(
+            "/api/albums/{id}/assets",
+            put(|| async { Json(json!([{ "id": "a1", "success": true }])) }),
+        )
+        .route(
+            "/api/assets",
+            put(move || {
+                let pa = pa.clone();
+                async move {
+                    if pa.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (StatusCode::BAD_GATEWAY, Json(json!({ "error": "transient" })))
+                    } else {
+                        (StatusCode::NO_CONTENT, Json(json!({})))
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app_mock).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(format!("http://{addr}"), &tmp);
+    let now = Utc::now().timestamp();
+    engine
+        .store
+        .register_device("dev-retry", coordinator::models::Platform::Android, "RetryPhone")
+        .unwrap();
+    engine
+        .store
+        .upsert_asset(&AssetRecord {
+            immich_asset_id: "a1".into(),
+            raw_sha1: "sha-a1".into(),
+            media_type: MediaType::Image,
+            mime_type: "image/jpeg".into(),
+            original_filename: "IMG_1.jpg".into(),
+            file_size: 100,
+            canonical_taken_at: now - 100,
+            tz_offset_seconds: Some(28800),
+            exif_status: ExifStatus::Ok,
+            global_status: GlobalStatus::Active,
+            live_photo_video_id: None,
+            album_name: None,
+            updated_at: now,
+        })
+        .unwrap();
+    engine
+        .store
+        .upsert_device_asset(&coordinator::models::DeviceAssetRecord {
+            device_id: "dev-retry".into(),
+            local_id: "loc-1".into(),
+            immich_asset_id: "a1".into(),
+            local_sha1: "sha-a1".into(),
+            file_size: 100,
+            modified_at: now - 100,
+            origin: coordinator::models::AssetOrigin::LocalCapture,
+            state: coordinator::models::DeviceAssetState::Present,
+            last_seen_at: now,
+        })
+        .unwrap();
+
+    // Manifest with empty items produces a delete plan for loc-1
+    let (st, m_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/manifest",
+        json!({ "device_id": "dev-retry", "items": [], "scan_complete": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let manifest_id = m_val["manifest_id"].as_str().unwrap().to_string();
+
+    // First confirm-deletes fails transiently at Immich (502)
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/confirm-deletes",
+        json!({ "device_id": "dev-retry", "manifest_id": manifest_id, "local_ids": ["loc-1"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+
+    // Immediate retry with the SAME manifest_id MUST succeed (not 409 stale)
+    let (st, ok_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/confirm-deletes",
+        json!({ "device_id": "dev-retry", "manifest_id": manifest_id, "local_ids": ["loc-1"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok_val["archived_count"], 1);
+
+    // Third call after completion MUST be rejected as consumed/stale (409)
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/confirm-deletes",
+        json!({ "device_id": "dev-retry", "manifest_id": manifest_id, "local_ids": ["loc-1"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}

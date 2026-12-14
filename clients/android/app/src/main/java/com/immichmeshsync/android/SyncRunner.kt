@@ -1,6 +1,10 @@
 package com.immichmeshsync.android
 
 import android.content.Context
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -102,8 +106,10 @@ class SyncController {
         _paused.value = false
     }
 
+    @Volatile var activeApi: CoordinatorApi? = null
     fun cancel() {
         cancelled.set(true)
+        activeApi?.cancelTransfers()
         _paused.value = false
     }
 
@@ -131,6 +137,45 @@ class SyncRunner(
     val progress: StateFlow<SyncProgress> = _progress.asStateFlow()
 
     val controller = SyncController()
+
+    // This journal is private to the app, server and device. It never contains a bearer token.
+    private fun journal(settings: SyncSettings): android.content.SharedPreferences {
+        val scope = settings.serverUrl.trim().trimEnd('/') + "\n" + settings.deviceId
+        val digest = MessageDigest.getInstance("SHA-256").digest(scope.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        return context.getSharedPreferences("pull-ack-$digest", Context.MODE_PRIVATE)
+    }
+
+    private suspend fun recoverAcks(
+        settings: SyncSettings,
+        api: CoordinatorApi,
+        local: Map<String, LocalMediaItem>,
+        onLog: (String) -> Unit,
+    ) {
+        val pending = journal(settings)
+        val items = pending.all.values.mapNotNull { value ->
+            (value as? String)?.let { Json.decodeFromString<AckPulledItemDto>(it) }
+        }
+        for (chunk in items.chunked(30)) {
+            val valid = chunk.filter { row ->
+                controller.checkPauseOrCancel()
+                val item = local[row.localId]
+                item != null && item.fileSize == row.fileSize &&
+                    gallery.computeSha1Hex(item.contentUri).equals(row.localSha1, ignoreCase = true)
+            }
+            if (valid.isNotEmpty()) {
+                val result = withRetry(settings.maxRetries, "恢复落盘确认", onLog) {
+                    api.ackPulled(AckPulledRequest(settings.deviceId, valid, null, null))
+                }
+                check(result.acknowledged == valid.size) { "落盘确认数量不一致" }
+            }
+            // Stale entries go through normal manifest comparison instead of replaying a reused ID.
+            val edit = pending.edit()
+            chunk.forEach { edit.remove(it.localId) }
+            check(edit.commit()) { "清理落盘确认记录失败" }
+            onLog("已补报 " + valid.size + " 项，跳过已变化或不可见的 " + (chunk.size - valid.size) + " 项")
+        }
+    }
 
     private class SpeedTracker(
         private val onUpdate: (totalBytes: Long, speedBps: Double) -> Unit,
@@ -187,7 +232,7 @@ class SyncRunner(
     }
 
     /**
-     * Read-only dry-run scan: registers device, scans local gallery, computes manifest diff,
+     * Preview registers the device, recovers verified pending receipts and computes a manifest diff,
      * and previews the first 30 missing pull assets without modifying anything.
      */
     suspend fun scanAndPreview(
@@ -204,7 +249,7 @@ class SyncRunner(
             baseUrl = settings.serverUrl.trim(),
             token = settings.syncToken.trim(),
             maxConcurrency = settings.maxNetworkConcurrency,
-        )
+        ).also { controller.activeApi = it }
 
         try {
             onLog("🔍 注册设备并连接协调服务...")
@@ -222,8 +267,14 @@ class SyncRunner(
             val availBytes = gallery.availableStorageBytes()
             onLog("扫描完成：本机 ${localItems.size} 项，可用空间 ${formatBytes(availBytes)}")
 
+            val complete = gallery.scanComplete && gallery.hasFullAccess() && localItems.isNotEmpty()
+            if (!complete) onLog("⚠️ 权限或扫描不完整，本次禁止删除传播")
+            if (complete) {
+                recoverAcks(settings, api, localById, onLog)
+            }
             val manifest = api.submitManifestGzip(
                 ManifestRequest(
+                    scanComplete = complete,
                     deviceId = settings.deviceId,
                     availableStorageBytes = availBytes,
                     items = localItems.map {
@@ -289,6 +340,8 @@ class SyncRunner(
                 )
             }
             throw t
+        } finally {
+            controller.activeApi = null
         }
     }
 
@@ -311,7 +364,7 @@ class SyncRunner(
             baseUrl = settings.serverUrl.trim(),
             token = settings.syncToken.trim(),
             maxConcurrency = settings.maxNetworkConcurrency,
-        )
+        ).also { controller.activeApi = it }
         val failedList = Collections.synchronizedList(mutableListOf<FailedSyncItem>())
         val uploadedCounter = AtomicInteger(0)
         val linkedCounter = AtomicInteger(0)
@@ -363,7 +416,9 @@ class SyncRunner(
             }
 
             // 1. Archive confirmed local deletions (with deletion circuit breaker)
-            if (options.enableArchiveDeletes && plan.manifest.deletedCandidates.isNotEmpty()) {
+            val manifestId = plan.manifest.manifestId
+            if (options.enableArchiveDeletes && manifestId != null && gallery.hasFullAccess() &&
+                plan.manifest.deletedCandidates.isNotEmpty()) {
                 gate("处理删除留存", 0, plan.manifest.deletedCandidates.size)
                 val proceed = if (plan.manifest.requiresDeleteConfirm) {
                     onLog("⚠️ 触发删除熔断（${plan.manifest.deletedCandidates.size} 张），等待确认...")
@@ -376,6 +431,7 @@ class SyncRunner(
                         api.confirmDeletes(
                             settings.deviceId,
                             plan.manifest.deletedCandidates.map { it.localId },
+                            manifestId,
                         )
                     }
                     archivedCounter.set(res.archivedCount)
@@ -405,8 +461,9 @@ class SyncRunner(
                 } else {
                 val hashTotal = needHash.size
                 val hashedDone = AtomicInteger(0)
-                val hashSem = Semaphore(settings.hashConcurrency.coerceIn(2, 12))
-                onLog("⚡ 使用 ${settings.hashConcurrency} 线程计算 ${hashTotal} 项流式 SHA-1（含去 EXIF 图像流指纹）并查重...")
+                val budget = (Runtime.getRuntime().maxMemory() / (192L * 1024 * 1024)).toInt().coerceIn(1, 12)
+                val hashSem = Semaphore(settings.hashConcurrency.coerceIn(1, budget))
+                onLog("⚡ 使用 ${settings.hashConcurrency.coerceIn(1, budget)} 线程计算 ${hashTotal} 项流式 SHA-1（含去 EXIF 图像流指纹）并查重...")
                 updateProgress("多线程计算 SHA-1（${settings.hashConcurrency}线程）", 0, hashTotal)
 
                 val toUpload = mutableListOf<LocalMediaItem>()
@@ -596,6 +653,7 @@ class SyncRunner(
                     val dlSem = Semaphore(settings.downloadConcurrency.coerceIn(2, 16))
                     var cursorTakenAt: Long? = null
                     var cursorAssetId: String? = null
+                    val pending = journal(settings)
                     val ackBuffer = mutableListOf<AckPulledItemDto>()
                     var lastAckedTakenAt: Long? = null
                     var lastAckedAssetId: String? = null
@@ -611,17 +669,30 @@ class SyncRunner(
                         val aid = lastAckedAssetId
                         withContext(NonCancellable) {
                             try {
-                                api.ackPulled(
-                                    AckPulledRequest(
+                                val request = AckPulledRequest(
                                         deviceId = settings.deviceId,
                                         items = toSend,
                                         cursorTakenAt = ts,
                                         cursorAssetId = aid,
-                                    )
                                 )
+                                var retries = 0
+                                while (true) {
+                                    try {
+                                        check(api.ackPulled(request).acknowledged == toSend.size) {
+                                            "落盘确认数量不一致"
+                                        }
+                                        break
+                                    } catch (e: java.io.IOException) {
+                                        if (controller.isCancelled() || retries >= settings.maxRetries) throw e
+                                        delay(500L shl retries++)
+                                    }
+                                }
+                                val edit = pending.edit()
+                                toSend.forEach { edit.remove(it.localId) }
+                                check(edit.commit()) { "清理落盘确认记录失败" }
                                 ackBuffer.clear()
                             } catch (t: Throwable) {
-                                onLog("⚠️ 确认断点上报失败（下次同步会自动去重关联）：${t.message}")
+                                onLog("⚠️ 落盘确认失败，待下次完整扫描校验补报：${t.message}")
                             }
                         }
                     }
@@ -678,18 +749,19 @@ class SyncRunner(
                                                 )
                                                 val liveVidId = asset.livePhotoVideoId?.trim().orEmpty()
                                                 if (!asset.mediaType.equals("VIDEO", ignoreCase = true) && liveVidId.isNotEmpty()) {
-                                                    val lvOk = api.downloadLiveVideoToFile(
-                                                        videoAssetId = liveVidId,
-                                                        targetFile = liveMp4Tmp,
-                                                        onBytesTransferred = { speedTracker.add(it) },
-                                                    )
-                                                    if (lvOk) {
-                                                        prepared = gallery.assembleAndroidMotionPhotoIfApplicable(
-                                                            item = asset,
-                                                            prepared = prepared,
-                                                            liveMp4File = liveMp4Tmp,
-                                                        )
+                                                    withRetry(settings.maxRetries, "下载实况伴生视频", onLog) {
+                                                        check(api.downloadLiveVideoToFile(
+                                                            videoAssetId = liveVidId,
+                                                            targetFile = liveMp4Tmp,
+                                                            onBytesTransferred = { speedTracker.add(it) },
+                                                        )) { "实况伴生视频下载失败" }
                                                     }
+                                                    prepared = gallery.assembleAndroidMotionPhotoIfApplicable(
+                                                        item = asset,
+                                                        prepared = prepared,
+                                                        liveMp4File = liveMp4Tmp,
+                                                    )
+                                                    check(prepared.motionPhotoAssembled) { "动态照片合成失败，未写入静态副本" }
                                                     liveMp4Tmp.delete()
                                                 }
                                                 dl to prepared
@@ -748,6 +820,9 @@ class SyncRunner(
                                                 exifPatched = prepared.exifPatched,
                                             )
                                         )
+                                        check(pending.edit().putString(
+                                            inserted.localId, Json.encodeToString(ackBuffer.last())
+                                        ).commit()) { "落盘确认记录写入失败" }
                                         lastAckedTakenAt = asset.canonicalTakenAt
                                         lastAckedAssetId = asset.immichAssetId
 
@@ -773,7 +848,7 @@ class SyncRunner(
                             flushAckBuffer()
                             cursorTakenAt = batch.nextCursorTakenAt
                             cursorAssetId = batch.nextCursorAssetId
-                            onLog("✓ 已按拍摄时间升序安全落盘并确认：${pulledCounter.get()} 项")
+                            if (ackBuffer.isEmpty()) onLog("✓ 已按拍摄时间升序安全落盘并确认：${pulledCounter.get()} 项")
 
                             if (!batch.hasMore) break
                         }
@@ -792,6 +867,9 @@ class SyncRunner(
                         }
                     } finally {
                         flushAckBuffer()
+                        if (ackBuffer.isNotEmpty()) {
+                            failedList.add(FailedSyncItem("确认", "拉取记录", "部分文件落盘后尚未得到服务端确认"))
+                        }
                         dlDir.listFiles()?.forEach { it.delete() }
                     }
                 }
@@ -807,12 +885,14 @@ class SyncRunner(
             updateProgress(summary, pulledCounter.get() + uploadedCounter.get(), pulledCounter.get() + uploadedCounter.get(), SyncRunState.COMPLETED)
         } catch (ce: CancellationException) {
             speedTracker.resetSpeed()
-            onLog("🛑 同步已手动停止（已落盘项均已安全确认）")
+            onLog("🛑 同步已手动停止（未确认项请下次同步核对）")
             updateProgress("已停止（已完成项已安全保存）", _progress.value.current, _progress.value.total, SyncRunState.CANCELLED)
         } catch (t: Throwable) {
             speedTracker.resetSpeed()
             onLog("❌ 同步出错：${t.message}")
             updateProgress("同步出错：${t.message}", _progress.value.current, _progress.value.total, SyncRunState.FAILED)
+        } finally {
+            controller.activeApi = null
         }
     }
 

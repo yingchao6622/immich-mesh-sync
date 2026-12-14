@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import Security
 
 struct SyncSettings: Equatable {
     var serverUrl: String = "http://192.168.1.100:8090"
@@ -34,6 +35,46 @@ final class SettingsStore {
         self.defaults = defaults
     }
 
+    private var tokenQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Bundle.main.bundleIdentifier ?? "ImmichMeshSync",
+            kSecAttrAccount as String: "ims.sync_token"
+        ]
+    }
+
+    private func storeToken(_ token: String) -> Bool {
+        let query = tokenQuery
+        if token.isEmpty {
+            let status = SecItemDelete(query as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(token.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            let item = query.merging(attributes) { _, new in new }
+            return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+        }
+        return status == errSecSuccess
+    }
+
+    private func loadToken() -> String {
+        var query = tokenQuery
+        query[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess, let data = result as? Data {
+            defaults.removeObject(forKey: "ims.sync_token")
+            return String(data: data, encoding: .utf8) ?? ""
+        }
+        guard status == errSecItemNotFound, let old = defaults.string(forKey: "ims.sync_token") else { return "" }
+        if storeToken(old) { defaults.removeObject(forKey: "ims.sync_token") }
+        return old
+    }
+
     func load() -> SyncSettings {
         let deviceId: String
         if let existing = defaults.string(forKey: "ims.device_id"), !existing.isEmpty {
@@ -54,7 +95,7 @@ final class SettingsStore {
 
         return SyncSettings(
             serverUrl: defaults.string(forKey: "ims.server_url") ?? "http://192.168.1.100:8090",
-            syncToken: defaults.string(forKey: "ims.sync_token") ?? "",
+            syncToken: loadToken(),
             deviceId: deviceId,
             deviceName: defaults.string(forKey: "ims.device_name") ?? UIDevice.current.name,
             hashConcurrency: clamp(defaults.integer(forKey: "ims.hash_concurrency"), 2, 12, fallback: 6),
@@ -71,10 +112,12 @@ final class SettingsStore {
         )
     }
 
-    func save(_ s: SyncSettings) {
+    @discardableResult
+    func save(_ s: SyncSettings) -> Bool {
+        guard storeToken(s.syncToken.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+        defaults.removeObject(forKey: "ims.sync_token")
         defaults.set(true, forKey: "ims.initialized")
         defaults.set(s.serverUrl.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "ims.server_url")
-        defaults.set(s.syncToken.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "ims.sync_token")
         defaults.set(s.deviceId, forKey: "ims.device_id")
         defaults.set(s.deviceName.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "ims.device_name")
         defaults.set(min(max(s.hashConcurrency, 2), 12), forKey: "ims.hash_concurrency")
@@ -89,6 +132,7 @@ final class SettingsStore {
         let cleanAlbum = s.defaultUnassignedAlbum.trimmingCharacters(in: .whitespacesAndNewlines)
         defaults.set(cleanAlbum.isEmpty ? "Camera" : cleanAlbum, forKey: "ims.default_unassigned_album")
         defaults.set(s.syncAlbumsOnUpload, forKey: "ims.sync_albums_on_upload")
+        return true
     }
 
     private func clamp(_ value: Int, _ lo: Int, _ hi: Int, fallback: Int) -> Int {
