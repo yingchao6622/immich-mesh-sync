@@ -3644,3 +3644,131 @@ async fn exact_dedup_requires_current_snapshot_and_preserves_surviving_alias() {
         "needs_review"
     );
 }
+
+#[tokio::test]
+async fn confirm_deletes_retains_plan_on_transient_immich_failure_for_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let put_attempts = Arc::new(AtomicUsize::new(0));
+    let pa = put_attempts.clone();
+
+    let app_mock = Router::new()
+        .route(
+            "/api/server/version",
+            get(|| async { Json(json!({"major": 3, "minor": 4, "patch": 0})) }),
+        )
+        .route(
+            "/api/albums",
+            get(|| async {
+                Json(json!([{ "id": "ret-alb", "albumName": "MeshSync-待复核留存", "assetCount": 0 }]))
+            })
+            .post(|| async {
+                Json(json!({ "id": "ret-alb", "albumName": "MeshSync-待复核留存" }))
+            }),
+        )
+        .route(
+            "/api/albums/{id}/assets",
+            put(|| async { Json(json!([{ "id": "a1", "success": true }])) }),
+        )
+        .route(
+            "/api/assets",
+            put(move || {
+                let pa = pa.clone();
+                async move {
+                    if pa.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (StatusCode::BAD_GATEWAY, Json(json!({ "error": "transient" })))
+                    } else {
+                        (StatusCode::NO_CONTENT, Json(json!({})))
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app_mock).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(format!("http://{addr}"), &tmp);
+    let now = Utc::now().timestamp();
+    engine
+        .store
+        .register_device("dev-retry", coordinator::models::Platform::Android, "RetryPhone")
+        .unwrap();
+    engine
+        .store
+        .upsert_asset(&AssetRecord {
+            immich_asset_id: "a1".into(),
+            raw_sha1: "sha-a1".into(),
+            media_type: MediaType::Image,
+            mime_type: "image/jpeg".into(),
+            original_filename: "IMG_1.jpg".into(),
+            file_size: 100,
+            canonical_taken_at: now - 100,
+            tz_offset_seconds: Some(28800),
+            exif_status: ExifStatus::Ok,
+            global_status: GlobalStatus::Active,
+            live_photo_video_id: None,
+            album_name: None,
+            updated_at: now,
+        })
+        .unwrap();
+    engine
+        .store
+        .upsert_device_asset(&coordinator::models::DeviceAssetRecord {
+            device_id: "dev-retry".into(),
+            local_id: "loc-1".into(),
+            immich_asset_id: "a1".into(),
+            local_sha1: "sha-a1".into(),
+            file_size: 100,
+            modified_at: now - 100,
+            origin: coordinator::models::AssetOrigin::LocalCapture,
+            state: coordinator::models::DeviceAssetState::Present,
+            last_seen_at: now,
+        })
+        .unwrap();
+
+    // Manifest with empty items produces a delete plan for loc-1
+    let (st, m_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/manifest",
+        json!({ "device_id": "dev-retry", "items": [], "scan_complete": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let manifest_id = m_val["manifest_id"].as_str().unwrap().to_string();
+
+    // First confirm-deletes fails transiently at Immich (502)
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/confirm-deletes",
+        json!({ "device_id": "dev-retry", "manifest_id": manifest_id, "local_ids": ["loc-1"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+
+    // Immediate retry with the SAME manifest_id MUST succeed (not 409 stale)
+    let (st, ok_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/confirm-deletes",
+        json!({ "device_id": "dev-retry", "manifest_id": manifest_id, "local_ids": ["loc-1"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok_val["archived_count"], 1);
+
+    // Third call after completion MUST be rejected as consumed/stale (409)
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/sync/confirm-deletes",
+        json!({ "device_id": "dev-retry", "manifest_id": manifest_id, "local_ids": ["loc-1"] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}

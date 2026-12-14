@@ -45,6 +45,7 @@ fn detect_heif_converter() -> Option<&'static str> {
     })
 }
 
+#[derive(Clone)]
 struct DeletePlan {
     id: String,
     created: std::time::Instant,
@@ -496,15 +497,16 @@ impl SyncEngine {
             .map_err(|_| AppError::Conflict("后台维护任务运行中，请稍后重试".into()))?;
         let stale = || AppError::Conflict("删除预览已失效或设备映射改变，请重新扫描".into());
         let plan = {
-            let mut plans = self.delete_plans.lock().map_err(|_| stale())?;
+            let plans = self.delete_plans.lock().map_err(|_| stale())?;
             let plan = plans.get(&req.device_id).ok_or_else(stale)?;
             if Some(&plan.id) != req.manifest_id.as_ref()
                 || plan.created.elapsed() > Duration::from_secs(900)
             {
                 return Err(stale());
             }
-            plans.remove(&req.device_id).ok_or_else(stale)?
+            plan.clone()
         };
+        let plan_id = plan.id.clone();
         let store = self.store.clone();
         let did = req.device_id.clone();
         let lids = req.local_ids;
@@ -538,12 +540,18 @@ impl SyncEngine {
         let album_id = self.immich.archive_and_add_to_retention(&asset_ids).await?;
 
         let store = self.store.clone();
-        let did = req.device_id;
+        let did = req.device_id.clone();
         let archived_count = tokio::task::spawn_blocking(move || {
             store.mark_confirmed_deletes(&did, &pairs)
         })
         .await
         .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
+
+        if let Ok(mut plans) = self.delete_plans.lock()
+            && plans.get(&req.device_id).is_some_and(|p| p.id == plan_id)
+        {
+            plans.remove(&req.device_id);
+        }
 
         Ok(ConfirmDeletesResponse {
             archived_count,
