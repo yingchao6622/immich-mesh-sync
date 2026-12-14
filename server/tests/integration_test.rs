@@ -401,6 +401,7 @@ fn build_test_app(
         delete_circuit_breaker_abs: 50,
         delete_circuit_breaker_ratio: 0.05,
         default_tz_offset_seconds: 28800,
+        audit_max_mib: 128,
         auto_bootstrap_interval_mins: 0,
     };
     let store = Arc::new(Store::open(&cfg.db_path()).unwrap());
@@ -3922,7 +3923,7 @@ async fn exact_dedup_requires_current_snapshot_and_preserves_surviving_alias() {
             current["scan_id"].as_str().unwrap()
         );
         let (_, report) = send_json(&app, "GET", &path, json!({})).await;
-        assert_eq!(report["schema"], "mesh-dedup-v5");
+        assert_eq!(report["schema"], "mesh-dedup-v6");
         assert_eq!(report["last_job"]["failure_groups"][reason], 1);
         assert!(report["last_job"].get("last_error").is_none());
     }
@@ -4403,6 +4404,14 @@ async fn original_audit_resumes_and_binds_grade_a_to_preview_and_live_bytes() {
     let (app, engine) = build_test_app(url, &tmp);
     let (_, after) = send_json(&app, "GET", scan, json!({})).await;
     assert_eq!(after["summary"]["audits"]["motion_video"], 1, "{after}");
+    assert_eq!(after["summary"]["audit_max_mib"],128);
+    let (_, protected) = send_json(&app,"GET",&format!("{scan}?evidence=protected_media"),json!({})).await;
+    assert_eq!(protected["total_matched"],1);
+    assert_eq!(protected["items"][0]["grade"],"X");
+    let (_, failed) = send_json(&app,"GET",&format!("{scan}?evidence=failed"),json!({})).await;
+    assert_eq!(failed["total_matched"],0);
+    let (status,_) = send_json(&app,"POST",audit,json!({"scan_id":after["scan_id"],"action":"retry_limit","count":100})).await;
+    assert_eq!(status,StatusCode::BAD_REQUEST);
     assert_eq!(after["summary"]["grades"]["A"], 1, "{after}");
     let (_, clock) = send_json(
         &app,

@@ -8,19 +8,102 @@ use std::sync::{
 };
 use std::time::Duration;
 
-const MAX_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct Runtime {
     pause: AtomicBool,
-    started: Mutex<Option<std::time::Instant>>,
+
     downloaded: AtomicUsize,
     retries: AtomicUsize,
     stalled: AtomicBool,
-    progress: Mutex<(usize, usize, usize, bool)>,
+    progress: Mutex<Progress>,
     pub(super) preview: Mutex<Option<(String, String)>>,
     pub(super) phase: AtomicUsize,
     pub(in crate::syncengine) sources: Mutex<Option<super::Sources>>,
 }
+#[derive(Default)]
+struct Progress {
+    started: Option<std::time::Instant>,
+    elapsed: u64,
+    total: usize,
+    done: usize,
+    blocked: usize,
+    running: bool,
+    outcomes: BTreeMap<&'static str, usize>,
+    mode: &'static str,
+    stop_reason: Option<&'static str>,
+}
+
+pub(super) fn outcome(code: &str) -> &'static str {
+    match code {
+        "verified" => "verified",
+        "pending" => "pending",
+        "live" | "jpeg_mpf" | "animated_png" | "motion_metadata" | "motion_video" => {
+            "protected_media"
+        }
+        "over_limit" => "over_limit",
+        "temp_error" | "read_error" | "timeout" | "busy" => "unavailable",
+        "format" | "payload_unsupported" => "unsupported",
+        _ => "invalid",
+    }
+}
+
+pub(super) fn size_bin(g: &DedupGroup) -> &'static str {
+    match g
+        .items
+        .iter()
+        .map(|m| m.file_size)
+        .max()
+        .unwrap_or_default()
+    {
+        ..=0 => "unknown",
+        1..=4_194_304 => "up_to_4",
+        4_194_305..=16_777_216 => "4_to_16",
+        16_777_217..=33_554_432 => "16_to_32",
+        33_554_433..=134_217_728 => "32_to_128",
+        _ => "over_128",
+    }
+}
+
+// Pick one group per stratum per round. Group IDs hash sorted membership, so
+// neither page order nor largest-first display order selects the first sample.
+fn queue(groups: &[DedupGroup], positions: Vec<usize>, action: &str, limit: usize) -> Vec<usize> {
+    let mut bins = BTreeMap::new();
+    for i in positions {
+        let g = &groups[i];
+        if g.tier != "T1" || g.protected {
+            continue;
+        }
+        let include = match action {
+            "retry_limit" => g.audit == "over_limit" && g.retry_limit,
+            "retry" if g.audit == "over_limit" => g.retry_limit,
+            "retry" => {
+                failed(g) && g.audit != "invalid_index" && outcome(&g.audit) != "protected_media"
+            }
+            "start" => g.audit == "pending",
+            _ => false,
+        };
+        if !include {
+            continue;
+        }
+        let Some(first) = g.items.first() else {
+            continue;
+        };
+        let key = (
+            size_bin(g),
+            diagnostics::format_kind(&first.original_filename),
+            diagnostics::time_bin(g),
+        );
+        bins.entry(key).or_insert_with(Vec::new).push(i);
+    }
+    let mut ranked = Vec::new();
+    for bucket in bins.values_mut() {
+        bucket.sort_unstable_by_key(|&i| &groups[i].group_id);
+        ranked.extend(bucket.iter().copied().enumerate());
+    }
+    ranked.sort_unstable_by_key(|&(round, i)| (round, &groups[i].group_id));
+    ranked.into_iter().take(limit).map(|(_, i)| i).collect()
+}
+
 fn key(g: &DedupGroup, tz: i32) -> String {
     let mut hash = Sha1::new();
     hash.update(tz.to_le_bytes());
@@ -65,6 +148,7 @@ pub(super) fn classify(
     db: &HashMap<String, DedupAssetRow>,
     saved: &HashMap<String, String>,
     tz: i32,
+    max_mib: usize,
 ) {
     g.grade = if g.protected || !g.conflicts.is_empty() {
         "X"
@@ -106,6 +190,9 @@ pub(super) fn classify(
         } else if eligible(g, &a) {
             g.grade = "A".into();
         }
+        // V4/V5 used a fixed 32 MiB cap. Do not repeatedly enqueue files
+        // that already exceeded the current cap ahead of untried groups.
+        g.retry_limit = a.status == "over_limit" && a.exceeded_mib.unwrap_or(32) < max_mib;
         g.audit = a.status;
         g.differences = a.differences;
         let mut members: Vec<_> = g.items.iter_mut().collect();
@@ -324,9 +411,14 @@ struct Inspection {
     fields: Vec<Option<String>>,
     normalized: String,
 }
-fn inspect(bytes: &[u8], item: &DedupAssetItem, tz: i32) -> Result<Inspection, &'static str> {
+fn inspect(
+    bytes: &[u8],
+    digest: &str,
+    item: &DedupAssetItem,
+    tz: i32,
+) -> Result<Inspection, &'static str> {
     let (raw, payload) = item.expected.as_ref().ok_or("invalid_index")?;
-    if !hex::encode(Sha1::digest(bytes)).eq_ignore_ascii_case(raw) {
+    if !digest.eq_ignore_ascii_case(raw) {
         return Err("raw_mismatch");
     }
     let mut segments = Segments::default();
@@ -415,36 +507,41 @@ fn inspect(bytes: &[u8], item: &DedupAssetItem, tz: i32) -> Result<Inspection, &
 }
 
 impl SyncEngine {
-    async fn inspect_original(&self, item: &DedupAssetItem) -> Result<Inspection, &'static str> {
+    async fn inspect_original(
+        &self,
+        item: &DedupAssetItem,
+        background: bool,
+    ) -> Result<Inspection, &'static str> {
+        let permit = tokio::time::timeout(Duration::from_secs(30), self.media_slot())
+            .await
+            .map_err(|_| "busy")?
+            .map_err(|_| "busy")?;
         let read = async {
-            let permit = self.media_slot().await.map_err(|_| "busy")?;
             let resp = self
                 .immich
                 .download_original(&item.immich_asset_id)
                 .await
                 .map_err(|_| "read_error")?;
-            let bytes =
-                crate::immich::bounded_body(resp, MAX_BYTES)
-                    .await
-                    .map_err(|e| match e {
-                        AppError::BadRequest(_) => "over_limit",
-                        _ => "read_error",
-                    })?;
-            self.audit
-                .downloaded
-                .fetch_add(bytes.len(), Ordering::Relaxed);
-            let item = item.clone();
-            let tz = self.config.default_tz_offset_seconds;
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                inspect(&bytes, &item, tz)
-            })
+            audit_body::receive(
+                resp,
+                self.config.audit_max_mib * 1024 * 1024,
+                &self.config.temp_dir(),
+                background.then_some(&self.audit.downloaded),
+            )
             .await
-            .map_err(|_| "inspect_error")?
         };
-        tokio::time::timeout(Duration::from_secs(30), read)
+        let (body, digest) = tokio::time::timeout(Duration::from_secs(120), read)
             .await
-            .map_err(|_| "timeout")?
+            .map_err(|_| "timeout")??;
+        let item = item.clone();
+        let tz = self.config.default_tz_offset_seconds;
+        // Never abandon a blocking parser on a network timeout and start a second copy.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            body.inspect(|bytes| inspect(bytes, &digest, &item, tz))
+        })
+        .await
+        .map_err(|_| "inspect_error")?
     }
 
     async fn audit_group(&self, g: &DedupGroup, retry: bool) -> AppResult<OriginalAudit> {
@@ -456,7 +553,7 @@ impl SyncEngine {
         let mut items: Vec<_> = g.items.iter().collect();
         items.sort_by_key(|m| &m.immich_asset_id);
         for m in items {
-            let mut result = self.inspect_original(m).await;
+            let mut result = self.inspect_original(m, retry).await;
             if retry {
                 for seconds in [1, 3] {
                     if !matches!(result, Err("busy" | "timeout" | "read_error"))
@@ -466,12 +563,15 @@ impl SyncEngine {
                     }
                     self.audit.retries.fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(Duration::from_secs(seconds)).await;
-                    result = self.inspect_original(m).await;
+                    result = self.inspect_original(m, retry).await;
                 }
             }
             match result {
                 Ok(result) => checks.push(result),
                 Err(reason) => {
+                    if reason == "over_limit" {
+                        a.exceeded_mib = Some(self.config.audit_max_mib);
+                    }
                     a.status = reason.into();
                     break;
                 }
@@ -537,13 +637,14 @@ impl SyncEngine {
     }
 
     pub(super) fn audit_running(&self) -> bool {
-        self.audit.progress.lock().unwrap().3
+        self.audit.progress.lock().unwrap().running
     }
 
     pub(crate) fn audit_status(&self) -> Value {
-        let (total, done, blocked, running) = *self.audit.progress.lock().unwrap();
-        json!({"total":total,"done":done,"blocked":blocked,"running":running,
-            "elapsed":self.audit.started.lock().unwrap().map(|t|t.elapsed().as_secs()),
+        let p = self.audit.progress.lock().unwrap();
+        json!({"total":p.total,"done":p.done,"blocked":p.blocked,"running":p.running,
+            "outcomes":p.outcomes,"mode":p.mode,"stop_reason":p.stop_reason,"max_mib":self.config.audit_max_mib,
+            "elapsed":p.started.map_or(p.elapsed,|t|t.elapsed().as_secs()),
             "downloaded":self.audit.downloaded.load(Ordering::Relaxed),
             "stalled":self.audit.stalled.load(Ordering::Acquire),
             "retries":self.audit.retries.load(Ordering::Relaxed),
@@ -563,7 +664,10 @@ impl SyncEngine {
             self.audit.pause.store(true, Ordering::Release);
             return Ok(self.audit_status());
         }
-        if !matches!(action, "start" | "retry") || !(1..=500).contains(&count) || delay_ms > 5000 {
+        if !matches!(action, "start" | "retry" | "retry_limit")
+            || !(1..=500).contains(&count)
+            || delay_ms > 5000
+        {
             return Err(AppError::BadRequest(
                 "每批 1–500 组，间隔上限 5000 ms".into(),
             ));
@@ -588,26 +692,32 @@ impl SyncEngine {
             .as_ref()
             .map(|f| filter_positions(&cache.groups, f))
             .unwrap_or_else(|| (0..cache.groups.len()).collect());
-        let queue: Vec<_> = positions
-            .into_iter()
-            .filter(|&i| {
-                let g = &cache.groups[i];
-                g.tier == "T1"
-                    && !g.protected
-                    && if action == "retry" {
-                        failed(g) && g.audit != "invalid_index"
-                    } else {
-                        g.audit == "pending"
-                    }
-            })
-            .take(if continuous { usize::MAX } else { count })
-            .collect();
+        let queue = queue(
+            &cache.groups,
+            positions,
+            action,
+            if continuous { usize::MAX } else { count },
+        );
         if queue.is_empty() {
-            return Err(AppError::BadRequest("当前范围没有符合条件的 T1 组".into()));
+            let msg = if action == "retry_limit" {
+                "当前范围没有可重试的超限组，已在当前或更高上限复核过的组会跳过"
+            } else {
+                "当前范围没有符合条件的 T1 组"
+            };
+            return Err(AppError::BadRequest(msg.into()));
         }
         let total = queue.len();
-        *self.audit.progress.lock().unwrap() = (total, 0, 0, true);
-        *self.audit.started.lock().unwrap() = Some(std::time::Instant::now());
+        *self.audit.progress.lock().unwrap() = Progress {
+            total,
+            started: Some(std::time::Instant::now()),
+            running: true,
+            mode: match action {
+                "retry_limit" => "retry_limit",
+                "retry" => "retry",
+                _ => "stratified",
+            },
+            ..Default::default()
+        };
         self.audit.downloaded.store(0, Ordering::Relaxed);
         self.audit.retries.store(0, Ordering::Relaxed);
         self.audit.stalled.store(false, Ordering::Release);
@@ -620,7 +730,9 @@ impl SyncEngine {
             struct Finish<'a>(&'a Runtime);
             impl Drop for Finish<'_> {
                 fn drop(&mut self) {
-                    self.0.progress.lock().unwrap().3 = false;
+                    let mut p = self.0.progress.lock().unwrap();
+                    p.running = false;
+                    p.elapsed = p.started.take().map_or(0, |t| t.elapsed().as_secs());
                 }
             }
             let _finish = Finish(&engine.audit);
@@ -645,7 +757,16 @@ impl SyncEngine {
                 };
                 done += 1;
                 blocked += usize::from(a.status != "verified");
-                *engine.audit.progress.lock().unwrap() = (total, done, blocked, true);
+                {
+                    let mut p = engine.audit.progress.lock().unwrap();
+                    p.done = done;
+                    p.blocked = blocked;
+                    *p.outcomes.entry(outcome(&a.status)).or_default() += 1;
+                }
+                if a.status == "temp_error" {
+                    event = "audit_storage_error";
+                    break;
+                }
                 if done == total {
                     event = "audit_end";
                     break;
@@ -671,6 +792,7 @@ impl SyncEngine {
                     tokio::task::yield_now().await;
                 }
             }
+            engine.audit.progress.lock().unwrap().stop_reason = Some(event);
             engine.store.dedup_event(event, total, done, blocked);
         });
         Ok(self.audit_status())
@@ -680,6 +802,44 @@ impl SyncEngine {
 #[cfg(test)]
 mod tests {
     use super::structure;
+    #[test]
+    fn queue_balances_strata_and_limits_retries_to_explicit_scope() {
+        use super::*;
+        let make = |id: &str, status: &str, size: i64, name: &str, span: u64| -> DedupGroup {
+            serde_json::from_value(json!({
+                "group_id":id,"grade":"B","retry_limit":id=="6","audit":status,"differences":[],"conflicts":[],
+                "metadata_complete":true,"protected":false,"tier":"T1","rule":"payload",
+                "time_span_seconds":span,"match_reason":"","media_type":"IMAGE","keep_asset_id":"a",
+                "trash_asset_ids":["b"],"reclaimable_bytes":size,"albums_to_migrate":[],
+                "items":[{"immich_asset_id":"a","original_filename":name,"media_type":"IMAGE","file_size":size,
+                "width":100,"height":100,"taken_at":100,"tz_offset_seconds":0,"exif_status":"OK",
+                "albums":[],"has_time_anomaly":false,"keep":true,"decision_reason":"","reason_code":"",
+                "time_confidence":0,"exif_fields":0}]
+            })).unwrap()
+        };
+        let groups = vec![
+            make("0", "pending", 50_000_000, "a.jpg", 0),
+            make("1", "pending", 50_000_000, "a.jpg", 0),
+            make("2", "pending", 50_000_000, "a.jpg", 0),
+            make("3", "pending", 1000, "a.jpg", 0),
+            make("4", "pending", 1000, "a.png", 0),
+            make("5", "pending", 1000, "a.jpg", 28800),
+            make("6", "over_limit", 50_000_000, "a.jpg", 0),
+            make("7", "jpeg_mpf", 10, "a.jpg", 0),
+            make("8", "timeout", 10, "a.jpg", 0),
+            make("9", "live", 10, "a.jpg", 0),
+            make("10", "over_limit", 200_000_000, "a.jpg", 0),
+        ];
+        let all = || (0..groups.len()).collect();
+        assert_eq!(queue(&groups, all(), "start", 4), vec![0, 3, 4, 5]);
+        assert_eq!(queue(&groups, all(), "start", 100), vec![0, 3, 4, 5, 1, 2]);
+        assert_eq!(queue(&groups, all(), "retry_limit", 20), vec![6]);
+        assert!(queue(&groups, vec![7, 8], "retry_limit", 20).is_empty());
+        assert_eq!(queue(&groups, all(), "retry", 20), vec![6, 8]);
+        assert_eq!(outcome("jpeg_mpf"), "protected_media");
+        assert_eq!(outcome("raw_mismatch"), "invalid");
+    }
+
     #[test]
     fn xmp_differences_are_detected_without_exporting_values() {
         let parse = |value: &str| {

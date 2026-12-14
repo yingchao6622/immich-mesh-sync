@@ -16,6 +16,7 @@ use crate::store::DedupAssetRow;
 use super::SyncEngine;
 
 pub(crate) mod audit;
+mod audit_body;
 mod diagnostics;
 use diagnostics::{ScanStats, timed};
 
@@ -275,6 +276,7 @@ fn build_dedup_group(
     }
     let group_id = format!("{tier}-{}", hex::encode(Sha1::digest(ids.join("\0"))));
     Some(DedupGroup {
+        retry_limit: false,
         grade: String::new(),
         audit: String::new(),
         differences: vec![],
@@ -331,9 +333,13 @@ fn filter_positions(groups: &[DedupGroup], filters: &DedupFilters) -> Vec<usize>
                         .differences
                         .iter()
                         .any(|k| k == "XMP 内容" || k == "XMP 长度"),
-                    "shift_8h" => g.items.iter().all(|m| m.taken_at > 0) && g.time_span_seconds.abs_diff(28800) <= 60,
+                    "shift_8h" => diagnostics::time_bin(g) == "shift_8h",
                     "pending" => g.audit == "pending",
-                    "failed" => audit::failed(g),
+                    "failed" => audit::failed(g) && audit::outcome(&g.audit) != "protected_media",
+                    "over_limit" | "protected_media" | "unavailable" | "unsupported" | "invalid" => {
+                        g.tier == "T1" && audit::outcome(&g.audit) == kind
+                    }
+                    "jpeg_mpf" | "jpeg_trailer" => g.audit == kind,
                     "trusted" | "uncertain" | "conflict" => g
                         .items
                         .iter()
@@ -364,7 +370,7 @@ fn filter_positions(groups: &[DedupGroup], filters: &DedupFilters) -> Vec<usize>
             }
             if let Some(time) = &filters.time {
                 let matches = match time {
-                    DedupTime::Shift8h => g.time_span_seconds.abs_diff(8 * 3600) <= 60,
+                    DedupTime::Shift8h => diagnostics::time_bin(g) == "shift_8h",
                     DedupTime::Same => g.time_span_seconds == 0,
                     DedupTime::Anomaly => g.items.iter().any(|m| m.has_time_anomaly),
                 };
@@ -450,6 +456,7 @@ fn summarize_dedup_groups(
         *summary.rule_counts.entry(g.rule).or_default() += 1;
         *summary.grades.entry(g.grade.clone()).or_default() += 1;
         if g.tier == "T1" {
+            summary.retryable_over_limit += usize::from(g.retry_limit);
             *summary.audits.entry(g.audit.clone()).or_default() += 1;
         }
         summary.conflict_groups += usize::from(!g.conflicts.is_empty());
@@ -983,7 +990,7 @@ impl SyncEngine {
                     .get(&i.immich_asset_id)
                     .is_some_and(|r| r.live_photo_video_id.is_some())
             });
-            audit::classify(g, &db_by_id, &saved, default_tz);
+            audit::classify(g, &db_by_id, &saved, default_tz, self.config.audit_max_mib);
         }
         stats.finish("sort_and_protect", &mut phase);
         let diagnostics = diagnostics::collect(&groups, &db_by_id, stats);
@@ -992,6 +999,7 @@ impl SyncEngine {
         let summary = summarize_dedup_groups(
             &groups,
             DedupScanSummary {
+                audit_max_mib: self.config.audit_max_mib,
                 reused_sources,
                 priority,
                 scanned_at,
@@ -1171,7 +1179,7 @@ impl SyncEngine {
             plan.pending_metadata += usize::from(!g.metadata_complete);
             plan.needs_review += usize::from(g.tier != "T0" && !auto && chosen.is_none());
             plan.large_groups += usize::from(g.tier == "T1" && g.items.len() >= 10);
-            plan.shift_8h += usize::from(g.time_span_seconds.abs_diff(28800) <= 60);
+            plan.shift_8h += usize::from(diagnostics::time_bin(g) == "shift_8h");
             let mut group = std::borrow::Cow::Borrowed(g);
             if let Some(id) = chosen {
                 let keep = g

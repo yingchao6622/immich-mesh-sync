@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub audit_max_mib: usize,
     pub bind_addr: String,
     pub data_dir: PathBuf,
     pub sync_token: String,
@@ -67,7 +68,14 @@ impl Config {
         if admin_token.as_deref() == Some(sync_token.trim()) {
             return Err("ADMIN_TOKEN must differ from SYNC_TOKEN".into());
         }
+        let audit_max_mib = env::var("DEDUP_AUDIT_MAX_MIB")
+            .unwrap_or_else(|_| "128".into())
+            .parse::<usize>()
+            .ok()
+            .filter(|v| (1..=512).contains(v))
+            .ok_or("DEDUP_AUDIT_MAX_MIB must be between 1 and 512")?;
         Ok(Self {
+            audit_max_mib,
             bind_addr,
             data_dir,
             sync_token,

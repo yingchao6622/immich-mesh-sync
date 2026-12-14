@@ -66,7 +66,7 @@ fn valid_hash(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn format_kind(name: &str) -> &'static str {
+pub(super) fn format_kind(name: &str) -> &'static str {
     let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
     match ext.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => "jpeg",
@@ -92,7 +92,7 @@ fn origin(row: Option<&DedupAssetRow>) -> &'static str {
     }
 }
 
-fn time_bin(g: &DedupGroup) -> &'static str {
+pub(super) fn time_bin(g: &DedupGroup) -> &'static str {
     if g.items.iter().any(|m| m.taken_at <= 0) {
         return "unknown";
     }
@@ -280,6 +280,8 @@ struct Target {
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Diagnostics {
+    size_outcomes: BTreeMap<&'static str, Counts>,
+    clock_direction: Counts,
     differences: BTreeMap<String, usize>,
     xmp_categories: BTreeMap<String, usize>,
     time_offsets: BTreeMap<String, usize>,
@@ -377,7 +379,30 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
     let mut differences = BTreeMap::new();
     let mut xmp_categories = BTreeMap::new();
     let mut time_offsets = BTreeMap::new();
+    let mut size_outcomes = BTreeMap::<_, Counts>::new();
+    let mut clock_direction = Counts::default();
     for g in groups {
+        if g.tier == "T1" {
+            count(
+                size_outcomes.entry(super::audit::size_bin(g)).or_default(),
+                super::audit::outcome(&g.audit),
+            );
+            for m in &g.items {
+                if let Some(e) = &m.evidence {
+                    let direction = match e.original_time {
+                        Some(_) if e.offset.is_none() => "assumed_zone",
+                        Some(t) if m.taken_at > 0 => match m.taken_at.saturating_sub(t) {
+                            -28860..=-28740 => "library_minus_8h",
+                            28740..=28860 => "library_plus_8h",
+                            -60..=60 => "aligned",
+                            _ => "other",
+                        },
+                        _ => "unknown",
+                    };
+                    count(&mut clock_direction, direction);
+                }
+            }
+        }
         for name in &g.differences {
             *differences.entry(name.clone()).or_default() += 1;
         }
@@ -533,6 +558,8 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
         .collect();
     scan.finish("diagnostics", &mut start);
     Diagnostics {
+        size_outcomes,
+        clock_direction,
         differences,
         xmp_categories,
         time_offsets,
@@ -569,7 +596,8 @@ impl SyncEngine {
         summary["immich_no_new_candidates"] = legacy.unwrap_or_default();
         let job = self.dedup_job_status();
         Ok(json!({
-            "schema":"mesh-dedup-v5",
+            "schema":"mesh-dedup-v6",
+            "audit_run":self.audit_status(),
             "timeline":self.store.dedup_timeline()?,
             "environment":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"version":env!("CARGO_PKG_VERSION")},
             "last_job":job.scan_id.as_ref().map(|_| json!({

@@ -854,6 +854,10 @@ pub struct DedupScanQuery {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DedupScanSummary {
+    #[serde(default)]
+    pub audit_max_mib: usize,
+    #[serde(default)]
+    pub retryable_over_limit: usize,
     pub grades: std::collections::BTreeMap<String, usize>,
     pub audits: std::collections::BTreeMap<String, usize>,
     pub reused_sources: bool,
@@ -913,6 +917,8 @@ pub struct OriginalEvidence {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OriginalAudit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exceeded_mib: Option<usize>,
     pub status: String,
     pub differences: Vec<String>,
     pub members: Vec<OriginalEvidence>,
@@ -921,6 +927,8 @@ pub struct OriginalAudit {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupGroup {
+    #[serde(default)]
+    pub retry_limit: bool,
     pub grade: String,
     pub audit: String,
     pub differences: Vec<String>,

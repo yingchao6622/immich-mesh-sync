@@ -675,14 +675,15 @@
         </div>
         <details style="margin:10px 0">
           <summary style="cursor:pointer">T1 原图复核 · <span id="auditSummary">等待扫描</span></summary>
-          <p class="muted">逐组保存结果，单项上限 32 MiB。连续复核可关闭网页，容器重启后请重新选择范围并继续。读取原图可能产生大量流量，不会修改 Immich。</p>
+          <p class="muted">按文件大小、格式和时间差分层轮选，逐组保存。单文件上限 <span id="auditLimit">—</span> MiB，超过 8 MiB 需临时磁盘空间。连续复核可关闭网页，容器重启后请重新选择范围并继续。读取原图可能产生大量流量，不会修改 Immich。</p>
           <div class="actions-row">
             <label>范围 <select class="select" id="auditScope"><option value="all">全库 T1</option><option value="filtered">当前筛选的 T1（跨页）</option></select></label>
             <label><input type="checkbox" id="auditContinuous"> 连续复核到结束</label>
             <label>组间间隔 <select id="auditDelay" class="select"><option value="0">不限速</option><option value="500">0.5 秒</option><option value="2000">2 秒</option><option value="5000">5 秒</option></select></label>
             <label>每批 <input id="auditSize" type="number" class="tf-mini-input" min="1" max="500" value="20" style="width:72px"> 组</label>
             <button id="auditStart" class="btn sm primary">开始 / 继续待检</button>
-            <button id="auditRetry" class="btn sm">重试隔离组</button>
+            <button id="auditRetryLimit" class="btn sm">仅重试超限组</button>
+            <button id="auditRetry" class="btn sm">重试未通过组（跳过保护项）</button>
             <button id="auditPause" class="btn sm" disabled>组间暂停</button>
           </div>
         </details>
@@ -764,10 +765,17 @@
           </select>
           <select id="ddEvidence" class="select" aria-label="复核证据">
             <option value="">全部证据</option><option value="pending">待原图复核</option>
-            <option value="failed">原图复核失败</option><option value="id">仅凭 ID 排序</option>
+            <option value="over_limit">超出复核上限</option>
+            <option value="unavailable">读取或临时存储失败</option>
+            <option value="protected_media">受保护媒体（T1）</option>
+            <option value="jpeg_mpf">多图 JPEG（MPF）</option>
+            <option value="jpeg_trailer">JPEG 尾部附加数据</option>
+            <option value="unsupported">暂不支持验证</option>
+            <option value="invalid">结构、索引或校验异常</option>
+            <option value="failed">全部未通过（不含保护项）</option><option value="id">仅凭 ID 排序</option>
             <option value="anomaly">全组时间异常</option><option value="rewrite">含 2858 B XMP</option>
             <option value="trusted">含高可信时间</option><option value="conflict">含时间冲突</option>
-            <option value="xmp_diff">XMP 差异</option><option value="shift_8h">时间相差约 8 小时</option>
+            <option value="xmp_diff">XMP 差异</option>
             <option value="uncertain">含不确定时间</option>
           </select>
           <select id="ddProtection" class="select" aria-label="保护状态">
@@ -2312,22 +2320,25 @@
     let ddProtected = 0;
     let ddConflicts = 0;
     const ddBlocked = g => g.grade==="X" || g.protected || g.conflicts.length > 0;
-    const auditLabel = code => ({pending:"原图待检",verified:"载荷已复核",live:"实况保护",invalid_index:"索引无效或不唯一",
+    const auditLabel = code => ({protected_media:"受保护媒体",unavailable:"读取或存储失败",unsupported:"暂不支持",invalid:"校验异常",
+      busy:"读取通道繁忙",temp_error:"临时存储失败",inspect_error:"解析失败",pending:"原图待检",verified:"载荷已复核",live:"实况保护",invalid_index:"索引无效或不唯一",
       jpeg_trailer:"JPEG 尾部附加数据",motion_video:"尾部视频",motion_metadata:"动态照片标记",jpeg_mpf:"多图 JPEG",
       jpeg_truncated:"JPEG 截断",jpeg_segment:"JPEG 段异常",jpeg_marker:"JPEG 标记异常",jpeg_no_scan:"JPEG 缺图像流",
       png_header:"PNG 头异常",png_trailer:"PNG 图像或尾部异常",png_truncated:"PNG 截断",animated_png:"动态 PNG",
       payload_mismatch:"载荷与索引不同",raw_mismatch:"原文件与索引不同",over_limit:"超过大小上限",read_error:"读取失败",
       timeout:"读取超时",format:"格式不支持",payload_unsupported:"无法验证载荷"}[code]||code);
+    const auditCounts = values => Object.entries(values||{}).map(([k,n])=>auditLabel(k)+" "+n+" 组").join(" · ");
     let auditTimer, auditWatching=false, ddComparison="";
     async function watchAudit(action="status") {
       clearTimeout(auditTimer);
       const count=Number($("auditSize").value);
       const continuous=$("auditContinuous").checked, filtered=$("auditScope").value==="filtered";
       const {scan_id,...filters}=ddSnapshot||{};
-      if (["start","retry"].includes(action)) {
+      const requestLabel={start:"分层复核待检组",retry:"重试未通过组（跳过受保护媒体和无效索引）",retry_limit:"仅重试超限组"}[action];
+      if (requestLabel) {
         if(!scan_id) return showToast("请先完成扫描",true);
         if(!$("auditSize").reportValidity() || !count) return;
-        if(!confirm(`将在${filtered?"当前筛选（跨页）":"全库"}${action==="retry"?"重试隔离":"复核待检"} T1，${continuous?"连续读取到结束":"最多 "+count+" 组"}。将清空已选，可能产生大量流量。只读原图，继续？`)) return;
+        if(!confirm(`将在${filtered?"当前筛选（跨页）":"全库"}的 T1 中${requestLabel}，${continuous?"连续读取到结束":"最多 "+count+" 组"}。将清空已选，可能产生大量流量。只读原图，继续？`)) return;
       }
       try {
         const resp=await apiFetch("/api/v1/admin/dedup/audit",action==="status"?{}:{
@@ -2335,7 +2346,7 @@
           body:JSON.stringify({action,count:action==="pause"?0:count,scan_id:scan_id||"",filters:filtered?filters:null,continuous,delay_ms:Number($("auditDelay").value)})});
         const result=await resp.json();
         if (!authToken) return;
-        if (action==="start" || action==="retry") {
+        if (requestLabel) {
           auditWatching=true;
           invalidateDedup(); changeDiagnosticScan(null);
           $("ddList").replaceChildren();
@@ -2348,18 +2359,23 @@
         const speed=result.elapsed>0?result.done/result.elapsed:0;
         const eta=speed>0?Math.ceil((result.total-result.done)/speed/60):0;
         $("auditPause").disabled=!result.running;
-        $("auditStart").disabled=$("auditRetry").disabled=result.running;
-        $("auditProgress").textContent=result.total ? `原图复核${result.running?"进行中":result.done===result.total?"已完成":"已暂停或中断"} · ${result.done}/${result.total} 组 · 失败 ${result.blocked} 组` : "";
+        $("auditLimit").textContent=result.max_mib||"—";
+        $("auditStart").disabled=$("auditRetryLimit").disabled=$("auditRetry").disabled=result.running;
+        $("auditProgress").textContent=result.total ? `原图复核${result.running?"进行中":result.done===result.total?"已完成":"已暂停或中断"} · ${result.done}/${result.total} 组${result.done?" · "+auditCounts(result.outcomes):""}` : "";
         if(result.total) $("auditProgress").textContent+=` · 已读取 ${fmtBytes(result.downloaded)} · 重试 ${result.retries} 次`+
           (result.running && eta ? ` · ${speed.toFixed(2)} 组/秒 · 预计剩余 ${eta} 分钟`:"");
-        if(result.stalled) $("auditProgress").textContent+=" · 连续 3 组读取失败，已暂停。请检查 Immich 连接后继续，并重试隔离组。";
+        if(result.stop_reason==="audit_storage_error") $("auditProgress").textContent+=" · 请检查临时目录空间和访问权限。";
+        if(result.stop_reason==="audit_error") $("auditProgress").textContent+=" · 保存进度失败，请检查数据库和存储空间。";
+        if(result.stalled) $("auditProgress").textContent+=" · 连续 3 组读取失败，已暂停。请检查 Immich 连接后继续，并重试未通过组。";
         if(result.running) {
           auditWatching=true;
           auditTimer=setTimeout(()=>watchAudit(),1600);
         } else if(auditWatching && result.total) {
           if(tfCategory==="original") {tfLoadedOnce=false;tfReady=false;}
           auditWatching=false;
-          ddLog("audit_end",{done:result.done,failed:result.blocked});
+          ddLog("audit_end",{done:result.done,mode:result.mode,outcomes:result.outcomes,
+            elapsed:result.elapsed,downloaded:result.downloaded,retries:result.retries,
+            failed:(result.outcomes?.invalid||0)+(result.outcomes?.unavailable||0)});
           await loadDedupScan();
         }
       } catch(err) {
@@ -2369,6 +2385,7 @@
       }
     }
     $("auditStart").onclick=()=>watchAudit("start");
+    $("auditRetryLimit").onclick=()=>watchAudit("retry_limit");
     $("auditRetry").onclick=()=>watchAudit("retry");
     $("auditPause").onclick=()=>watchAudit("pause");
     const ddLabels = {time:"时间可信度", exif:"EXIF 完整度", resolution:"分辨率", albums:"相册数量"};
@@ -2462,7 +2479,7 @@
       const {hash:h, scan:{skipped:k, ms:t}} = a;
       const rate = (n, total) => total ? (100*n/total).toFixed(2) + "%" : "—";
       const lines = [
-        "# Immich Mesh Sync · 去重诊断 v5",
+        "# Immich Mesh Sync · 去重诊断 v6",
         `服务端 ${ddReport.version} · 本页快照 ${ddGeneration} · ${new Date(s.scanned_at*1000).toISOString()}`,
         `索引 ${s.indexed_assets} 项 · 候选 ${s.total_groups} 组 · 已忽略 ${a.scan.ignored} 组`,
         `T0 ${s.t0_groups} · T1 ${s.t1_groups}（${rate(s.t1_groups,s.total_groups)}） · T2 ${s.t2_groups} · T3 ${s.t3_groups}`,
@@ -2485,6 +2502,9 @@
         "XMP 字段（文件，可重叠） · "+(countsText(a.xmp_categories)||"暂无"),
         "全库相差约 8 小时 · "+(a.time_offsets.shift_8h||0)+" 组",
         "服务端近期任务事件 · "+ddReport.timeline.length+" 条");
+      const run=ddReport.audit_run;
+      if(run?.total) lines.push(`本次服务启动后最近一次正式复核 · ${run.done}/${run.total} 组 · 单项上限 ${run.max_mib} MiB · ${run.elapsed} 秒 · 已读取 ${fmtBytes(run.downloaded)} · 重试 ${run.retries} 次`,auditCounts(run.outcomes));
+      lines.push(`已复核 T1 成员中，图库时间较明确时区的原图时间快约 8 小时 ${a.clock_direction.library_plus_8h||0} 项，慢约 8 小时 ${a.clock_direction.library_minus_8h||0} 项。分层轮选结果不能按比例外推全库。`);
       const t1=a.tiers.T1;
       lines.push(`复核成员中含 2858 B XMP ${t1.xmp_2858} 项。带明确时区且三方时间吻合 ${t1.original_time.trusted||0} 项，冲突 ${t1.original_time.conflict||0} 项，证据不足 ${t1.original_time.uncertain||0} 项。`);
       if(s.reused_sources) lines.push("本次重建复用了 120 秒内的 Immich 相册与重复组，耗时不代表冷启动。");
@@ -2608,7 +2628,7 @@
       const count = $("ddCheckCount").valueAsNumber;
       if (action === "start") {
         if (!$("ddCheckCount").reportValidity() || !Number.isInteger(count)) return;
-        if (!confirm(`开始新的 ${count} 组抽检，将替换上一次任务断点。最多读取 ${count*2} 张原图，每项上限 16 MiB。每组保存脱敏结果，关闭页面后继续。不会修改照片或哈希索引。`)) return;
+        if (!confirm(`开始独立的诊断抽检（${count} 组），不会更新 T1 正式复核结果，将替换上一次抽检断点。最多读取 ${count*2} 张原图，每项上限 16 MiB。每组保存脱敏结果，关闭页面后继续。不会修改照片或哈希索引。`)) return;
       }
       if (action === "resume" && !confirm("继续读取剩余原图并校验？")) return;
       $("ddVerify").disabled = $("ddResumeCheck").disabled = true;
@@ -2721,7 +2741,7 @@
           }
         }else json=dec.decode(bytes);
         const old=JSON.parse(json);
-        if(!/^mesh-dedup-v[2345]$/.test(old.schema)||!old.summary||ddReport!==report) throw Error();
+        if(!/^mesh-dedup-v[23456]$/.test(old.schema)||!old.summary||ddReport!==report) throw Error();
         ddComparison=Object.entries({indexed_assets:"索引",total_groups:"分组",t1_groups:"T1",conflict_groups:"冲突",scan_ms:"扫描毫秒"})
           .filter(([k])=>Number.isSafeInteger(old.summary[k])).map(([k,label])=>{
             const d=report.summary[k]-old.summary[k];return `${label} ${old.summary[k]} → ${report.summary[k]} (${d>0?"+":""}${d})`;
@@ -2749,6 +2769,9 @@
           time_fixes:bundle.events.filter(e=>e.event.startsWith("time_"))},
         "samples.json":bundle.samples,
         "performance.json":{ms:a.scan.ms,memory_kib:a.memory_kib,requests:bundle.current},
+        "audit-performance.json":ddReport.audit_run,
+        "file-size-analysis.json":{largest_member_mib:a.size_outcomes},
+        "timezone-analysis.json":{library_minus_original:a.clock_direction},
         "timeline.json":ddReport.timeline,
         "environment.json":ddReport.environment,
         "metadata-diff.json":{group_counts:a.differences,time_span:a.time_offsets},
@@ -2984,6 +3007,7 @@
         grade.className="tf-tag "+(ddBlocked(g)?"warn":"info");
         grade.textContent=g.grade+" 级"+(g.audit?" · "+auditLabel(g.audit):"")+
           (g.differences.length?" · 差异 "+g.differences.join("、"):"");
+        if(g.audit==="over_limit") grade.textContent+=g.retry_limit?" · 可单独重试":" · 需提高上限";
         left.append(grade);
         left.appendChild(reasonSpan);
         const metadata = document.createElement("span");
@@ -2998,7 +3022,7 @@
         szTag.className = "tf-tag ok mono";
         szTag.textContent = `预计占用 ${fmtBytes(g.reclaimable_bytes)}`;
         right.appendChild(szTag);
-        if (Math.abs(g.time_span_seconds - 28800) <= 60) {
+        if (g.items.every(m=>m.taken_at>0) && Math.abs(g.time_span_seconds - 28800) <= 60) {
           const span = document.createElement("span");
           span.className = "tf-tag warn";
           span.textContent = "相差约 8 小时";
@@ -3255,7 +3279,9 @@
         ddItems = data.items || [];
         const s = data.summary;
         ddDefaultTz=s.default_tz_offset_seconds;
-        $("auditSummary").textContent=`待检 ${s.audits.pending||0} 组 · 已验证 ${s.audits.verified||0} 组 · 全库 X 级 ${s.grades.X||0} 组`;
+        $("auditLimit").textContent=s.audit_max_mib;
+        $("auditRetryLimit").textContent="仅重试超限组（全库可重试 "+s.retryable_over_limit+" 组）";
+        $("auditSummary").textContent=`待检 ${s.audits.pending||0} 组 · 已验证 ${s.audits.verified||0} 组 · 超限 ${s.audits.over_limit||0} 组 · 全库 X 级 ${s.grades.X||0} 组`;
         for(const opt of $("ddGrade").options){
           opt.dataset.label ||= opt.textContent;
           opt.textContent=opt.dataset.label+" ("+(opt.value?s.grades[opt.value]||0:s.total_groups).toLocaleString()+")";
