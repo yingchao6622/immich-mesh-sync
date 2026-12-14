@@ -525,6 +525,11 @@
           <div id="tfCntVideoTz" class="tf-stat-num" style="color: #a78bfa;">-</div>
           <div class="tf-stat-sub">视频时区标记或默认时区偏移</div>
         </button>
+        <button class="tf-stat-card" data-cat="original">
+          <div class="tf-stat-title">原图时间复核</div>
+          <div class="tf-stat-num" id="tfOriginal">查看</div>
+          <div class="tf-stat-sub">已复核 T1 · 带时区原始时间与文件名相符，图库时间不同</div>
+        </button>
         <button class="tf-stat-card" data-cat="shift8h">
           <div class="tf-stat-title">文件名相差约 8 小时</div>
           <div id="tfCntShift" class="tf-stat-num">-</div>
@@ -585,7 +590,7 @@
             <span id="tfSelCount" class="pill">已选 0 项</span>
           </div>
           <div class="tf-tool-group">
-            <button id="tfAdoptSuggestedBtn" class="btn sm" title="将选中项的目标时间重置为文件名建议时间">采纳文件名建议</button>
+            <button id="tfAdoptSuggestedBtn" class="btn sm" title="将选中项的目标时间重置为本分类的建议时间">采纳文件名建议</button>
             <button id="tfShiftMinus8Btn" class="btn sm" title="选中项整体减 8 小时（修 UTC/东八区偏移）">-8h</button>
             <button id="tfShiftPlus8Btn" class="btn sm" title="选中项整体加 8 小时（修 UTC/东八区偏移）">+8h</button>
             <input id="tfCustomShiftHours" class="tf-mini-input" type="number" step="0.5" placeholder="±小时" style="width:74px;" />
@@ -596,7 +601,7 @@
           </div>
           <div class="tf-tool-group">
             <button id="tfApplyBtn" class="btn primary" disabled>应用修复到 Immich（0）</button>
-            <button id="tfApplyAllBtn" class="btn" title="对当前筛选条件下的所有页资产批量套用文件名建议时间（后台限流执行，支持一键撤销）">对当前筛选全部应用</button>
+            <button id="tfApplyAllBtn" class="btn" title="对当前筛选条件下的所有页资产批量套用当前分类的建议时间（后台限流执行，支持一键撤销）">对当前筛选全部应用</button>
           </div>
         </div>
 
@@ -636,7 +641,7 @@
           <div class="tf-stat-desc">可批量复核，请先检查附属信息</div>
         </div>
         <div class="tf-stat-card" data-tier="t1">
-          <div class="tf-stat-title">T1 图像载荷一致</div>
+          <div class="tf-stat-title">T1 图像载荷候选</div>
           <div id="ddCntT1" class="tf-stat-num" style="color:var(--green);">-</div>
           <div class="tf-stat-desc">元数据可能不同，需逐组复核</div>
         </div>
@@ -668,6 +673,17 @@
             <button id="ddRescanBtn" class="btn primary sm">重新扫描</button>
           </div>
         </div>
+        <details style="margin:10px 0">
+          <summary style="cursor:pointer">T1 原图复核 · <span id="auditSummary">等待扫描</span></summary>
+          <p class="muted">全库按组续检，每组读取所有原图，单项上限 32 MiB。逐组保存结果，失败隔离，实况跳过。复核不修改 Immich，期间会暂停其他维护操作并清空已选。</p>
+          <div class="actions-row">
+            <label>每批 <input id="auditSize" type="number" class="tf-mini-input" min="1" max="500" value="20" style="width:72px"> 组</label>
+            <button id="auditStart" class="btn sm primary">开始 / 继续待检</button>
+            <button id="auditRetry" class="btn sm">重试隔离组</button>
+            <button id="auditPause" class="btn sm" disabled>组间暂停</button>
+          </div>
+        </details>
+        <div id="auditProgress" class="muted" role="status"></div>
         <dialog id="ddPreviewDialog" aria-labelledby="ddPreviewTitle">
           <div class="section-head"><h2 id="ddPreviewTitle">只读预演</h2>
             <button id="ddPreviewClose" class="btn sm">关闭</button></div>
@@ -690,6 +706,8 @@
           <div id="ddLogStatus" role="status"></div>
           <textarea id="ddLogText" readonly class="mono" aria-label="诊断日志内容"></textarea>
           <div class="actions-row">
+            <button class="btn" id="ddCompare">对比旧诊断包</button>
+            <input hidden type="file" id="ddOld" accept=".zip,.json">
             <button class="btn primary" id="ddZip" disabled>导出 AI 诊断包</button>
             <button class="btn" id="ddLogDownload">下载完整 .log</button>
             <button class="btn" id="ddLogCopy">复制当前内容</button>
@@ -735,6 +753,18 @@
             <option value="no_migration">无需迁移相册</option>
             <option value="none">全组无相册</option>
           </select>
+          <select id="ddGrade" class="select" aria-label="安全等级">
+            <option value="">全部等级</option><option value="S">S · 原文件相同</option>
+            <option value="A">A · 已复核可分批</option><option value="B">B · 载荷候选</option>
+            <option value="C">C · 人工复核</option><option value="X">X · 保护隔离</option>
+          </select>
+          <select id="ddEvidence" class="select" aria-label="复核证据">
+            <option value="">全部证据</option><option value="pending">待原图复核</option>
+            <option value="failed">原图复核失败</option><option value="id">仅凭 ID 排序</option>
+            <option value="anomaly">全组时间异常</option><option value="rewrite">含 2858 B XMP</option>
+            <option value="trusted">含高可信时间</option><option value="conflict">含时间冲突</option>
+            <option value="uncertain">含不确定时间</option>
+          </select>
           <select id="ddProtection" class="select" aria-label="保护状态">
             <option value="">全部状态</option>
             <option value="selectable">仅可选组</option>
@@ -752,7 +782,7 @@
             <button id="ddGo" class="btn sm">跳转</button>
           </div>
         </div>
-        <p class="muted">同一次扫描内翻页保留勾选。更改筛选、重新扫描或预览过期（15 分钟）会清空选择。T1–T3 需逐组确认保留项，实况和已知冲突组禁止清理。仅迁移相册。执行前逐组复查收藏、描述、GPS 和标签，发现差异或信息不足时跳过该组。</p>
+        <p class="muted">同一次扫描内翻页保留勾选。更改筛选、重新扫描或预览过期（15 分钟）会清空选择。A级只允许双图、时间可信且仅空白填充有差异的组分批处理。B、C 需逐组确认保留项，实况和已知冲突组禁止清理。仅迁移相册。执行前逐组复查收藏、描述、GPS 和标签，发现差异或信息不足时跳过该组。</p>
         <div class="tf-batch-bar">
           <div class="tf-tool-group">
             <button id="ddSelectAllBtn" class="btn sm">全选当前页</button>
@@ -761,6 +791,7 @@
             <span id="ddSelCount" class="pill">已选 0 组</span>
           </div>
           <div class="tf-tool-group">
+            <label id="ddBatchLabel" hidden>每批 <input class="tf-mini-input" style="width:64px" id="ddBatch" type="number" min="1" max="100" value="10"> 组</label>
             <button id="ddPreview" class="btn sm">预演全部匹配</button>
             <button id="ddExecSelBtn" class="btn danger" disabled>移入回收站（0 组）</button>
             <button id="ddExecAllBtn" class="btn" disabled>按筛选处理全部 T0</button>
@@ -943,6 +974,8 @@
       clearInterval(pollTimer);
       pollTimer = null;
       authToken = "";
+      clearTimeout(auditTimer);
+      auditWatching=false;
       clearTimeout(tfBulkTimer);
       clearTimeout(tfSearchTimer);
       tfBulkTimer = null;
@@ -1668,7 +1701,7 @@
       $("tfPrevPageBtn").disabled = tfPageOffset <= 0;
       $("tfNextPageBtn").disabled = tfPageOffset + TF_PAGE_SIZE >= tfTotalMatched;
 
-      const autoSuggest = tfCategory === "filename_mismatch" || tfCategory === "suspicious" || tfCategory === "video_tz" || tfCategory === "shift8h";
+      const autoSuggest = tfCategory === "filename_mismatch" || tfCategory === "suspicious" || tfCategory === "video_tz" || tfCategory === "shift8h" || tfCategory === "original";
 
       for (const item of tfItems) {
         if (!tfEdits.has(item.immich_asset_id)) {
@@ -1740,6 +1773,7 @@
           else if (r === "missing_exif") { t.className = "tf-tag info"; t.textContent = "缺 EXIF"; }
           else if (r === "video_tz") { t.className = "tf-tag warn"; t.textContent = "视频时区存疑"; }
           else if (r === "earlier_8h" || r === "later_8h") { t.className = "tf-tag warn"; t.textContent = r === "earlier_8h" ? "建议提前约 8 小时" : "建议推后约 8 小时"; }
+          else if (r === "original") {t.className="tf-tag ok"; t.textContent="原图与文件名相符";}
           else if (r === "export_time") { t.className = "tf-tag warn"; t.textContent = "导出时间 · 仅供参考"; }
           else continue;
           tags.appendChild(t);
@@ -1877,8 +1911,10 @@
         tfLoadedOnce = true;
         tfDefaultTz = data.summary.default_tz_offset_seconds ?? 28800;
         tfTotalMatched = data.total_matched;
+        if (tfCategory==="original") $("tfOriginal").textContent=tfTotalMatched.toLocaleString();
+        $("tfAdoptSuggestedBtn").textContent=tfCategory==="original"?"采纳原图建议":"采纳文件名建议";
         tfPlan = {plan_id:data.plan_id, earlier:data.earlier, later:data.later, companions:data.companions};
-        $("tfPlan").textContent = timePlanText();
+        $("tfPlan").textContent = (tfCategory==="original" ? "仅限本次去重快照中已逐项验证的原图。 " : "") + timePlanText();
         $("tfCntShift").textContent = data.summary.shift_8h.toLocaleString();
         ddLog("time_scan",{category:tfCategory,matched:tfTotalMatched,shift8h:data.summary.shift_8h,
           earlier:data.earlier,later:data.later,companions:data.companions});
@@ -1924,6 +1960,7 @@
       } catch (err) {
         if (version !== tfVersion) return;
         $("tfPlan").textContent = "时间预览失败，请重新扫描。";
+        tfItems=[]; tfTotalMatched=0; renderTfList();
         ddLog("time_scan_error",{status:err.status||0});
         showToast(`时间巡检失败：${err.message}`, true);
       }
@@ -2016,7 +2053,7 @@
         if (rowEl) renderTfRowDelta(rowEl, item);
         applied++;
       }
-      showToast(applied > 0 ? `已为 ${applied} 项套用文件名建议时间` : "选中项没有可用的文件名建议时间", applied === 0);
+      showToast(applied > 0 ? `已为 ${applied} 项套用建议时间` : "选中项没有可用的建议时间", applied === 0);
     });
 
     $("tfShiftMinus8Btn").addEventListener("click", () => shiftSelectedBySeconds(-28800, "时区平移 -8h"));
@@ -2063,6 +2100,7 @@
         if (!edit || edit.targetEpoch === item.current_taken_at) continue;
         payloadItems.push({
           immich_asset_id: item.immich_asset_id,
+          require_remote_check:tfCategory==="original",
           expected_taken_at:item.current_taken_at,
           new_taken_at: edit.targetEpoch,
           new_tz_offset: itemTargetTz(item),
@@ -2223,7 +2261,7 @@
       }
       const n = tfPlan.earlier + tfPlan.later;
       if (!n) return showToast("没有可批量应用的建议时间", true);
-      if (!confirm(`确认对 ${n} 项应用文件名时间？\n${timePlanText()}\n文件名可能记录的是保存时间，请先核对。可在修复历史中撤销。`)) return;
+      if (!confirm(`确认对 ${n} 项应用${tfCategory==="original"?"原图 EXIF":"文件名"}时间？\n${timePlanText()}\n文件名可能记录的是保存时间，请先核对。可在修复历史中撤销。`)) return;
       const payload = {
         plan_id: tfPlan.plan_id,
         category: tfCategory,
@@ -2255,6 +2293,7 @@
     });
 
     // ===== Safe Deduplication Workbench =====
+    let ddDefaultTz=28800;
     let ddLoadedOnce = false;
     let ddTier = "all";
     let ddPageOffset = 0;
@@ -2267,7 +2306,53 @@
     let ddReviewOffset = 0;
     let ddProtected = 0;
     let ddConflicts = 0;
-    const ddBlocked = g => g.protected || g.conflicts.length > 0;
+    const ddBlocked = g => g.grade==="X" || g.protected || g.conflicts.length > 0;
+    const auditLabel = code => ({pending:"原图待检",verified:"载荷已复核",live:"实况保护",invalid_index:"索引无效或不唯一",
+      jpeg_trailer:"JPEG 尾部附加数据",motion_video:"尾部视频",motion_metadata:"动态照片标记",jpeg_mpf:"多图 JPEG",
+      jpeg_truncated:"JPEG 截断",jpeg_segment:"JPEG 段异常",jpeg_marker:"JPEG 标记异常",jpeg_no_scan:"JPEG 缺图像流",
+      png_header:"PNG 头异常",png_trailer:"PNG 图像或尾部异常",png_truncated:"PNG 截断",animated_png:"动态 PNG",
+      payload_mismatch:"载荷与索引不同",raw_mismatch:"原文件与索引不同",over_limit:"超过大小上限",read_error:"读取失败",
+      timeout:"读取超时",format:"格式不支持",payload_unsupported:"无法验证载荷"}[code]||code);
+    let auditTimer, auditWatching=false, ddComparison="";
+    async function watchAudit(action="status") {
+      clearTimeout(auditTimer);
+      const count=Number($("auditSize").value);
+      if (["start","retry"].includes(action) && (!ddSnapshot || !$("auditSize").reportValidity() || !count ||
+          !confirm(`将按全库顺序读取最多 ${count} 组的所有原图并清空已选，无需修改图库。继续？`))) return;
+      try {
+        const resp=await apiFetch("/api/v1/admin/dedup/audit",action==="status"?{}:{
+          method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({action,count:action==="pause"?0:count,scan_id:ddSnapshot?.scan_id||""})});
+        const result=await resp.json();
+        if (!authToken) return;
+        if (action==="start" || action==="retry") {
+          auditWatching=true;
+          invalidateDedup(); changeDiagnosticScan(null);
+          $("ddList").replaceChildren();
+          $("ddScope").textContent="原图复核结束后自动刷新分组";
+          ddLog("audit_start",{count:result.total});
+        }
+        $("auditPause").disabled=!result.running;
+        $("auditStart").disabled=$("auditRetry").disabled=result.running;
+        $("auditProgress").textContent=result.total ? `原图复核${result.running?"进行中":result.done===result.total?"已完成":"已暂停或中断"} · ${result.done}/${result.total} 组 · 失败 ${result.blocked} 组` : "";
+        if(result.running) {
+          auditWatching=true;
+          auditTimer=setTimeout(()=>watchAudit(),1600);
+        } else if(auditWatching && result.total) {
+          if(tfCategory==="original") {tfLoadedOnce=false;tfReady=false;}
+          auditWatching=false;
+          ddLog("audit_end",{done:result.done,failed:result.blocked});
+          await loadDedupScan();
+        }
+      } catch(err) {
+        ddLog("audit_error",{status:err.status||0});
+        if(action!=="status") showToast(err.message,true);
+        if(authToken && auditWatching) auditTimer=setTimeout(()=>watchAudit(),3000);
+      }
+    }
+    $("auditStart").onclick=()=>watchAudit("start");
+    $("auditRetry").onclick=()=>watchAudit("retry");
+    $("auditPause").onclick=()=>watchAudit("pause");
     const ddLabels = {time:"时间可信度", exif:"EXIF 完整度", resolution:"分辨率", albums:"相册数量"};
     const ddDefault = Object.keys(ddLabels);
     let ddOrder = ddDefault.slice();
@@ -2314,6 +2399,7 @@
       clearTimeout(checkTimer);
       checkVersion++;
       ddReport = ddVerification = null;
+      ddComparison="";
       ddVerifying = false;
       $("ddZip").disabled = $("ddVerify").disabled = true;
       $("ddLogText").value = "";
@@ -2358,7 +2444,7 @@
       const {hash:h, scan:{skipped:k, ms:t}} = a;
       const rate = (n, total) => total ? (100*n/total).toFixed(2) + "%" : "—";
       const lines = [
-        "# Immich Mesh Sync · 去重诊断 v3",
+        "# Immich Mesh Sync · 去重诊断 v4",
         `服务端 ${ddReport.version} · 本页快照 ${ddGeneration} · ${new Date(s.scanned_at*1000).toISOString()}`,
         `索引 ${s.indexed_assets} 项 · 候选 ${s.total_groups} 组 · 已忽略 ${a.scan.ignored} 组`,
         `T0 ${s.t0_groups} · T1 ${s.t1_groups}（${rate(s.t1_groups,s.total_groups)}） · T2 ${s.t2_groups} · T3 ${s.t3_groups}`,
@@ -2374,6 +2460,13 @@
         `明确记录时区 ${h.timezone_recorded} 项，默认偏移 ${s.default_tz_offset_seconds} 秒`,
         "格式检查不验证文件内容。T1 依据已存载荷键分组，元数据和伴生资源仍可能不同。"
       ];
+      const countsText = obj=>Object.entries(obj).map(([k,n])=>auditLabel(k)+" "+n).join("，");
+      lines.push("", "## 处理风险", "分级统计 · "+countsText(s.grades), "T1 原图复核 · "+countsText(s.audits),
+        "X 级禁止清理。B 级仍需逐组核对。XMP 大小仅作线索。");
+      const t1=a.tiers.T1;
+      lines.push(`复核成员中含 2858 B XMP ${t1.xmp_2858} 项。带明确时区且三方时间吻合 ${t1.original_time.trusted||0} 项，冲突 ${t1.original_time.conflict||0} 项，证据不足 ${t1.original_time.uncertain||0} 项。`);
+      if(s.reused_sources) lines.push("本次重建复用了 120 秒内的 Immich 相册与重复组，耗时不代表冷启动。");
+      if (ddComparison) lines.push("", "## 与旧包比较",ddComparison);
       const fine = a.tiers.T1.fine_spread;
       lines.push("", "## T1 文件差值（字节）",
         `恰好 435 B：${fine.exact_435||0} 组 · 2,048–4,095 B：${(fine["2048_2849"]||0)+(fine["2850_3100"]||0)+(fine["3101_4095"]||0)} 组，其中 2,850–3,100 B：${fine["2850_3100"]||0} 组`,
@@ -2384,6 +2477,9 @@
       if (ddVerification) {
         if (ddVerification.started_at) lines.push("抽检开始时间 "+new Date(ddVerification.started_at*1000).toISOString()+" · 结果仅代表抽检时的文件");
         const checks = ddVerification.pairs.flatMap(p => [p.keep,p.candidate]);
+        const faults={};
+        for (const c of checks) if(c.structure) faults[c.structure]=(faults[c.structure]||0)+1;
+        if(Object.keys(faults).length) lines.push("结构异常 · "+countsText(faults));
         const count = (k,v) => checks.filter(c => c[k] === v).length;
         lines.push(`抽检 ${checks.length} 项：载荷一致 ${count("payload","match")}，不一致 ${count("payload","mismatch")}，不支持 ${count("payload","unsupported")}，读取失败 ${checks.filter(c=>c.error).length}。`,
           `原始哈希一致 ${count("raw","match")}，不一致 ${count("raw","mismatch")}，无有效索引 ${count("raw","not_indexed")}。仅代表本次抽样。`);
@@ -2427,7 +2523,7 @@
       if (job) lines.push("", "## 服务启动后最近一次去重任务（可能来自其他快照）",
         `已处理 ${job.processed}/${job.total} 组 · 移入回收站 ${job.trashed} 项 · 失败 ${job.failed} 项`,
         "失败组数 " + (Object.entries(job.failure_groups).map(([k,n])=>({
-          asset_check:"资产核对",metadata_conflict:"元数据冲突",metadata_missing:"元数据不全",
+          original_audit:"原图复核",asset_check:"资产核对",metadata_conflict:"元数据冲突",metadata_missing:"元数据不全",
           album_migration:"相册迁移",trash:"回收站",local_index:"本地索引"}[k]||k)+" "+n).join("，")||"无分组错误"));
       const slowest = bundle.current.reduce((prev,x)=> !prev || x.request_ms > prev.request_ms ? x : prev, null);
       if (slowest) lines.push(`本快照最慢请求 ${slowest.request_ms} ms（${slowest.cache_hit?"命中缓存":"重新扫描"}），服务端处理 ${(slowest.handler_us/1000).toFixed(2)} ms，筛选分页 ${(slowest.filter_us/1000).toFixed(2)} ms，前端构建列表 ${slowest.render_ms} ms。`);
@@ -2446,6 +2542,7 @@
       $("ddLogText").value = view === "Report" ? ddMarkdown(bundle) :
         view === "Samples" ? JSON.stringify(bundle.samples,null,2) : ddEvents.join("\n");
       $("ddLogText").scrollTop = ddVerifying ? scroll : 0;
+      $("ddCompare").disabled=!ddReport;
       $("ddZip").disabled = !ddReport || ddVerifying;
       $("ddVerify").disabled = !ddReport?.batch_limit || ddVerifying;
       $("ddCheckCount").disabled = $("ddVerify").disabled;
@@ -2509,8 +2606,8 @@
           for (const pair of result.pairs.slice(seen)) {
             for (const role of ["keep","candidate"]) {
               const check = pair[role];
-              if (check.error || check.raw==="mismatch" || check.payload!=="match")
-                ddLog("verify_error",{pair:pair.verification_pair,role,error:check.error,raw:check.raw,payload:check.payload});
+              if (check.error || check.structure || check.raw==="mismatch" || check.payload!=="match")
+                ddLog("verify_error",{pair:pair.verification_pair,role,error:check.error||check.structure,raw:check.raw,payload:check.payload});
             }
           }
           const state = {running:"后台校验中",paused:"已暂停或中断",complete:"校验完成"}[result.state];
@@ -2584,6 +2681,33 @@
       return new Blob([...parts,...directory,end],{type:"application/zip"});
     }
 
+    $("ddCompare").onclick = () => $("ddOld").click();
+    $("ddOld").onchange = async () => {
+      const f=$("ddOld").files[0], report=ddReport;
+      $("ddOld").value="";
+      if(!f || !report) return;
+      try {
+        if(f.size>8388608) throw Error();
+        const bytes=await f.arrayBuffer(), v=new DataView(bytes), dec=new TextDecoder();
+        let json;
+        if(v.getUint32(0,true)===0x04034b50){
+          for(let p=0;p+30<=bytes.byteLength && v.getUint32(p,true)===0x04034b50;){
+            const size=v.getUint32(p+18,true), n=v.getUint16(p+26,true), start=p+30+n+v.getUint16(p+28,true);
+            if(v.getUint16(p+8,true)!==0 || start+size>bytes.byteLength) throw Error();
+            if(dec.decode(bytes.slice(p+30,p+30+n))==="summary.json"){json=dec.decode(bytes.slice(start,start+size));break;}
+            p=start+size;
+          }
+        }else json=dec.decode(bytes);
+        const old=JSON.parse(json);
+        if(!/^mesh-dedup-v[234]$/.test(old.schema)||!old.summary||ddReport!==report) throw Error();
+        ddComparison=Object.entries({indexed_assets:"索引",total_groups:"分组",t1_groups:"T1",conflict_groups:"冲突",scan_ms:"扫描毫秒"})
+          .filter(([k])=>Number.isSafeInteger(old.summary[k])).map(([k,label])=>{
+            const d=report.summary[k]-old.summary[k];return `${label} ${old.summary[k]} → ${report.summary[k]} (${d>0?"+":""}${d})`;
+          }).join("\n");
+        renderDdLog("Report");ddStatus("已在本地比较，见报告「与旧包比较」。");
+      }catch{ddStatus("请使用工作台直接导出的 ZIP 或其中的 summary.json。");}
+    };
+
     $("ddZip").onclick = () => {
       if (!ddReport || ddVerifying) return;
       const bundle = ddBundle();
@@ -2649,11 +2773,15 @@
       const largeConflict = cnt>1 && [...ddSelected.values()].some(g=>g.tier==="T1" && g.items.length>=10);
       if (largeConflict) $("ddSelCount").textContent += " · 大组须单独提交";
       $("ddPreview").disabled = !ddSnapshot || !ddTotalMatched;
-      $("ddPreview").textContent = cnt ? "预演已选" : "预演全部匹配";
+      const auto=ddSnapshot?.grade==="A";
+      const batch=auto || ddTier==="t0" || ddSnapshot?.grade==="S";
+      $("ddBatchLabel").hidden=!batch || !!cnt;
+      $("ddPreview").textContent = cnt ? "预演已选" : batch?"预演本批":"预演全部匹配";
       $("ddExecSelBtn").disabled = !ddSnapshot || !cnt || !!pending || largeConflict;
       $("ddExecSelBtn").title = pending ? "请逐组点击“确认保留项”" : "";
-      $("ddExecAllBtn").classList.toggle("hidden", ddTier !== "t0");
-      $("ddExecAllBtn").disabled = !ddSnapshot || !!cnt || ddTier !== "t0" || !ddTotalMatched || !!ddProtected || !!ddConflicts;
+      $("ddExecAllBtn").classList.toggle("hidden", !batch);
+      $("ddExecAllBtn").textContent=auto?"预演并处理 A 级":"预演并处理 T0";
+      $("ddExecAllBtn").disabled = !ddSnapshot || !!cnt || !batch || !ddTotalMatched || !!ddProtected || !!ddConflicts;
       $("ddExecAllBtn").title = ddProtected || ddConflicts ? "请先筛选“仅可选组”" : cnt ? "请先清空已选，避免覆盖手动方案" : "";
       $("ddOnlySelected").disabled = !cnt || !ddSnapshot;
       $("ddOnlySelected").textContent = ddOnlySelected ? "返回全部匹配" : "仅看已选";
@@ -2814,6 +2942,11 @@
         reasonSpan.textContent = g.match_reason + (g.tier==="T1" && g.items.length>=10 ? ` · 大组 ${g.items.length} 项，请单独复核` : "");
         left.appendChild(cb);
         left.appendChild(tierBadge);
+        const grade=document.createElement("span");
+        grade.className="tf-tag "+(ddBlocked(g)?"warn":"info");
+        grade.textContent=g.grade+" 级"+(g.audit?" · "+auditLabel(g.audit):"")+
+          (g.differences.length?" · 差异 "+g.differences.join("、"):"");
+        left.append(grade);
         left.appendChild(reasonSpan);
         const metadata = document.createElement("span");
         metadata.className = "tf-tag " + (g.conflicts.length ? "warn" : g.metadata_complete ? "ok" : "info");
@@ -2951,6 +3084,15 @@
           decTag.textContent = m.decision_reason + " · EXIF " + m.exif_status
             + " · 已知 " + m.exif_fields + "/10 项 · " + ["时间存疑","时间范围正常","与文件名相符"][m.time_confidence];
           tags.appendChild(decTag);
+          if(m.evidence){
+            const e=m.evidence, label=document.createElement("span");
+            label.className="tf-tag "+(e.confidence==="trusted"?"ok":"warn");
+            const show=t=>t==null?"未知":fmtTimeWithTz(t,e.offset??ddDefaultTz);
+            const base=g.items.some(other=>other.evidence?.xmp_bytes===2858) && !e.xmp_bytes;
+            label.textContent=`原图时间 ${show(e.original_time)} · 文件名 ${show(e.filename_time)} · ${e.offset==null?"时区推定":"EXIF 明确时区"} · ${{trusted:"时间可信",conflict:"时间冲突",uncertain:"时间待核"}[e.confidence]} · 相机字段 ${e.camera_fields}/7 · XMP ${e.xmp_bytes} B`+
+              (e.xmp_bytes===2858?" · 疑似改写":base?" · 疑似未改写":"");
+            tags.append(label);
+          }
           if (m.albums && m.albums.length > 0) {
             const albTag = document.createElement("span");
             albTag.className = "tf-tag info";
@@ -3019,7 +3161,7 @@
       if (splitT2) filters.rule = group;
       if (splitT1) filters.group_size = group === "large_t1" ? "large" : "regular";
       for (const [key, id] of Object.entries({
-        media_type:"ddMediaFilter", time:"ddTimeFilter", albums:"ddAlbumFilter", protection:"ddProtection"
+        media_type:"ddMediaFilter", time:"ddTimeFilter", albums:"ddAlbumFilter", protection:"ddProtection",grade:"ddGrade",evidence:"ddEvidence"
       })) {
         const value = $(id).value;
         if (value && value !== "ALL") filters[key] = value;
@@ -3034,6 +3176,12 @@
       const started = performance.now();
       const context = {...filters, search:!!q, refresh:forceRefresh, offset:ddPageOffset};
       $("ddScope").textContent = "正在读取分组…";
+      const phaseTimer=setInterval(async()=>{
+        try{
+          const state=await (await apiFetch("/api/v1/admin/dedup/audit")).json();
+          if(version===ddVersion && state.phase) $("ddScope").textContent=["","1/3 读取相册、重复组和索引","2/3 匹配与排序","3/3 生成分级和诊断"][state.phase];
+        }catch{}
+      },1800);
       const rescanBtn = $("ddRescanBtn");
       if (forceRefresh) {
         rescanBtn.disabled = true;
@@ -3057,12 +3205,18 @@
         ddSnapshot = {scan_id:data.scan_id, ...filters, q:q || null};
         ddProtected = data.protected_matched;
         ddConflicts = data.conflict_matched;
-        $("ddScope").textContent = `可选 ${(data.total_matched - ddProtected - ddConflicts).toLocaleString()} 组 · 实况保护 ${ddProtected} 组 · 另有元数据冲突 ${ddConflicts} 组 · 副本共 ${fmtBytes(data.matched_bytes)}`;
+        $("ddScope").textContent = `可选 ${(data.total_matched - ddProtected - ddConflicts - data.isolated_matched).toLocaleString()} 组 · 实况保护 ${ddProtected} 组 · 元数据冲突 ${ddConflicts} 组 · 其他隔离 ${data.isolated_matched} 组 · 副本共 ${fmtBytes(data.matched_bytes)}`;
         ddLoadedOnce = true;
         $("ddCntT0").textContent = data.summary.t0_groups.toLocaleString();
         ddTotalMatched = data.total_matched;
         ddItems = data.items || [];
         const s = data.summary;
+        ddDefaultTz=s.default_tz_offset_seconds;
+        $("auditSummary").textContent=`待检 ${s.audits.pending||0} 组 · 已验证 ${s.audits.verified||0} 组 · 全库 X 级 ${s.grades.X||0} 组`;
+        for(const opt of $("ddGrade").options){
+          opt.dataset.label ||= opt.textContent;
+          opt.textContent=opt.dataset.label+" ("+(opt.value?s.grades[opt.value]||0:s.total_groups).toLocaleString()+")";
+        }
         const counts = {large_t1:s.large_t1_groups, regular_t1:s.t1_groups-s.large_t1_groups, all:s.total_groups, t0:s.t0_groups, t1:s.t1_groups, t2:s.t2_groups, t3:s.t3_groups, ...s.rule_counts};
         for (const opt of $("ddGroupFilter").options) {
           opt.dataset.label ||= opt.textContent;
@@ -3077,7 +3231,7 @@
         $("ddSubSkipped").textContent = `共 ${s.immich_raw_groups.toLocaleString()} 组 · 归组和跳过原因见诊断日志`;
         $("navDedupBadge").textContent = s.total_groups > 0 ? String(s.total_groups) : "OK";
         renderDedupList();
-        ddLog("scan", {...context, filter_cache_hit:data.filter_cache_hit, cache_hit:data.cache_hit, indexed:s.indexed_assets, scan_ms:s.scan_ms,
+        ddLog("scan", {...context, reused_sources:s.reused_sources, filter_cache_hit:data.filter_cache_hit, cache_hit:data.cache_hit, indexed:s.indexed_assets, scan_ms:s.scan_ms,
           handler_us:data.handler_us, cache_lookup_us:data.cache_lookup_us, filter_us:data.filter_us,
           request_ms:Math.round(parsedAt - started), headers_ms:Math.round(headersAt - started),
           body_ms:Math.round(bodyAt - headersAt), parse_ms:Math.round(parsedAt - bodyAt),
@@ -3090,8 +3244,10 @@
         ddItems = [];
         revokeDedupBlobs();
         $("ddList").replaceChildren();
+        if(err.status===409) watchAudit();
         showToast(`重复项扫描失败：${err.message}`, true);
       } finally {
+        clearInterval(phaseTimer);
         rescanBtn.disabled = false;
         rescanBtn.textContent = "重新扫描";
       }
@@ -3161,7 +3317,10 @@
 
     $("ddRescanBtn").onclick = () => loadDedupScan(true);
     const ddFilters = document.querySelectorAll("#panelDedup .tf-filters select");
-    ddFilters.forEach(filter => filter.onchange = () => loadDedupScan());
+    ddFilters.forEach(filter => filter.onchange = () => {
+      if(filter.id==="ddGrade" && filter.value) $("ddGroupFilter").value="all";
+      loadDedupScan();
+    });
     $("ddReset").onclick = () => {
       ddFilters.forEach(filter => filter.selectedIndex = 0);
       $("ddSearchInput").value = "";
@@ -3220,7 +3379,7 @@
         if (!authToken) return;
         box.replaceChildren();
         const note = document.createElement("p");
-        note.textContent = rows.length ? "记录按组列出。需复核的操作请在 Immich 核对实际状态，恢复请使用 Immich 回收站。" : "暂无记录";
+        note.textContent = rows.length ? "恢复时请先核对计划 ID 和实际移入数量，在 Immich 回收站还原并重新对账。相册迁移不会自动回退。" : "暂无记录";
         box.append(note);
         for (const r of rows) {
           const line = document.createElement("p");
@@ -3233,6 +3392,9 @@
         for (const [text, action] of [
           ["收起", () => box.replaceChildren()],
           ["导出本页记录", () => downloadJson("dedup-history.json", rows)],
+          ["导出恢复核对清单", () => downloadJson("restore-review.json", rows.filter(r=>r.trashed_count || r.state!=="completed").map(r=>({
+            kept:r.keep_id, planned:r.planned_ids, confirmed_count:r.trashed_count, state:r.state, time:r.created_at
+          })))],
           ["更早记录", () => loadDedupHistory(rows.at(-1).id)]
         ]) {
           if (text === "更早记录" && rows.length < 50) continue;
@@ -3250,8 +3412,8 @@
     };
     function previewText(p) {
       return [
-        `匹配 ${p.matched} 组 · ` + Object.entries(p.tiers).map(([k,v])=>k+" "+v).join(" / "),
-        `排除实况 ${p.protected} 组、其他元数据冲突 ${p.conflicts} 组`,
+        `匹配 ${p.scope_total} 组 · 本批 ${p.matched} 组 · ` + Object.entries(p.tiers).map(([k,v])=>k+" "+v).join(" / "),
+        `排除实况 ${p.protected} 组、其他元数据冲突 ${p.conflicts} 组、原图隔离 ${p.isolated} 组`,
         `其余候选共 ${p.copies} 个副本（${fmtBytes(p.bytes)}），需迁移 ${p.migrations} 条相册关系`,
         `元数据待核对 ${p.pending_metadata} 组 · 相差约 8 小时 ${p.shift_8h} 组 · T1 大组 ${p.large_groups} 组`,
         `尚需逐组确认 ${p.needs_review} 组。` + (p.executable ? "提交后将复查。" : "当前范围不能直接提交。")
@@ -3259,7 +3421,8 @@
     }
     function ddPayload(all) {
       const selected = all ? [] : [...ddSelected.values()];
-      return {...ddSnapshot, group_ids:all ? [] : [...ddSelected.keys()], apply_all_filtered:all,
+      const batch_size=all && !$("ddBatchLabel").hidden ? Number($("ddBatch").value) : undefined;
+      return {...ddSnapshot, batch_size,group_ids:all ? [] : [...ddSelected.keys()], apply_all_filtered:all,
         reviewed_keeps:Object.fromEntries(selected.filter(g => g.customKeep || ddReviewed.has(g.group_id))
           .map(g => [g.group_id, g.keep_asset_id])), migrate_albums:true};
     }
@@ -3275,9 +3438,11 @@
         p.needs_review = [...ddSelected.values()].filter(g=>g.tier!=="T0" && !ddReviewed.has(g.group_id)).length;
         if (p.needs_review) p.executable = false;
       }
-      ddLog("preview", {filtered:payload.apply_all_filtered, ...p});
+      const {preview_id,...stats}=p;
+      ddLog("preview", {filtered:payload.apply_all_filtered, ...stats});
       return p;
     }
+    $("ddBatch").onchange=()=>{if(!$("ddBatch").checkValidity()||!Number($("ddBatch").value)) $("ddBatch").value="10";};
     $("ddPreviewClose").onclick = () => $("ddPreviewDialog").close();
     $("ddPreview").onclick = async () => {
       const dialog = $("ddPreviewDialog");
@@ -3295,13 +3460,14 @@
     async function runDedupExecute(applyAllFiltered) {
       if (!ddSnapshot || $(applyAllFiltered ? "ddExecAllBtn" : "ddExecSelBtn").disabled) return;
       const selected = [...ddSelected.values()];
-      const details = applyAllFiltered ? "仅处理当前筛选的原始 SHA-1 一致资产" :
+      const details = applyAllFiltered ? (ddSnapshot.grade==="A"?"处理已复核的 A 级双图，将重新读取原图":"仅处理当前筛选的原始 SHA-1 一致资产") :
         selected.slice(0, 8).map(g => `保留 ${g.items.find(m => m.keep).original_filename} (${g.keep_asset_id})，移入回收站 ${g.trash_asset_ids.length} 项，迁移 ${g.albums_to_migrate.length} 个相册`).join("\n")
         + (selected.length > 8 ? `\n另有 ${selected.length - 8} 组，完整方案见“仅看已选”。` : "");
       const payload = ddPayload(applyAllFiltered);
       try {
         const plan = await previewDd(payload);
         if ($(applyAllFiltered ? "ddExecAllBtn" : "ddExecSelBtn").disabled) return;
+        payload.preview_id=plan.preview_id;
         if (!plan.executable) return showToast(previewText(plan),true);
         if (!confirm(`${previewText(plan)}\n${details}\n确认移入回收站？恢复期限取决于 Immich 设置。`)) return;
       } catch(err) {

@@ -184,6 +184,15 @@ impl Store {
         Ok((removed_dev, removed_links))
     }
 
+    pub(crate) fn original_audits(&self) -> AppResult<std::collections::HashMap<String, String>> {
+        let conn = self.lock()?;
+        let mut stmt =
+            conn.prepare("SELECT key,value FROM coordinator_meta WHERE key GLOB 'original-v1:*'")?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn get_meta(&self, key: &str) -> AppResult<Option<String>> {
         let conn = self.lock()?;
         let val = conn

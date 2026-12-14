@@ -95,9 +95,16 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/dedup/verification",
             get(verification_status).post(verification_control),
         )
+        .route(
+            "/api/v1/admin/dedup/audit",
+            get(audit_status).post(audit_control),
+        )
         .route("/api/v1/admin/dedup/preview", post(handle_dedup_preview))
         .route("/api/v1/admin/dedup/execute", post(handle_dedup_execute))
-        .route("/api/v1/admin/dedup/job-status", get(handle_dedup_job_status))
+        .route(
+            "/api/v1/admin/dedup/job-status",
+            get(handle_dedup_job_status),
+        )
         .route("/api/v1/devices/register", post(handle_register_device))
         .route(
             "/api/v1/sync/manifest",
@@ -451,6 +458,22 @@ struct VerificationControl {
     action: String,
     #[serde(default)]
     count: usize,
+}
+
+async fn audit_status(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(state.engine.audit_status()),
+    )
+}
+async fn audit_control(
+    State(state): State<AppState>,
+    Json(req): Json<VerificationControl>,
+) -> AppResult<Json<serde_json::Value>> {
+    state
+        .engine
+        .control_audit(&req.scan_id, &req.action, req.count)
+        .map(Json)
 }
 
 async fn verification_status(

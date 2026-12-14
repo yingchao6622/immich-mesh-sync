@@ -58,6 +58,8 @@ struct Breakdown {
     conflict_fields: BTreeMap<String, usize>,
     review_state: Counts,
     confidence: Counts,
+    original_time: Counts,
+    xmp_2858: usize,
 }
 
 fn valid_hash(s: &str) -> bool {
@@ -129,6 +131,17 @@ impl Breakdown {
         let kept = &g.items[0];
         let n = g.items.len();
         self.groups += 1;
+        for e in g.items.iter().filter_map(|m| m.evidence.as_ref()) {
+            self.xmp_2858 += usize::from(e.xmp_bytes == 2858);
+            count(
+                &mut self.original_time,
+                match e.confidence.as_str() {
+                    "trusted" => "trusted",
+                    "conflict" => "conflict",
+                    _ => "uncertain",
+                },
+            );
+        }
         self.members += n;
         self.max_members = self.max_members.max(n);
         self.protected += usize::from(g.protected);
@@ -307,6 +320,7 @@ fn sample(g: &DedupGroup, db: &Index, reasons: &[&str]) -> Value {
                 "same_name":m.original_filename == keep.original_filename,
                 "delta_s":m.taken_at.saturating_sub(keep.taken_at),
                 "tz_offset_s":m.tz_offset_seconds, "db_tz_recorded":row.map(|r|r.tz_recorded),
+                "original":m.evidence.as_ref().map(|e|json!({"confidence":e.confidence,"xmp_bytes":e.xmp_bytes,"camera_fields":e.camera_fields,"explicit_offset":e.offset.is_some()})),
                 "time_confidence":m.time_confidence,"exif_fields":m.exif_fields,
                 "time_anomaly":m.has_time_anomaly, "exif":m.exif_status,
                 "album_count":m.albums.len(), "mapping":origin(row),
@@ -314,7 +328,7 @@ fn sample(g: &DedupGroup, db: &Index, reasons: &[&str]) -> Value {
             })
         })
         .collect();
-    json!({"conflicts":g.conflicts,"metadata_complete":g.metadata_complete,"tier":g.tier, "rule":g.rule,"media":g.media_type,"protected":g.protected,
+    json!({"grade":g.grade,"audit":g.audit,"differences":g.differences,"conflicts":g.conflicts,"metadata_complete":g.metadata_complete,"tier":g.tier, "rule":g.rule,"media":g.media_type,"protected":g.protected,
            "sample_reasons":reasons,"count":g.items.len(),"raw_hash":raw_state(g, db),
            "time_span":time_bin(g),"migrations":g.albums_to_migrate.len(),"members":members})
 }
@@ -372,6 +386,8 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
             (g.items.len() >= 10, "large_group"),
             (g.protected, "live_protected"),
             (!g.conflicts.is_empty(), "metadata_conflict"),
+            (super::audit::failed(g), "audit_blocked"),
+            (g.grade == "A", "audit_ready"),
             (time_bin(g) == "shift_8h", "shift_8h"),
             (
                 g.items.iter().any(|m| m.exif_status != kept.exif_status),
@@ -431,6 +447,35 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
         json!({"format":format,"delta_bytes":delta,"groups":groups,"shift_8h":shift,"candidate_larger":larger})
     ).collect();
     pairs.sort_unstable_by_key(|g| &g.group_id);
+    let mut strata = BTreeMap::<_, Vec<_>>::new();
+    for g in pairs {
+        let diff = g.items[0].file_size.abs_diff(g.items[1].file_size);
+        let size_bin = match diff {
+            0 => 0,
+            382 => 1,
+            2850..=3108 => 2,
+            _ => 3,
+        };
+        strata
+            .entry((
+                format_kind(&g.items[0].original_filename),
+                time_bin(g),
+                size_bin,
+            ))
+            .or_default()
+            .push(g);
+    }
+    let mut pairs = Vec::new();
+    for i in 0..100 {
+        for pool in strata.values() {
+            if let Some(g) = pool.get(i) {
+                pairs.push(*g);
+            }
+        }
+        if pairs.len() >= 100 {
+            break;
+        }
+    }
     pairs.truncate(100);
     pools.insert("verification", pairs.iter().take(3).copied().collect());
     let mut chosen = BTreeMap::<_, (_, Vec<_>)>::new();
@@ -506,7 +551,7 @@ impl SyncEngine {
         summary["immich_no_new_candidates"] = legacy.unwrap_or_default();
         let job = self.dedup_job_status();
         Ok(json!({
-            "schema":"mesh-dedup-v3",
+            "schema":"mesh-dedup-v4",
             "last_job":job.scan_id.as_ref().map(|_| json!({
                 "running":job.running, "cancelled":job.cancelled, "processed":job.processed_groups,
                 "total":job.total_groups,"trashed":job.trashed_count,"failed":job.failed_count,
@@ -527,18 +572,23 @@ impl SyncEngine {
             let resp = self.immich.download_original(&target.id).await?;
             let bytes = crate::immich::bounded_body(resp, MAX_BYTES).await?;
             let size = bytes.len();
-            let (raw, payload, segments) = tokio::task::spawn_blocking(move || {
+            let (raw, payload, segments, structure) = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let mut segments = Counts::new();
                 let payload = crate::exifnorm::inspect_payload(&bytes, |label, len| {
                     *segments.entry(label).or_default() += len
                 });
-                (hex::encode(Sha1::digest(&bytes)), payload, segments)
+                (
+                    hex::encode(Sha1::digest(&bytes)),
+                    payload,
+                    segments,
+                    super::audit::structure(&bytes).err(),
+                )
             })
             .await
             .map_err(|_| AppError::Internal("校验任务中断".into()))?;
             Ok::<_, AppError>(json!({
-                "bytes":size, "segments":segments,
+                "bytes":size, "segments":segments,"structure":structure,
                 "raw": if !valid_hash(&target.raw) {"not_indexed"} else if raw.eq_ignore_ascii_case(&target.raw) {"match"} else {"mismatch"},
                 "payload": match payload {
                     None => "unsupported",

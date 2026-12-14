@@ -16,7 +16,7 @@ Cross-platform (**Android / HarmonyOS 5·6·7 / iOS**) full-mirror photo & video
 
 - Set a distinct `ADMIN_TOKEN` for the dashboard. If blank, `SYNC_TOKEN` retains admin access. After separation, phones use only `SYNC_TOKEN`. Bootstrap the library from the dashboard.
 - Back up the coordinator and Immich media separately. Upgrade the server and clients and refresh previews. Older clients can still transfer media. They cannot propagate deletions without reporting a complete scan.
-- Only T0 groups with matching original SHA-1 values allow batch cleanup. Review other groups individually. Album migration failure blocks cleanup of that group. Recovery depends on Immich trash settings.
+- Filtered batches support S (identical originals) and explicitly previewed A (verified padding-only differences). B and C require individual review. X blocks cleanup. Every T1 execution rechecks original bytes. Album migration failure blocks cleanup of that group. Recovery depends on Immich trash settings.
 - [Verification scope and remaining work](docs/implementation-status.md) · [Protocol](docs/protocol.md)
 
 ## Table of Contents

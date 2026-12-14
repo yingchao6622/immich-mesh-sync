@@ -695,6 +695,8 @@ pub struct TimeFixScanResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TimeFixApplyItem {
+    #[serde(default)]
+    pub require_remote_check: bool,
     pub expected_taken_at: Option<i64>,
     pub immich_asset_id: String,
     pub new_taken_at: i64,
@@ -827,6 +829,8 @@ pub enum DedupSize {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DedupFilters {
+    pub grade: Option<String>,
+    pub evidence: Option<String>,
     pub tier: Option<String>,
     pub media_type: Option<String>,
     pub q: Option<String>,
@@ -850,6 +854,9 @@ pub struct DedupScanQuery {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DedupScanSummary {
+    pub grades: std::collections::BTreeMap<String, usize>,
+    pub audits: std::collections::BTreeMap<String, usize>,
+    pub reused_sources: bool,
     pub priority: String,
     pub conflict_groups: usize,
     pub scanned_at: i64,
@@ -871,6 +878,9 @@ pub struct DedupScanSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupAssetItem {
+    #[serde(skip)]
+    pub(crate) expected: Option<(String, String)>,
+    pub evidence: Option<OriginalEvidence>,
     pub time_confidence: u8,
     pub exif_fields: u8,
     pub reason_code: String,
@@ -889,8 +899,29 @@ pub struct DedupAssetItem {
     pub decision_reason: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OriginalEvidence {
+    pub xmp_bytes: usize,
+    pub original_time: Option<i64>,
+    pub offset: Option<i32>,
+    pub filename_time: Option<i64>,
+    pub confidence: String,
+    pub camera_fields: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OriginalAudit {
+    pub status: String,
+    pub differences: Vec<String>,
+    pub members: Vec<OriginalEvidence>,
+    pub padding_only: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupGroup {
+    pub grade: String,
+    pub audit: String,
+    pub differences: Vec<String>,
     pub conflicts: Vec<String>,
     pub metadata_complete: bool,
     pub protected: bool,
@@ -919,6 +950,7 @@ pub struct DedupScanResponse {
     pub handler_us: u64,
     pub protected_matched: usize,
     pub conflict_matched: usize,
+    pub isolated_matched: usize,
     pub matched_bytes: i64,
     pub total_matched: usize,
     pub items: Vec<DedupGroup>,
@@ -926,6 +958,8 @@ pub struct DedupScanResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DedupExecuteRequest {
+    pub preview_id: Option<String>,
+    pub batch_size: Option<usize>,
     pub keep_asset_id: Option<String>,
     pub scan_id: Option<String>,
     /// Specific group IDs to execute (when `apply_all_filtered` is false)
@@ -950,6 +984,9 @@ fn default_true() -> bool {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DedupPreview {
+    pub preview_id: Option<String>,
+    pub scope_total: usize,
+    pub isolated: usize,
     pub matched: usize,
     pub protected: usize,
     pub conflicts: usize,

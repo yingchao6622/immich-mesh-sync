@@ -77,6 +77,7 @@ pub struct SyncEngine {
     pub log_buffer: LogBuffer,
     log_mirrored_via_tracing: bool,
     heic_transcode_sem: Arc<tokio::sync::Semaphore>,
+    pub(crate) audit: dedup::audit::Runtime,
     dedup_control: tokio::sync::watch::Sender<dedup::Control>,
     diagnostic_lock: Arc<tokio::sync::Mutex<()>>,
     diagnostic_pause: AtomicBool,
@@ -135,6 +136,7 @@ impl SyncEngine {
             log_buffer,
             log_mirrored_via_tracing,
             heic_transcode_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+            audit: Default::default(),
             dedup_control: tokio::sync::watch::channel(dedup::Control::Run).0,
             diagnostic_lock: Arc::new(tokio::sync::Mutex::new(())),
             diagnostic_pause: AtomicBool::new(false),
@@ -1723,7 +1725,47 @@ impl SyncEngine {
     ) -> AppResult<crate::models::TimeFixScanResponse> {
         let store = self.store.clone();
         let default_tz = self.config.default_tz_offset_seconds;
+        let evidence = if query
+            .category
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("original"))
+        {
+            Some(
+                self.dedup_cache
+                    .read()
+                    .ok()
+                    .and_then(|c| c.clone())
+                    .filter(|c| Utc::now().timestamp() - c.scanned_at <= 900)
+                    .ok_or_else(|| {
+                        AppError::Conflict("请先在去重工作台完成原图复核并刷新分组".into())
+                    })?,
+            )
+        } else {
+            None
+        };
         tokio::task::spawn_blocking(move || {
+            let mut confirmed = std::collections::HashMap::new();
+            if let Some(cache) = evidence {
+                for group in &cache.groups {
+                    if group.audit != "verified" || group.grade == "X" {
+                        continue;
+                    }
+                    for m in &group.items {
+                        if let Some(e) = &m.evidence
+                            && let (Some(t), Some(name), Some(offset)) =
+                                (e.original_time, e.filename_time, e.offset)
+                            && t.abs_diff(name) <= 60
+                            && t.abs_diff(m.taken_at) > 60
+                            && let Some((raw, _)) = &m.expected
+                            && store
+                                .get_asset(&m.immich_asset_id)?
+                                .is_some_and(|a| a.raw_sha1 == *raw)
+                        {
+                            confirmed.insert(m.immich_asset_id.clone(), (m.taken_at, t, offset));
+                        }
+                    }
+                }
+            }
             let rows = store.list_active_assets_for_time_scan()?;
             let now = Utc::now().timestamp();
             let category = query
@@ -1842,7 +1884,11 @@ impl SyncEngine {
                     summary.video_tz_shifted += 1;
                 }
 
+                let proof = confirmed
+                    .get(&row.immich_asset_id)
+                    .filter(|(old, _, _)| *old == row.canonical_taken_at);
                 let cat_ok = match category.as_str() {
+                    "original" => proof.is_some(),
                     "filename_mismatch" => is_fn_mismatch,
                     "suspicious" => is_suspicious,
                     "missing_exif" => is_missing_exif,
@@ -1926,6 +1972,9 @@ impl SyncEngine {
                     reasons.push("export_time".into());
                 }
 
+                if proof.is_some() {
+                    reasons.push("original".into());
+                }
                 matched.push(crate::models::TimeFixCandidate {
                     immich_asset_id: row.immich_asset_id,
                     original_filename: row.original_filename,
@@ -1936,10 +1985,14 @@ impl SyncEngine {
                     exif_status: row.exif_status,
                     current_taken_at: row.canonical_taken_at,
                     current_tz_offset: row.tz_offset_seconds,
-                    target_tz_offset: fn_tz,
-                    suggested_taken_at: fn_match.map(|m| m.timestamp),
-                    suggested_rule: fn_match.map(|m| m.rule.to_string()),
-                    delta_seconds,
+                    target_tz_offset: proof.map_or(fn_tz, |p| p.2),
+                    suggested_taken_at: proof
+                        .map(|p| p.1)
+                        .or_else(|| fn_match.map(|m| m.timestamp)),
+                    suggested_rule: proof
+                        .map(|_| "原图 EXIF 与文件名相符".into())
+                        .or_else(|| fn_match.map(|m| m.rule.to_string())),
+                    delta_seconds: proof.map(|p| p.1 - p.0).or(delta_seconds),
                     reasons,
                 });
             }
@@ -2022,6 +2075,7 @@ impl SyncEngine {
     }
 
     fn invalidate_dedup_after_time_change(&self) -> AppResult<()> {
+        self.audit.sources.lock().unwrap().take();
         self.dedup_cache
             .write()
             .map_err(|_| AppError::Internal("cache lock".into()))?
@@ -2095,6 +2149,27 @@ impl SyncEngine {
                     .is_some_and(|t| t != row.canonical_taken_at)
                 {
                     return ApplyOutcome::Failed("时间已变化，请重新扫描".into());
+                }
+                if item.require_remote_check {
+                    let valid = match (
+                        store.get_asset(&item.immich_asset_id),
+                        immich.get_asset_info(&item.immich_asset_id).await,
+                    ) {
+                        (Ok(Some(a)), Ok(Some(b))) => {
+                            a.global_status == GlobalStatus::Active
+                                && b.global_status == GlobalStatus::Active
+                                && a.raw_sha1.len() == 40
+                                && a.raw_sha1.eq_ignore_ascii_case(&b.raw_sha1)
+                                && b.id == item.immich_asset_id
+                                && b.taken_at == row.canonical_taken_at
+                                && b.live_photo_video_id.is_none()
+                                && row.live_photo_video_id.is_none()
+                        }
+                        _ => false,
+                    };
+                    if !valid {
+                        return ApplyOutcome::Failed("Immich 原图或时间已变化，请先对账".into());
+                    }
                 }
                 let companion = if let Some(vid) = &row.live_photo_video_id {
                     match store.get_asset_for_time_fix(vid) {

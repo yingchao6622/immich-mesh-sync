@@ -15,6 +15,7 @@ use crate::store::DedupAssetRow;
 
 use super::SyncEngine;
 
+pub(crate) mod audit;
 mod diagnostics;
 use diagnostics::{ScanStats, timed};
 
@@ -25,12 +26,20 @@ pub(super) enum Control {
     Cancel,
 }
 
+#[derive(Clone)]
+pub(in crate::syncengine) struct Sources {
+    at: i64,
+    duplicates: Arc<Vec<crate::immich::ImmichDuplicateGroup>>,
+    albums: Arc<HashMap<String, Vec<DedupAlbumRef>>>,
+}
+
 struct ScanInput {
+    reused_sources: bool,
     started: std::time::Instant,
     stats: ScanStats,
     now: i64,
-    immich_dups: Vec<crate::immich::ImmichDuplicateGroup>,
-    album_map: HashMap<String, Vec<DedupAlbumRef>>,
+    immich_dups: Arc<Vec<crate::immich::ImmichDuplicateGroup>>,
+    album_map: Arc<HashMap<String, Vec<DedupAlbumRef>>>,
     db_rows: Vec<DedupAssetRow>,
     priority: String,
 }
@@ -41,6 +50,7 @@ struct FilterIndex {
     positions: Vec<usize>,
     protected: usize,
     conflicts: usize,
+    isolated: usize,
     bytes: i64,
 }
 
@@ -235,6 +245,8 @@ fn build_dedup_group(
                 }
             );
             DedupAssetItem {
+                expected: None,
+                evidence: None,
                 reason_code: code.into(),
                 time_confidence: m.time_confidence,
                 exif_fields: m.review.exif_fields,
@@ -263,6 +275,9 @@ fn build_dedup_group(
     }
     let group_id = format!("{tier}-{}", hex::encode(Sha1::digest(ids.join("\0"))));
     Some(DedupGroup {
+        grade: String::new(),
+        audit: String::new(),
+        differences: vec![],
         protected,
         conflicts,
         metadata_complete,
@@ -301,6 +316,29 @@ fn filter_positions(groups: &[DedupGroup], filters: &DedupFilters) -> Vec<usize>
         .iter()
         .enumerate()
         .filter(|(_, g)| {
+            if filters.grade.as_ref().is_some_and(|v| v != &g.grade) {
+                return false;
+            }
+            if let Some(kind) = filters.evidence.as_deref() {
+                let hit = match kind {
+                    "id" => g.items[0].reason_code == "id_tiebreak",
+                    "anomaly" => g.items.iter().all(|m| m.has_time_anomaly),
+                    "rewrite" => g
+                        .items
+                        .iter()
+                        .any(|m| m.evidence.as_ref().is_some_and(|e| e.xmp_bytes == 2858)),
+                    "pending" => g.audit == "pending",
+                    "failed" => audit::failed(g),
+                    "trusted" | "uncertain" | "conflict" => g
+                        .items
+                        .iter()
+                        .any(|m| m.evidence.as_ref().is_some_and(|e| e.confidence == kind)),
+                    _ => false,
+                };
+                if !hit {
+                    return false;
+                }
+            }
             if let Some(ref t) = tier_norm
                 && g.tier != *t
             {
@@ -343,7 +381,7 @@ fn filter_positions(groups: &[DedupGroup], filters: &DedupFilters) -> Vec<usize>
                 && !match protection {
                     DedupProtection::Protected => g.protected,
                     DedupProtection::Conflict => !g.conflicts.is_empty(),
-                    DedupProtection::Selectable => !g.protected && g.conflicts.is_empty(),
+                    DedupProtection::Selectable => g.grade != "X",
                 }
             {
                 return false;
@@ -380,10 +418,12 @@ impl DedupScanCache {
             positions: filter_positions(&self.groups, filters),
             protected: 0,
             conflicts: 0,
+            isolated: 0,
             bytes: 0,
         };
         for &pos in &index.positions {
             let g = &self.groups[pos];
+            index.isolated += usize::from(g.grade == "X" && !g.protected && g.conflicts.is_empty());
             index.protected += usize::from(g.protected);
             index.conflicts += usize::from(!g.protected && !g.conflicts.is_empty());
             index.bytes += g.reclaimable_bytes;
@@ -403,6 +443,10 @@ fn summarize_dedup_groups(
     summary.total_groups = groups.len();
     for g in groups {
         *summary.rule_counts.entry(g.rule).or_default() += 1;
+        *summary.grades.entry(g.grade.clone()).or_default() += 1;
+        if g.tier == "T1" {
+            *summary.audits.entry(g.audit.clone()).or_default() += 1;
+        }
         summary.conflict_groups += usize::from(!g.conflicts.is_empty());
         summary.large_t1_groups += usize::from(g.tier == "T1" && g.items.len() >= 10);
         summary.total_trash_candidates += g.trash_asset_ids.len();
@@ -435,6 +479,7 @@ impl SyncEngine {
         validate_priority(priority)?;
         let refresh = query.refresh.unwrap_or(false);
         if refresh {
+            self.audit.sources.lock().unwrap().take();
             self.dedup_cache
                 .write()
                 .map_err(|_| AppError::Internal("cache lock".into()))?
@@ -457,6 +502,16 @@ impl SyncEngine {
         let cache = match cache {
             Some(c) => c,
             None => {
+                struct Progress<'a>(&'a std::sync::atomic::AtomicUsize);
+                impl Drop for Progress<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                let _progress = Progress(&self.audit.phase);
+                self.audit
+                    .phase
+                    .store(1, std::sync::atomic::Ordering::Relaxed);
                 let fresh = Arc::new(self.compute_dedup_scan_cache(priority).await?);
                 if let Ok(mut guard) = self.dedup_cache.write() {
                     *guard = Some(fresh.clone());
@@ -489,6 +544,7 @@ impl SyncEngine {
             matched_bytes: index.bytes,
             protected_matched: index.protected,
             conflict_matched: index.conflicts,
+            isolated_matched: index.isolated,
             total_matched,
             items,
         })
@@ -503,9 +559,31 @@ impl SyncEngine {
 
         let store = self.store.clone();
         let mut stats = ScanStats::default();
+        let sources = self
+            .audit
+            .sources
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|s| now - s.at < 120);
+        let reused_sources = sources.is_some();
         let ((immich_dups, dup_ms), (album_map, albums_ms), (db_rows_res, sqlite_ms)) = tokio::join!(
-            timed(self.immich.fetch_duplicates()),
-            timed(self.immich.fetch_full_asset_albums_map()),
+            timed(async {
+                match &sources {
+                    Some(s) => Ok(s.duplicates.clone()),
+                    None => self.immich.fetch_duplicates().await.map(Arc::new),
+                }
+            }),
+            timed(async {
+                match &sources {
+                    Some(s) => Ok(s.albums.clone()),
+                    None => self
+                        .immich
+                        .fetch_full_asset_albums_map()
+                        .await
+                        .map(Arc::new),
+                }
+            }),
             timed(async {
                 tokio::task::spawn_blocking(move || store.list_active_assets_for_dedup()).await
             }),
@@ -522,7 +600,29 @@ impl SyncEngine {
         let db_rows = db_rows_res
             .map_err(|e| AppError::Internal(format!("dedup sqlite join error: {e}")))??;
 
+        let at = sources.map_or(now, |s| s.at);
+        *self.audit.sources.lock().unwrap() = Some(Sources {
+            at,
+            duplicates: immich_dups.clone(),
+            albums: album_map.clone(),
+        });
+        if !reused_sources {
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                if let Some(engine) = weak.upgrade() {
+                    let mut cache = engine.audit.sources.lock().unwrap();
+                    if cache.as_ref().is_some_and(|s| s.at == at) {
+                        cache.take();
+                    }
+                }
+            });
+        }
+        self.audit
+            .phase
+            .store(2, std::sync::atomic::Ordering::Relaxed);
         let input = ScanInput {
+            reused_sources,
             started,
             stats,
             now,
@@ -539,6 +639,7 @@ impl SyncEngine {
 
     fn build_snapshot(&self, input: ScanInput) -> AppResult<DedupScanCache> {
         let ScanInput {
+            reused_sources,
             started,
             mut stats,
             now,
@@ -701,7 +802,7 @@ impl SyncEngine {
         // ------------------------------------------------------------------
         stats.finish("t1", &mut phase);
         let mut skipped_ai_groups = 0usize;
-        for raw_g in &immich_dups {
+        for raw_g in immich_dups.iter() {
             let mut produced_in_group = false;
             let mut available = 0;
             let mut t1_members = 0;
@@ -864,12 +965,17 @@ impl SyncEngine {
                 .then_with(|| a.group_id.cmp(&b.group_id))
         });
 
+        self.audit
+            .phase
+            .store(3, std::sync::atomic::Ordering::Relaxed);
+        let saved = self.store.original_audits()?;
         for g in &mut groups {
             g.protected |= g.items.iter().any(|i| {
                 db_by_id
                     .get(&i.immich_asset_id)
                     .is_some_and(|r| r.live_photo_video_id.is_some())
             });
+            audit::classify(g, &db_by_id, &saved, default_tz);
         }
         stats.finish("sort_and_protect", &mut phase);
         let diagnostics = diagnostics::collect(&groups, &db_by_id, stats);
@@ -878,6 +984,7 @@ impl SyncEngine {
         let summary = summarize_dedup_groups(
             &groups,
             DedupScanSummary {
+                reused_sources,
                 priority,
                 scanned_at,
                 indexed_assets,
@@ -979,7 +1086,7 @@ impl SyncEngine {
         {
             return Err(AppError::BadRequest("请分别提交筛选范围或已选分组".into()));
         }
-        let indices = if req.apply_all_filtered {
+        let mut indices = if req.apply_all_filtered {
             cache.index(&req.filters).0.positions.clone()
         } else {
             cache
@@ -1003,19 +1110,39 @@ impl SyncEngine {
         {
             return Err(AppError::BadRequest("保留方案与所选分组不一致".into()));
         }
+        let scope_total = indices.len();
+        let auto = req.apply_all_filtered && req.filters.grade.as_deref() == Some("A");
+        if auto || req.batch_size.is_some() {
+            if !req.apply_all_filtered || !matches!(req.batch_size, Some(1..=100)) {
+                return Err(AppError::BadRequest("按筛选处理每批 1–100 组".into()));
+            }
+            indices.truncate(req.batch_size.unwrap());
+        }
         if !preview
             && req.apply_all_filtered
-            && indices.iter().any(|&i| cache.groups[i].tier != "T0")
+            && indices.iter().any(|&i| {
+                let g = &cache.groups[i];
+                if auto { g.grade != "A" } else { g.tier != "T0" }
+            })
         {
-            return Err(AppError::BadRequest("仅 T0 可按筛选批量清理".into()));
+            return Err(AppError::BadRequest(
+                "仅 T0 或预演通过的 A 级可按筛选处理".into(),
+            ));
         }
+        let mut digest = sha1::Sha1::default();
+        use sha1::Digest;
+        digest.update(cache.id.as_bytes());
         let mut plan = DedupPreview {
+            scope_total,
             matched: indices.len(),
             ..Default::default()
         };
         let mut queue = Vec::new();
         for i in indices {
             let g = &cache.groups[i];
+            if auto {
+                digest.update(g.group_id.as_bytes());
+            }
             *plan.tiers.entry(g.tier.clone()).or_default() += 1;
             if g.protected {
                 plan.protected += 1;
@@ -1025,12 +1152,16 @@ impl SyncEngine {
                 plan.conflicts += 1;
                 continue;
             }
+            if g.grade == "X" {
+                plan.isolated += 1;
+                continue;
+            }
             let chosen = req
                 .reviewed_keeps
                 .get(&g.group_id)
                 .or(req.keep_asset_id.as_ref());
             plan.pending_metadata += usize::from(!g.metadata_complete);
-            plan.needs_review += usize::from(g.tier != "T0" && chosen.is_none());
+            plan.needs_review += usize::from(g.tier != "T0" && !auto && chosen.is_none());
             plan.large_groups += usize::from(g.tier == "T1" && g.items.len() >= 10);
             plan.shift_8h += usize::from(g.time_span_seconds.abs_diff(28800) <= 60);
             let mut group = std::borrow::Cow::Borrowed(g);
@@ -1070,6 +1201,8 @@ impl SyncEngine {
             Some(AppError::Conflict("实况照片需保留，已阻止清理".into()))
         } else if plan.conflicts > 0 {
             Some(AppError::Conflict("存在元数据冲突，已阻止清理".into()))
+        } else if plan.isolated > 0 {
+            Some(AppError::Conflict("原图校验未通过，已隔离".into()))
         } else if plan.large_groups > 0 && plan.matched > 1 {
             Some(AppError::BadRequest("T1 大组请单独复核和提交".into()))
         } else if plan.needs_review > 0 {
@@ -1082,6 +1215,22 @@ impl SyncEngine {
         plan.executable = blocked.is_none();
         if !preview && let Some(err) = blocked {
             return Err(err);
+        }
+        if auto && plan.executable {
+            let hash = hex::encode(digest.finalize());
+            let mut slot = self.audit.preview.lock().unwrap();
+            if preview {
+                let id = super::operation_id("plan");
+                *slot = Some((id.clone(), hash));
+                plan.preview_id = Some(id);
+            } else if slot
+                .take()
+                .is_none_or(|(id, h)| Some(id) != req.preview_id || h != hash)
+            {
+                return Err(AppError::Conflict(
+                    "A 级批次已变化，请重新预演并确认".into(),
+                ));
+            }
         }
         Ok((plan, queue))
     }
@@ -1131,6 +1280,7 @@ impl SyncEngine {
         }
 
         let engine = Arc::clone(self);
+        self.audit.sources.lock().unwrap().take();
         self.dedup_cache
             .write()
             .map_err(|_| AppError::Internal("cache lock".into()))?
@@ -1191,6 +1341,11 @@ impl SyncEngine {
             let mut trashed = 0;
             let result: AppResult<()> = async {
                 // Recheck the keep item, every target and the album snapshot before any write.
+                if g.tier == "T1" {
+                    failure_stage = "original_audit";
+                    self.ensure_originals(&g).await?;
+                    failure_stage = "asset_check";
+                }
                 let mut raw = None;
                 let mut reviews = Vec::new();
                 for item in &g.items {
@@ -1214,6 +1369,28 @@ impl SyncEngine {
                         return Err(AppError::Conflict(format!(
                             "资产 {id} 或相册已变化，请重新扫描"
                         )));
+                    }
+                    if g.grade == "A"
+                        && (asset.taken_at != item.taken_at
+                            || asset.original_filename != item.original_filename)
+                    {
+                        return Err(AppError::Conflict(
+                            "原图名称或拍摄时间有变化，请重新扫描".into(),
+                        ));
+                    }
+                    if g.tier == "T1"
+                        && (item
+                            .expected
+                            .as_ref()
+                            .is_none_or(|(raw, _)| !asset.raw_sha1.eq_ignore_ascii_case(raw))
+                            || self.store.get_asset(id)?.is_none_or(|r| {
+                                r.global_status != GlobalStatus::Active
+                                    || !r.raw_sha1.eq_ignore_ascii_case(&asset.raw_sha1)
+                                    || r.canonical_taken_at != item.taken_at
+                                    || r.live_photo_video_id.is_some()
+                            }))
+                    {
+                        return Err(AppError::Conflict("Immich 文件校验值已变化".into()));
                     }
                     if g.tier == "T0" {
                         if asset.raw_sha1.len() != 40
@@ -1288,6 +1465,12 @@ impl SyncEngine {
                 st.failed_count += g.trash_asset_ids.len() - trashed;
                 st.last_error = Some(e.to_string());
                 self.record_warn(e.to_string());
+                let failures: usize = st.failure_reasons.values().sum();
+                if failures >= 3 && failures * 10 >= st.processed_groups {
+                    return Err(AppError::Conflict(
+                        "失败至少 3 组且达到 10%，已停止剩余批次，请核查操作记录".into(),
+                    ));
+                }
                 if matches!(e, AppError::Internal(_) | AppError::Database(_)) {
                     return Err(e);
                 }
@@ -1331,11 +1514,9 @@ impl SyncEngine {
         if scan_res.items.len() != scan_res.total_matched {
             return Err(AppError::BadRequest("超过 20 万项，请缩小修复范围".into()));
         }
-        if (req
-            .category
-            .as_deref()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("shift8h"))
-            && req.plan_id.is_none())
+        if (req.category.as_deref().is_some_and(|v| {
+            v.trim().eq_ignore_ascii_case("shift8h") || v.trim().eq_ignore_ascii_case("original")
+        }) && req.plan_id.is_none())
             || req
                 .plan_id
                 .as_ref()
@@ -1355,6 +1536,7 @@ impl SyncEngine {
                     return None;
                 }
                 Some(TimeFixApplyItem {
+                    require_remote_check: it.reasons.iter().any(|r| r == "original"),
                     expected_taken_at: Some(it.current_taken_at),
                     immich_asset_id: it.immich_asset_id,
                     new_taken_at: suggested,
@@ -1366,7 +1548,7 @@ impl SyncEngine {
 
         if apply_items.is_empty() {
             return Err(AppError::BadRequest(
-                "当前筛选条件下没有可应用文件名建议时间的资产".to_string(),
+                "当前筛选条件下没有可应用建议时间的资产".to_string(),
             ));
         }
 
