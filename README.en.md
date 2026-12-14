@@ -8,7 +8,7 @@
 [![HarmonyOS HAP](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/harmonyos-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/harmonyos-build.yml)
 [![iOS IPA](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/ios-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/ios-build.yml)
 
-**[中文](README.md) | English | [Roadmap](ROADMAP.md)**
+**[中文](README.md) | English | [Changelog (中文)](CHANGELOG.md) | [Roadmap](ROADMAP.md)**
 
 Cross-platform (**Android / HarmonyOS 5·6·7 / iOS**) full-mirror photo & video sync system designed for **100k+ media assets**, built on top of an existing **Immich** server.
 

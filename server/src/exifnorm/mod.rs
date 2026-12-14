@@ -158,7 +158,7 @@ fn read_exif_taken_at(
 /// `"+08:00"`, `"+0800"`, `"-05:00"`, `"+00:00"`, etc.
 pub fn parse_tz_offset(s: &str) -> Option<i32> {
     let trimmed = s.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !trimmed.is_ascii() {
         return None;
     }
     if trimmed.eq_ignore_ascii_case("Z")
@@ -194,9 +194,15 @@ pub fn parse_tz_offset(s: &str) -> Option<i32> {
     } else {
         return None;
     };
+    if h_str.len() > 2
+        || m_str.len() > 2
+        || !h_str.bytes().chain(m_str.bytes()).all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
     let hours: i32 = h_str.parse().ok()?;
     let mins: i32 = m_str.parse().ok()?;
-    if hours > 14 || mins >= 60 {
+    if hours > 14 || mins >= 60 || (hours == 14 && mins != 0) {
         return None;
     }
     Some(sign * (hours * 3600 + mins * 60))
@@ -1013,6 +1019,9 @@ mod tests {
         assert_eq!(parse_tz_offset("+0900"), Some(32400));
         assert_eq!(parse_tz_offset(""), None);
         assert_eq!(parse_tz_offset("Asia/Shanghai"), None);
+        for invalid in ["中国标准时间", "＋08:00", "+14:30", "--8:00", "+8:-1"] {
+            assert_eq!(parse_tz_offset(invalid), None);
+        }
 
         // Explicit UTC+00:00 EXIF JPEG must yield Some(0), NOT None or default +08:00
         let minimal_jpeg: Vec<u8> = vec![

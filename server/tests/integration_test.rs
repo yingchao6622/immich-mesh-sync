@@ -3923,7 +3923,7 @@ async fn exact_dedup_requires_current_snapshot_and_preserves_surviving_alias() {
             current["scan_id"].as_str().unwrap()
         );
         let (_, report) = send_json(&app, "GET", &path, json!({})).await;
-        assert_eq!(report["schema"], "mesh-dedup-v6");
+        assert_eq!(report["schema"], "mesh-dedup-v7");
         assert_eq!(report["last_job"]["failure_groups"][reason], 1);
         assert!(report["last_job"].get("last_error").is_none());
     }
@@ -4413,6 +4413,17 @@ async fn original_audit_resumes_and_binds_grade_a_to_preview_and_live_bytes() {
     let (status,_) = send_json(&app,"POST",audit,json!({"scan_id":after["scan_id"],"action":"retry_limit","count":100})).await;
     assert_eq!(status,StatusCode::BAD_REQUEST);
     assert_eq!(after["summary"]["grades"]["A"], 1, "{after}");
+    let (_, manual) = send_json(&app, "GET", &format!("{scan}?evidence=conflict"), json!({})).await;
+    assert_eq!(manual["total_matched"], 1);
+    assert_eq!(manual["items"][0]["grade"], "B");
+    let reason = manual["items"][0]["manual_reason"].as_str().unwrap();
+    let path = format!(
+        "/api/v1/admin/dedup/diagnostics?scan_id={}",
+        after["scan_id"].as_str().unwrap()
+    );
+    let (_, report) = send_json(&app, "GET", &path, json!({})).await;
+    assert_eq!(report["analysis"]["manual_reasons"][reason], 1);
+    assert_eq!(report["analysis"]["tiers"]["T1"]["original_time"]["conflict"], 1);
     let (_, clock) = send_json(
         &app,
         "GET",

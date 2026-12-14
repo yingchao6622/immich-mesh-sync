@@ -927,6 +927,8 @@ pub struct OriginalAudit {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_reason: Option<String>,
     #[serde(default)]
     pub retry_limit: bool,
     pub grade: String,

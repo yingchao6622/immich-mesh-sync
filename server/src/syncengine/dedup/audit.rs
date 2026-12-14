@@ -131,18 +131,62 @@ fn key(g: &DedupGroup, tz: i32) -> String {
 pub(super) fn failed(g: &DedupGroup) -> bool {
     g.tier == "T1" && !matches!(g.audit.as_str(), "pending" | "verified" | "live")
 }
-fn eligible(g: &DedupGroup, a: &OriginalAudit) -> bool {
-    a.padding_only
-        && a.status == "verified"
-        && g.items.len() == 2
-        && g.metadata_complete
-        && g.conflicts.is_empty()
-        && !g.protected
-        && g.time_span_seconds == 0
-        && g.items[0].original_filename == g.items[1].original_filename
-        && g.items.iter().all(|m| !m.has_time_anomaly)
-        && a.members.iter().all(|m| m.confidence == "trusted")
+// Only an EXIF timestamp with an explicit offset can contradict the
+// library timestamp. A filename can be an export date, not the capture date.
+fn time_confidence(e: &OriginalEvidence, library: i64) -> &'static str {
+    let Some(t) = e.original_time else {
+        return "uncertain";
+    };
+    if e.offset.is_none() {
+        return "assumed";
+    }
+    if library <= 0 {
+        return "uncertain";
+    }
+    if t.abs_diff(library) > 60 {
+        return "conflict";
+    }
+    match e.filename_time {
+        Some(name) if name.abs_diff(t) <= 60 => "trusted",
+        Some(_) => "filename",
+        None => "uncertain",
+    }
 }
+
+// One set of checks for the preview, explanation and final live recheck.
+fn batch_blocker(g: &DedupGroup, a: &OriginalAudit) -> Option<&'static str> {
+    if a.status != "verified" || a.members.len() != g.items.len() {
+        Some("尚未核实所有原图")
+    } else if g.protected || !g.conflicts.is_empty() {
+        Some("有受保护的照片或信息不一致")
+    } else if g.items.len() != 2 {
+        Some("组内超过两个文件")
+    } else if !a.padding_only {
+        Some("两个文件还有其他差异，请对比拍摄信息和编辑记录")
+    } else if !g.metadata_complete {
+        Some("收藏、描述、位置或标签信息不全")
+    } else if g.time_span_seconds != 0 {
+        Some("图库里的拍摄时间不同")
+    } else if g.items[0].original_filename != g.items[1].original_filename {
+        Some("文件名不同")
+    } else if g.items.iter().any(|m| m.has_time_anomaly)
+        || !a.members.iter().all(|m| m.confidence == "trusted")
+    {
+        Some("拍摄时间还需要确认")
+    } else {
+        None
+    }
+}
+
+fn refresh_times(g: &DedupGroup, a: &mut OriginalAudit) {
+    // Cached evidence is stored in asset ID order, independent of keep preferences.
+    let mut items: Vec<_> = g.items.iter().collect();
+    items.sort_by_key(|m| &m.immich_asset_id);
+    for (item, e) in items.into_iter().zip(&mut a.members) {
+        e.confidence = time_confidence(e, item.taken_at).into();
+    }
+}
+
 pub(super) fn classify(
     g: &mut DedupGroup,
     db: &HashMap<String, DedupAssetRow>,
@@ -181,13 +225,18 @@ pub(super) fn classify(
         return;
     }
     g.audit = "pending".into();
-    if let Some(a) = saved
+    if let Some(mut a) = saved
         .get(&key(g, tz))
         .and_then(|s| serde_json::from_str::<OriginalAudit>(s).ok())
     {
+        refresh_times(g, &mut a);
         if a.status != "verified" || a.members.len() != g.items.len() {
             g.grade = "X".into();
-        } else if eligible(g, &a) {
+        } else if let Some(reason) = batch_blocker(g, &a) {
+            if g.grade == "B" {
+                g.manual_reason = Some(reason.into());
+            }
+        } else {
             g.grade = "A".into();
         }
         // V4/V5 used a fixed 32 MiB cap. Do not repeatedly enqueue files
@@ -479,25 +528,16 @@ fn inspect(
     )
     .filter(|m| !m.is_export_time)
     .map(|m| m.timestamp);
-    let confidence = match (original_time, filename_time) {
-        (Some(a), Some(b))
-            if a.abs_diff(b) <= 60 && a.abs_diff(item.taken_at) <= 60 && offset.is_some() =>
-        {
-            "trusted"
-        }
-        (Some(a), _) if a.abs_diff(item.taken_at) > 60 => "conflict",
-        (_, Some(b)) if b.abs_diff(item.taken_at) > 60 => "conflict",
-        _ => "uncertain",
-    };
-    let evidence = OriginalEvidence {
+    let mut evidence = OriginalEvidence {
         xmp_categories: segments.categories.iter().map(|s| s.to_string()).collect(),
         xmp_bytes,
         original_time,
         offset,
         filename_time,
-        confidence: confidence.into(),
+        confidence: String::new(),
         camera_fields: fields[..7].iter().flatten().count(),
     };
+    evidence.confidence = time_confidence(&evidence, item.taken_at).into();
     Ok(Inspection {
         hashes: segments.finish(),
         evidence,
@@ -630,8 +670,13 @@ impl SyncEngine {
 
     pub(super) async fn ensure_originals(&self, g: &DedupGroup) -> AppResult<()> {
         let a = self.audit_group(g, false).await?;
-        if a.status != "verified" || (g.grade == "A" && !eligible(g, &a)) {
+        if a.status != "verified" {
             return Err(AppError::Conflict(format!("原图复核未通过：{}", a.status)));
+        }
+        if g.grade == "A"
+            && let Some(reason) = batch_blocker(g, &a)
+        {
+            return Err(AppError::Conflict(format!("无法分批处理：{reason}")));
         }
         Ok(())
     }
@@ -803,6 +848,26 @@ impl SyncEngine {
 mod tests {
     use super::structure;
     #[test]
+    fn time_needs_a_known_zone_and_keeps_filename_disagreements_separate() {
+        use super::*;
+        let mut e = OriginalEvidence {
+            original_time: Some(100000),
+            filename_time: Some(100000),
+            ..Default::default()
+        };
+        assert_eq!(time_confidence(&e, 128800), "assumed");
+        assert_eq!(time_confidence(&e, 100000), "assumed");
+        e.offset = Some(0);
+        assert_eq!(time_confidence(&e, 100060), "trusted");
+        assert_eq!(time_confidence(&e, 99939), "conflict");
+        assert_eq!(time_confidence(&e, 128800), "conflict");
+        e.filename_time = Some(128800);
+        assert_eq!(time_confidence(&e, 100000), "filename");
+        e.original_time = None;
+        assert_eq!(time_confidence(&e, 100000), "uncertain");
+    }
+
+    #[test]
     fn queue_balances_strata_and_limits_retries_to_explicit_scope() {
         use super::*;
         let make = |id: &str, status: &str, size: i64, name: &str, span: u64| -> DedupGroup {
@@ -830,6 +895,16 @@ mod tests {
             make("9", "live", 10, "a.jpg", 0),
             make("10", "over_limit", 200_000_000, "a.jpg", 0),
         ];
+        let mut old = OriginalAudit {
+            members: vec![OriginalEvidence {
+                original_time: Some(28900),
+                confidence: "conflict".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        refresh_times(&groups[0], &mut old);
+        assert_eq!(old.members[0].confidence, "assumed");
         let all = || (0..groups.len()).collect();
         assert_eq!(queue(&groups, all(), "start", 4), vec![0, 3, 4, 5]);
         assert_eq!(queue(&groups, all(), "start", 100), vec![0, 3, 4, 5, 1, 2]);

@@ -8,7 +8,7 @@
 [![HarmonyOS HAP](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/harmonyos-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/harmonyos-build.yml)
 [![iOS IPA](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/ios-build.yml/badge.svg)](https://github.com/yingchao6622/immich-mesh-sync/actions/workflows/ios-build.yml)
 
-**中文 | [English](README.en.md) | [Roadmap 路线图](ROADMAP.md)**
+**中文 | [English](README.en.md) | [更新日志](CHANGELOG.md) | [Roadmap 路线图](ROADMAP.md)**
 
 基于已有 **Immich** 服务端构建的跨平台（**Android / HarmonyOS 5·6·7 / iOS**）全量镜像相册同步系统，面向 **10 万+ 照片与视频资产**设计。
 
@@ -22,7 +22,7 @@
 - 不勾选时点「预演全部匹配」，可查看整批 T1 等候选的副本大小、相册迁移量、冲突和待确认数量。勾选后点「预演已选」，会采用手动保留方案。预演只读取扫描快照，不启动清理。实际提交需再次确认。
 - 时间工作台新增「文件名相差约 8 小时」，按文件名和索引时间的差值筛选，容差 60 秒。先核对建议方向，再选择单项或跨页修复。跨页应用跳过识别出的导出时间。修改或撤销时间后，请重新扫描去重分组。
 - 在「T1 原图复核」中从小批量开始，暂停或重启后继续待检。正式复核逐组保存，执行前会再次读取组内原图。单文件默认上限 128 MiB（`DEDUP_AUDIT_MAX_MIB`），超过 8 MiB 使用临时文件。旧版用户可点「仅重试超限组」。超限、尾部附加数据、动态照片标记或哈希不符时会阻止清理。时间工作台的「原图时间复核」使用已复核组的明确 EXIF 时区与文件名交叉核对。
-- 反馈去重问题时打开「诊断日志」，查看全库报告，点击「导出 AI 诊断包」。可选「后台抽检原图」后再导出。无需逐组记录。详见[去重诊断说明](docs/dedup-diagnostics.md)。
+- 反馈去重问题时打开「诊断日志」，查看「检查结果」和「详细数据」，点击「导出 AI 诊断包」。可选「后台抽检原图」后再导出。无需逐组记录。详见[去重诊断说明](docs/dedup-diagnostics.md)。
 - [分项进度和验证范围](docs/implementation-status.md) · [同步协议](docs/protocol.md)
 
 ## 目录

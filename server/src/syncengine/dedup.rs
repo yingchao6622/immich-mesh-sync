@@ -122,10 +122,12 @@ fn assess_time(
         return (true, 0);
     }
     let fn_tz = match (exif_status, tz_explicit) {
-        (ExifStatus::Ok, Some(explicit)) if explicit != 0 => explicit,
+        (ExifStatus::Ok, Some(explicit)) => explicit,
         _ => default_tz,
     };
-    if let Some(m) = crate::exifnorm::parse_filename_timestamp_with_rule(filename, fn_tz, now) {
+    if let Some(m) = crate::exifnorm::parse_filename_timestamp_with_rule(filename, fn_tz, now)
+        && !m.is_export_time
+    {
         let delta = m.timestamp - taken_at;
         let is_exact_tz_shift = default_tz != 0
             && (delta.abs() - i64::from(default_tz.abs())).abs() <= 300;
@@ -187,10 +189,10 @@ fn build_dedup_group(
 
     let (tier, match_reason) = match rule {
         DedupRule::Original => ("T0", "原始文件 SHA-1 一致"),
-        DedupRule::Payload => ("T1", "图像载荷一致，请核对元数据"),
-        DedupRule::ImmichName => ("T2", "Immich 重复组 + 完全同名候选"),
-        DedupRule::LibraryName => ("T2", "全库同名 + 近似大小候选（含视频）"),
-        DedupRule::Similar => ("T3", "AI 重复组 + 拍摄时间精确到秒 + 分辨率一致"),
+        DedupRule::Payload => ("T1", "图像数据相同，请核对拍摄时间和编辑记录"),
+        DedupRule::ImmichName => ("T2", "Immich 认为可能重复，文件名也相同"),
+        DedupRule::LibraryName => ("T2", "文件名相同，大小相近"),
+        DedupRule::Similar => ("T3", "画面相似，拍摄时间和分辨率相同"),
     };
     let times = members.iter().map(|m| m.taken_at);
     let time_span_seconds = times.clone().max()?.abs_diff(times.min()?);
@@ -231,20 +233,19 @@ fn build_dedup_group(
             let code = reasons[idx];
             let reason = match code {
                 "time_confidence" => "时间可信度更高",
-                "exif_fields" => "EXIF 状态或完整度更优",
+                "exif_fields" => "相机记录更完整",
                 "resolution" => "像素更多",
-                "album_count" => "相册更多",
+                "album_count" => "加入的相册更多，不能据此判断原件",
                 "earlier_time" => "同分，拍摄时间更早",
-                _ => "同分，仅按 ID 排序",
+                _ => "条件相同，无法判断哪张是原件",
             };
-            let decision_reason = format!(
-                "{} · {reason}",
-                if keep {
-                    "推荐保留"
-                } else {
-                    "推荐项依据"
-                }
-            );
+            let decision_reason = if code == "id_tiebreak" {
+                reason.to_owned()
+            } else if keep {
+                format!("建议保留 · {reason}")
+            } else {
+                format!("保留另一份的原因 · {reason}")
+            };
             DedupAssetItem {
                 expected: None,
                 evidence: None,
@@ -276,6 +277,7 @@ fn build_dedup_group(
     }
     let group_id = format!("{tier}-{}", hex::encode(Sha1::digest(ids.join("\0"))));
     Some(DedupGroup {
+        manual_reason: None,
         retry_limit: false,
         grade: String::new(),
         audit: String::new(),
@@ -340,7 +342,7 @@ fn filter_positions(groups: &[DedupGroup], filters: &DedupFilters) -> Vec<usize>
                         g.tier == "T1" && audit::outcome(&g.audit) == kind
                     }
                     "jpeg_mpf" | "jpeg_trailer" => g.audit == kind,
-                    "trusted" | "uncertain" | "conflict" => g
+                    "trusted" | "uncertain" | "conflict" | "assumed" | "filename" => g
                         .items
                         .iter()
                         .any(|m| m.evidence.as_ref().is_some_and(|e| e.confidence == kind)),
@@ -688,7 +690,7 @@ impl SyncEngine {
                 &row.original_filename,
                 row.canonical_taken_at,
                 row.exif_status,
-                row.tz_offset_explicit,
+                row.tz_offset_explicit.filter(|_| row.tz_recorded),
                 default_tz,
                 now,
             );
@@ -732,7 +734,9 @@ impl SyncEngine {
                     &a.original_filename,
                     taken_at,
                     exif_status,
-                    tz_explicit,
+                    a.tz_offset_seconds.or_else(|| {
+                        db_row.filter(|r| r.tz_recorded).and_then(|r| r.tz_offset_explicit)
+                    }),
                     default_tz,
                     now,
                 );
@@ -1267,7 +1271,7 @@ impl SyncEngine {
         let (_, selected_groups) = self.plan_dedup(&req, false)?;
         let scan = req
             .scan_id
-            .ok_or_else(|| AppError::Conflict("缺少扫描快照".into()))?;
+            .ok_or_else(|| AppError::Conflict("请先扫描重复文件".into()))?;
         let total_groups = selected_groups.len();
         let total_trash_assets: usize = selected_groups
             .iter()
@@ -1673,6 +1677,18 @@ impl SyncEngine {
 #[cfg(test)]
 mod priority_tests {
     use super::*;
+
+    #[test]
+    fn explicit_utc_is_not_replaced_by_the_default_zone() {
+        assert_eq!(
+            assess_time("IMG_20240501_040000.jpg", 1714536000, ExifStatus::Ok, Some(0), 28800, 1750000000),
+            (false, 2)
+        );
+        assert_eq!(
+            assess_time("mmexport1732360000123.jpg", 1732360000, ExifStatus::Ok, Some(0), 28800, 1750000000),
+            (false, 1)
+        );
+    }
 
     #[test]
     fn keep_priority_and_reason_follow_the_same_order() {

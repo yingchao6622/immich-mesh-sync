@@ -137,6 +137,8 @@ impl Breakdown {
                 &mut self.original_time,
                 match e.confidence.as_str() {
                     "trusted" => "trusted",
+                    "assumed" => "assumed",
+                    "filename" => "filename",
                     "conflict" => "conflict",
                     _ => "uncertain",
                 },
@@ -282,6 +284,7 @@ struct Target {
 pub(super) struct Diagnostics {
     size_outcomes: BTreeMap<&'static str, Counts>,
     clock_direction: Counts,
+    manual_reasons: BTreeMap<String, usize>,
     differences: BTreeMap<String, usize>,
     xmp_categories: BTreeMap<String, usize>,
     time_offsets: BTreeMap<String, usize>,
@@ -333,7 +336,7 @@ fn sample(g: &DedupGroup, db: &Index, reasons: &[&str]) -> Value {
             })
         })
         .collect();
-    json!({"grade":g.grade,"audit":g.audit,"differences":g.differences,"conflicts":g.conflicts,"metadata_complete":g.metadata_complete,"tier":g.tier, "rule":g.rule,"media":g.media_type,"protected":g.protected,
+    json!({"grade":g.grade,"manual_reason":g.manual_reason,"audit":g.audit,"differences":g.differences,"conflicts":g.conflicts,"metadata_complete":g.metadata_complete,"tier":g.tier, "rule":g.rule,"media":g.media_type,"protected":g.protected,
            "sample_reasons":reasons,"count":g.items.len(),"raw_hash":raw_state(g, db),
            "time_span":time_bin(g),"migrations":g.albums_to_migrate.len(),"members":members})
 }
@@ -381,8 +384,12 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
     let mut time_offsets = BTreeMap::new();
     let mut size_outcomes = BTreeMap::<_, Counts>::new();
     let mut clock_direction = Counts::default();
+    let mut manual_reasons = BTreeMap::new();
     for g in groups {
         if g.tier == "T1" {
+            if let Some(reason) = &g.manual_reason {
+                *manual_reasons.entry(reason.clone()).or_default() += 1;
+            }
             count(
                 size_outcomes.entry(super::audit::size_bin(g)).or_default(),
                 super::audit::outcome(&g.audit),
@@ -560,6 +567,7 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
     Diagnostics {
         size_outcomes,
         clock_direction,
+        manual_reasons,
         differences,
         xmp_categories,
         time_offsets,
@@ -582,7 +590,7 @@ impl SyncEngine {
             .ok()
             .and_then(|g| g.clone())
             .filter(|cache| cache.id == scan && Utc::now().timestamp() - cache.scanned_at <= 900)
-            .ok_or_else(|| AppError::Conflict("诊断快照已更新或过期，请重新扫描".into()))
+            .ok_or_else(|| AppError::Conflict("扫描结果已更新或过期，请重新扫描".into()))
     }
 
     pub(crate) fn dedup_report(&self, scan: &str) -> AppResult<Value> {
@@ -596,7 +604,7 @@ impl SyncEngine {
         summary["immich_no_new_candidates"] = legacy.unwrap_or_default();
         let job = self.dedup_job_status();
         Ok(json!({
-            "schema":"mesh-dedup-v6",
+            "schema":"mesh-dedup-v7",
             "audit_run":self.audit_status(),
             "timeline":self.store.dedup_timeline()?,
             "environment":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"version":env!("CARGO_PKG_VERSION")},
@@ -778,7 +786,7 @@ impl SyncEngine {
     ) -> AppResult<Value> {
         if action == "pause" {
             if self.verification_status(scan)?["state"] != "running" {
-                return Err(AppError::Conflict("当前快照没有正在运行的抽检".into()));
+                return Err(AppError::Conflict("这次扫描没有正在运行的抽检".into()));
             }
             self.diagnostic_pause.store(true, Ordering::Release);
             return self.verification_status(scan);
