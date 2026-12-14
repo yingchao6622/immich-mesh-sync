@@ -3204,7 +3204,7 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
                     Json(json!({ "ok": true }))
                 }
             }).get(|AxumPath(id): AxumPath<String>| async move {
-                Json(json!({"id":id,"visibility":"timeline","isTrashed":false}))
+                Json(json!({"id":id,"isFavorite":false,"tags":[],"exifInfo":{},"visibility":"timeline","isTrashed":false}))
             }),
         );
 
@@ -3577,16 +3577,36 @@ fn later_history_blocks_undo_even_if_current_time_matches() {
 
 #[tokio::test]
 async fn exact_dedup_requires_current_snapshot_and_preserves_surviving_alias() {
+    let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let detail_mode = mode.clone();
     let mock = Router::new()
         .route("/api/albums", get(|| async { Json(json!([])) }))
         .route("/api/duplicates", get(|| async { Json(json!([])) }))
-        .route("/api/assets/{id}", get(|AxumPath(id): AxumPath<String>| async move {
-            Json(json!({"id":id,"checksum":"a".repeat(40),"visibility":"timeline","isTrashed":false}))
-        }))
-        .route("/api/assets", axum::routing::delete(|Json(body): Json<Value>| async move {
-            assert_eq!(body, json!({"ids":["a"],"force":false}));
-            StatusCode::NO_CONTENT
-        }));
+        .route(
+            "/api/assets/{id}",
+            get(move |AxumPath(id): AxumPath<String>| {
+                let mode = detail_mode.load(std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    let mut asset = json!({"id":id,"isFavorite":false,"tags":[],"exifInfo":{},
+                    "checksum":"a".repeat(40),"visibility":"timeline","isTrashed":false});
+                    if id == "a" {
+                        match mode {
+                            1 => asset["isFavorite"] = json!(true),
+                            2 => asset["tags"] = Value::Null,
+                            _ => {}
+                        }
+                    }
+                    Json(asset)
+                }
+            }),
+        )
+        .route(
+            "/api/assets",
+            axum::routing::delete(|Json(body): Json<Value>| async move {
+                assert_eq!(body, json!({"ids":["a"],"force":false}));
+                StatusCode::NO_CONTENT
+            }),
+        );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
@@ -3619,6 +3639,19 @@ async fn exact_dedup_requires_current_snapshot_and_preserves_surviving_alias() {
     }
     let scan = "/api/v1/admin/dedup/scan?refresh=true";
     let execute = "/api/v1/admin/dedup/execute";
+    let custom = "/api/v1/admin/dedup/scan?priority=albums,time,resolution,exif";
+    let (_, custom_scan) = send_json(&app, "GET", custom, json!({})).await;
+    assert_eq!(
+        custom_scan["summary"]["priority"],
+        "albums,time,resolution,exif"
+    );
+    assert_eq!(
+        send_json(&app, "GET", custom, json!({})).await.1["cache_hit"],
+        true
+    );
+    let (_, default_scan) = send_json(&app, "GET", "/api/v1/admin/dedup/scan", json!({})).await;
+    assert_eq!(default_scan["cache_hit"], false);
+    assert_ne!(custom_scan["scan_id"], default_scan["scan_id"]);
     let (_, old) = send_json(&app, "GET", scan, json!({})).await;
     let (_, new) = send_json(&app, "GET", scan, json!({})).await;
     assert_eq!(new["summary"]["t0_groups"], 2, "{new}");
@@ -3657,6 +3690,27 @@ async fn exact_dedup_requires_current_snapshot_and_preserves_surviving_alias() {
     .await
     .unwrap();
     assert_eq!(engine.dedup_job_status().trashed_count, 0);
+    // Even manual keep overrides must pass the live metadata check before writes.
+    for (state, message) in [(1, "收藏"), (2, "缺少必要元数据")] {
+        mode.store(state, std::sync::atomic::Ordering::SeqCst);
+        let (_, snapshot) = send_json(&app, "GET", scan, json!({})).await;
+        let body = json!({"scan_id":snapshot["scan_id"],"group_ids":[plain["group_id"]],"keep_asset_id":"b"});
+        assert_eq!(
+            send_json(&app, "POST", execute, body).await.0,
+            StatusCode::OK
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while engine.dedup_job_status().running {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let status = engine.dedup_job_status();
+        assert_eq!(status.trashed_count, 0);
+        assert!(status.last_error.unwrap().contains(message));
+    }
+    mode.store(0, std::sync::atomic::Ordering::SeqCst);
     let (_, fresh) = send_json(&app, "GET", scan, json!({})).await;
     let payload =
         json!({"scan_id":fresh["scan_id"],"group_ids":[plain["group_id"]],"keep_asset_id":"b"});

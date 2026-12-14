@@ -1,4 +1,4 @@
-use std::cmp::Reverse;
+use crate::immich::ReviewMetadata;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -47,6 +47,9 @@ struct CandidateMeta {
     exif_status: ExifStatus,
     albums: Vec<DedupAlbumRef>,
     has_time_anomaly: bool,
+    time_confidence: u8,
+    review: ReviewMetadata,
+    live: bool,
 }
 
 fn is_generic_short_counter_filename(lower: &str) -> bool {
@@ -73,19 +76,19 @@ fn sizes_close_for_global_t2(lower_name: &str, a: i64, b: i64) -> bool {
     diff <= tolerance
 }
 
-fn compute_has_time_anomaly(
+fn assess_time(
     filename: &str,
     taken_at: i64,
     exif_status: ExifStatus,
     tz_explicit: Option<i32>,
     default_tz: i32,
     now: i64,
-) -> bool {
+) -> (bool, u8) {
     if taken_at < 631_152_000 || taken_at > now + 86_400 {
-        return true;
+        return (true, 0);
     }
     if exif_status == ExifStatus::VideoTzShifted {
-        return true;
+        return (true, 0);
     }
     let fn_tz = match (exif_status, tz_explicit) {
         (ExifStatus::Ok, Some(explicit)) if explicit != 0 => explicit,
@@ -96,13 +99,57 @@ fn compute_has_time_anomaly(
         let is_exact_tz_shift = default_tz != 0
             && (delta.abs() - i64::from(default_tz.abs())).abs() <= 300;
         if delta <= -3600 || is_exact_tz_shift {
-            return true;
+            return (true, 0);
+        }
+        if delta.abs() <= 60 {
+            return (false, 2);
         }
     }
-    false
+    (false, 1)
 }
 
-fn build_dedup_group(rule: DedupRule, mut members: Vec<CandidateMeta>) -> Option<DedupGroup> {
+const DEFAULT_PRIORITY: &str = "time,exif,resolution,albums";
+
+fn validate_priority(priority: &str) -> AppResult<()> {
+    let keys: Vec<_> = priority.split(',').collect();
+    if keys.len() != 4 || !DEFAULT_PRIORITY.split(',').all(|k| keys.contains(&k)) {
+        return Err(AppError::BadRequest(
+            "保留优先级必须包含四项且不重复".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn compare_keep(
+    a: &CandidateMeta,
+    b: &CandidateMeta,
+    order: &[&str],
+) -> (std::cmp::Ordering, &'static str) {
+    let pixels = |m: &CandidateMeta| u64::from(m.width) * u64::from(m.height);
+    let exif = |m: &CandidateMeta| (m.exif_status == ExifStatus::Ok, m.review.exif_fields);
+    for key in order {
+        let result = match *key {
+            "time" => (b.time_confidence.cmp(&a.time_confidence), "time_confidence"),
+            "exif" => (exif(b).cmp(&exif(a)), "exif_fields"),
+            "resolution" => (pixels(b).cmp(&pixels(a)), "resolution"),
+            "albums" => (b.albums.len().cmp(&a.albums.len()), "album_count"),
+            _ => unreachable!("validated priority"),
+        };
+        if !result.0.is_eq() {
+            return result;
+        }
+    }
+    if a.time_confidence > 0 && a.taken_at != b.taken_at {
+        return (a.taken_at.cmp(&b.taken_at), "earlier_time");
+    }
+    (a.id.cmp(&b.id), "id_tiebreak")
+}
+
+fn build_dedup_group(
+    rule: DedupRule,
+    mut members: Vec<CandidateMeta>,
+    order: &[&str],
+) -> Option<DedupGroup> {
     if members.len() < 2 {
         return None;
     }
@@ -117,38 +164,13 @@ fn build_dedup_group(rule: DedupRule, mut members: Vec<CandidateMeta>) -> Option
     let times = members.iter().map(|m| m.taken_at);
     let time_span_seconds = times.clone().max()?.abs_diff(times.min()?);
 
-    // Smart Keep Priority (Anti-Immich-Default):
-    // 1. Belongs to >= 1 album (never lose organized albums!)
-    // 2. More albums (e.g. 2 albums > 1 album)
-    // 3. Normal timestamp (no 8h shift / no copy-date anomaly)
-    // 4. Real camera EXIF (`ExifStatus::Ok`)
-    // 5. Higher pixel resolution (width * height)
-    // 6. Larger file size (only AFTER album/time/EXIF are equal)
-    // 7. Earlier taken_at
-    // 8. Deterministic ID tie-breaker
-    members.sort_by(|a, b| {
-        let ka = (
-            !a.albums.is_empty(),
-            a.albums.len(),
-            !a.has_time_anomaly,
-            a.exif_status == ExifStatus::Ok,
-            u64::from(a.width) * u64::from(a.height),
-            a.file_size,
-            Reverse(a.taken_at),
-            Reverse(a.id.as_str()),
-        );
-        let kb = (
-            !b.albums.is_empty(),
-            b.albums.len(),
-            !b.has_time_anomaly,
-            b.exif_status == ExifStatus::Ok,
-            u64::from(b.width) * u64::from(b.height),
-            b.file_size,
-            Reverse(b.taken_at),
-            Reverse(b.id.as_str()),
-        );
-        kb.cmp(&ka)
-    });
+    members.sort_by(|a, b| compare_keep(a, b, order).0);
+    let conflicts = ReviewMetadata::conflicts(members.iter().map(|m| &m.review));
+    let metadata_complete = members.iter().all(|m| m.review.complete());
+    let protected = members.iter().any(|m| m.live);
+    let reasons: Vec<_> = (0..members.len())
+        .map(|i| compare_keep(&members[0], &members[i.max(1)], order).1)
+        .collect();
 
     let media_type = members[0].media_type;
     let keep_id = members[0].id.clone();
@@ -170,33 +192,32 @@ fn build_dedup_group(rule: DedupRule, mut members: Vec<CandidateMeta>) -> Option
         }
     }
 
-    let keep_reason = if !members[0].albums.is_empty() {
-        format!("保留：已在 {} 个相册中", members[0].albums.len())
-    } else if !members[0].has_time_anomaly && members.iter().skip(1).any(|m| m.has_time_anomaly) {
-        "保留：时间正常（副本时间异常）".to_string()
-    } else if members[0].exif_status == ExifStatus::Ok
-        && members.iter().skip(1).any(|m| m.exif_status != ExifStatus::Ok)
-    {
-        "保留：含完整相机 EXIF".to_string()
-    } else {
-        "保留：最优原件".to_string()
-    };
-
     let items: Vec<DedupAssetItem> = members
         .into_iter()
         .enumerate()
         .map(|(idx, m)| {
             let keep = idx == 0;
-            let decision_reason = if keep {
-                keep_reason.clone()
-            } else if m.has_time_anomaly {
-                "移入回收站：重复副本（时间异常）".to_string()
-            } else if !m.albums.is_empty() {
-                format!("移入回收站：将自动迁移 {} 个相册至保留项", m.albums.len())
-            } else {
-                "移入回收站：冗余副本".to_string()
+            let code = reasons[idx];
+            let reason = match code {
+                "time_confidence" => "时间可信度更高",
+                "exif_fields" => "EXIF 状态或完整度更优",
+                "resolution" => "像素更多",
+                "album_count" => "相册更多",
+                "earlier_time" => "同分，拍摄时间更早",
+                _ => "同分，仅按 ID 排序",
             };
+            let decision_reason = format!(
+                "{} · {reason}",
+                if keep {
+                    "推荐保留"
+                } else {
+                    "推荐项依据"
+                }
+            );
             DedupAssetItem {
+                reason_code: code.into(),
+                time_confidence: m.time_confidence,
+                exif_fields: m.review.exif_fields,
                 immich_asset_id: m.id,
                 original_filename: m.original_filename,
                 media_type: m.media_type,
@@ -222,7 +243,9 @@ fn build_dedup_group(rule: DedupRule, mut members: Vec<CandidateMeta>) -> Option
     }
     let group_id = format!("{tier}-{}", hex::encode(Sha1::digest(ids.join("\0"))));
     Some(DedupGroup {
-        protected: false,
+        protected,
+        conflicts,
+        metadata_complete,
         group_id,
         tier: tier.to_string(),
         rule,
@@ -299,7 +322,11 @@ fn filter_dedup_groups<'a>(
                 }
             }
             if let Some(protection) = &filters.protection
-                && g.protected != matches!(protection, DedupProtection::Protected)
+                && !match protection {
+                    DedupProtection::Protected => g.protected,
+                    DedupProtection::Conflict => !g.conflicts.is_empty(),
+                    DedupProtection::Selectable => !g.protected && g.conflicts.is_empty(),
+                }
             {
                 return false;
             }
@@ -327,6 +354,7 @@ fn summarize_dedup_groups(
     summary.total_groups = groups.len();
     for g in groups {
         *summary.rule_counts.entry(g.rule).or_default() += 1;
+        summary.conflict_groups += usize::from(!g.conflicts.is_empty());
         summary.large_t1_groups += usize::from(g.tier == "T1" && g.items.len() >= 10);
         summary.total_trash_candidates += g.trash_asset_ids.len();
         summary.reclaimable_bytes += g.reclaimable_bytes;
@@ -354,6 +382,8 @@ impl SyncEngine {
             .maintenance_lock
             .try_lock()
             .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
+        let priority = query.priority.as_deref().unwrap_or(DEFAULT_PRIORITY);
+        validate_priority(priority)?;
         let refresh = query.refresh.unwrap_or(false);
         if refresh {
             self.dedup_cache
@@ -366,7 +396,9 @@ impl SyncEngine {
                 .read()
                 .ok()
                 .and_then(|g| g.clone())
-                .filter(|c| Utc::now().timestamp() - c.scanned_at <= 900)
+                .filter(|c| {
+                    c.summary.priority == priority && Utc::now().timestamp() - c.scanned_at <= 900
+                })
         } else {
             None
         };
@@ -376,7 +408,7 @@ impl SyncEngine {
         let cache = match cache {
             Some(c) => c,
             None => {
-                let fresh = Arc::new(self.compute_dedup_scan_cache().await?);
+                let fresh = Arc::new(self.compute_dedup_scan_cache(priority).await?);
                 if let Ok(mut guard) = self.dedup_cache.write() {
                     *guard = Some(fresh.clone());
                 }
@@ -386,6 +418,10 @@ impl SyncEngine {
 
         let filtering = std::time::Instant::now();
         let filtered = filter_dedup_groups(&cache.groups, &query.filters);
+        let conflict_matched = filtered
+            .iter()
+            .filter(|g| !g.protected && !g.conflicts.is_empty())
+            .count();
         let protected_matched = filtered.iter().filter(|g| g.protected).count();
         let matched_bytes = filtered.iter().map(|g| g.reclaimable_bytes).sum();
         let total_matched = filtered.len();
@@ -407,12 +443,13 @@ impl SyncEngine {
             handler_us: request.elapsed().as_micros() as u64,
             matched_bytes,
             protected_matched,
+            conflict_matched,
             total_matched,
             items,
         })
     }
 
-    async fn compute_dedup_scan_cache(&self) -> AppResult<DedupScanCache> {
+    async fn compute_dedup_scan_cache(&self, priority: &str) -> AppResult<DedupScanCache> {
         let started = std::time::Instant::now();
         let now = Utc::now().timestamp();
         let default_tz = self.config.default_tz_offset_seconds;
@@ -446,23 +483,19 @@ impl SyncEngine {
             db_by_id.insert(row.immich_asset_id.clone(), row);
         }
 
-        // Dimensions lookup from Immich duplicate payload
-        let mut dims_by_id: HashMap<String, (u32, u32)> = HashMap::new();
-        for g in &immich_dups {
-            for a in &g.assets {
-                if a.width > 0 && a.height > 0 {
-                    dims_by_id.insert(a.id.clone(), (a.width, a.height));
-                }
-            }
-        }
-
+        let details: HashMap<_, _> = immich_dups
+            .iter()
+            .flat_map(|g| &g.assets)
+            .map(|a| (a.id.as_str(), a))
+            .collect();
         let make_meta_from_db = |row: &DedupAssetRow| -> CandidateMeta {
-            let (width, height) = dims_by_id.get(&row.immich_asset_id).copied().unwrap_or((0, 0));
+            let detail = details.get(row.immich_asset_id.as_str());
+            let (width, height) = detail.map_or((0, 0), |a| (a.width, a.height));
             let albums = album_map
                 .get(&row.immich_asset_id)
                 .cloned()
                 .unwrap_or_default();
-            let has_time_anomaly = compute_has_time_anomaly(
+            let (has_time_anomaly, time_confidence) = assess_time(
                 &row.original_filename,
                 row.canonical_taken_at,
                 row.exif_status,
@@ -471,6 +504,9 @@ impl SyncEngine {
                 now,
             );
             CandidateMeta {
+                review: detail.map(|a| a.review.clone()).unwrap_or_default(),
+                live: detail.is_some_and(|a| a.live),
+                time_confidence,
                 id: row.immich_asset_id.clone(),
                 original_filename: row.original_filename.clone(),
                 media_type: row.media_type,
@@ -503,7 +539,7 @@ impl SyncEngine {
                     .or_else(|| db_row.and_then(|r| r.tz_offset_explicit));
                 let exif_status = db_row.map(|r| r.exif_status).unwrap_or(a.exif_status);
                 let albums = album_map.get(&a.id).cloned().unwrap_or_default();
-                let has_time_anomaly = compute_has_time_anomaly(
+                let (has_time_anomaly, time_confidence) = assess_time(
                     &a.original_filename,
                     taken_at,
                     exif_status,
@@ -512,6 +548,9 @@ impl SyncEngine {
                     now,
                 );
                 CandidateMeta {
+                    review: a.review.clone(),
+                    live: a.live,
+                    time_confidence,
                     id: a.id.clone(),
                     original_filename: a.original_filename.clone(),
                     media_type: a.media_type,
@@ -526,6 +565,8 @@ impl SyncEngine {
                 }
             };
 
+        let order: Vec<_> = priority.split(',').collect();
+        let build = |rule, members| build_dedup_group(rule, members, &order);
         let mut claimed = HashMap::<String, DedupRule>::new();
         let mut groups: Vec<DedupGroup> = Vec::new();
         stats.finish("prepare", &mut phase);
@@ -539,7 +580,7 @@ impl SyncEngine {
             }
         }
         for bucket in exact.into_values().filter(|b| b.len() > 1) {
-            if let Some(g) = build_dedup_group(
+            if let Some(g) = build(
                 DedupRule::Original,
                 bucket.into_iter().map(&make_meta_from_db).collect(),
             ) {
@@ -574,7 +615,7 @@ impl SyncEngine {
                 continue;
             }
             let members: Vec<CandidateMeta> = bucket.into_iter().map(&make_meta_from_db).collect();
-            if let Some(g) = build_dedup_group(DedupRule::Payload, members) {
+            if let Some(g) = build(DedupRule::Payload, members) {
                 for it in &g.items {
                     claimed.insert(it.immich_asset_id.clone(), g.rule);
                 }
@@ -617,7 +658,7 @@ impl SyncEngine {
 
             for ((_, _), bucket) in by_name {
                 if bucket.len() >= 2 {
-                    if let Some(g) = build_dedup_group(DedupRule::ImmichName, bucket) {
+                    if let Some(g) = build(DedupRule::ImmichName, bucket) {
                         for it in &g.items {
                             claimed.insert(it.immich_asset_id.clone(), g.rule);
                         }
@@ -647,7 +688,7 @@ impl SyncEngine {
             }
             for ((_, _, _, _), bucket) in by_sec_res {
                 if bucket.len() >= 2
-                    && let Some(g) = build_dedup_group(DedupRule::Similar, bucket)
+                    && let Some(g) = build(DedupRule::Similar, bucket)
                 {
                     for it in &g.items {
                         claimed.insert(it.immich_asset_id.clone(), g.rule);
@@ -708,7 +749,7 @@ impl SyncEngine {
                     if cluster.len() >= 2 {
                         let members: Vec<CandidateMeta> =
                             cluster.iter().map(|r| make_meta_from_db(r)).collect();
-                        if let Some(g) = build_dedup_group(DedupRule::LibraryName, members) {
+                        if let Some(g) = build(DedupRule::LibraryName, members) {
                             for it in &g.items {
                                 claimed.insert(it.immich_asset_id.clone(), g.rule);
                             }
@@ -722,7 +763,7 @@ impl SyncEngine {
             if cluster.len() >= 2 {
                 let members: Vec<CandidateMeta> =
                     cluster.iter().map(|r| make_meta_from_db(r)).collect();
-                if let Some(g) = build_dedup_group(DedupRule::LibraryName, members) {
+                if let Some(g) = build(DedupRule::LibraryName, members) {
                     for it in &g.items {
                         claimed.insert(it.immich_asset_id.clone(), g.rule);
                     }
@@ -746,7 +787,7 @@ impl SyncEngine {
         });
 
         for g in &mut groups {
-            g.protected = g.items.iter().any(|i| {
+            g.protected |= g.items.iter().any(|i| {
                 db_by_id
                     .get(&i.immich_asset_id)
                     .is_some_and(|r| r.live_photo_video_id.is_some())
@@ -759,6 +800,7 @@ impl SyncEngine {
         let summary = summarize_dedup_groups(
             &groups,
             DedupScanSummary {
+                priority: priority.into(),
                 scanned_at,
                 indexed_assets,
                 scan_ms,
@@ -875,6 +917,9 @@ impl SyncEngine {
 
         if !req.apply_all_filtered && selected_groups.len() != req.group_ids.len() {
             return Err(AppError::Conflict("包含未知或重复分组".into()));
+        }
+        if selected_groups.iter().any(|g| !g.conflicts.is_empty()) {
+            return Err(AppError::Conflict("存在元数据冲突，已阻止清理".into()));
         }
         if selected_groups.iter().any(|g| g.protected) {
             return Err(AppError::Conflict("实况照片需保留，已阻止清理".into()));
@@ -1027,11 +1072,12 @@ impl SyncEngine {
             let result: AppResult<()> = async {
                 // Recheck the keep item, every target and the album snapshot before any write.
                 let mut raw = None;
+                let mut reviews = Vec::new();
                 for item in &g.items {
                     let id = &item.immich_asset_id;
-                    let asset = self
+                    let (asset, review) = self
                         .immich
-                        .get_asset_info(id)
+                        .get_asset_review(id)
                         .await?
                         .ok_or_else(|| AppError::Conflict(format!("资产 {id} 不存在")))?;
                     let current: HashSet<_> = albums
@@ -1061,6 +1107,19 @@ impl SyncEngine {
                         }
                         raw = Some(asset.raw_sha1);
                     }
+                    reviews.push(review);
+                }
+                let conflicts = ReviewMetadata::conflicts(reviews.iter());
+                if !conflicts.is_empty() {
+                    return Err(AppError::Conflict(format!(
+                        "元数据冲突：{}",
+                        conflicts.join("、")
+                    )));
+                }
+                if !reviews.iter().all(ReviewMetadata::complete) {
+                    return Err(AppError::Conflict(
+                        "Immich 详情缺少必要元数据，已阻止清理".into(),
+                    ));
                 }
                 let mut seen = HashSet::new();
                 for album in &g.albums_to_migrate {
@@ -1243,5 +1302,56 @@ impl SyncEngine {
         });
 
         Ok(initial)
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+
+    #[test]
+    fn keep_priority_and_reason_follow_the_same_order() {
+        assert!(validate_priority("time,time,albums,exif").is_err());
+        assert!(validate_priority("time,exif,resolution,other").is_err());
+        let mut a = CandidateMeta {
+            id: "a".into(),
+            original_filename: "a.jpg".into(),
+            media_type: MediaType::Image,
+            file_size: 1,
+            width: 100,
+            height: 100,
+            taken_at: 1720000000,
+            tz_offset_seconds: 0,
+            exif_status: ExifStatus::Ok,
+            albums: vec![],
+            has_time_anomaly: false,
+            time_confidence: 2,
+            review: ReviewMetadata::default(),
+            live: false,
+        };
+        let mut b = a.clone();
+        b.id = "b".into();
+        b.albums.push(DedupAlbumRef {
+            id: "1".into(),
+            name: "album".into(),
+        });
+        b.time_confidence = 1;
+        let default: Vec<_> = DEFAULT_PRIORITY.split(',').collect();
+        let group =
+            build_dedup_group(DedupRule::Payload, vec![b.clone(), a.clone()], &default).unwrap();
+        assert_eq!(group.items[0].immich_asset_id, "a");
+        assert_eq!(group.items[0].reason_code, "time_confidence");
+        assert_eq!(group.albums_to_migrate.len(), 1);
+        let order = ["albums", "time", "exif", "resolution"];
+        let group =
+            build_dedup_group(DedupRule::Payload, vec![a.clone(), b.clone()], &order).unwrap();
+        assert_eq!(group.items[0].immich_asset_id, "b");
+        assert_eq!(group.items[0].reason_code, "album_count");
+        b.time_confidence = 2;
+        a.review.exif_fields = 3;
+        assert_eq!(
+            compare_keep(&a, &b, &default),
+            (std::cmp::Ordering::Less, "exif_fields")
+        );
     }
 }

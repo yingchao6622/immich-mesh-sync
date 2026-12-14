@@ -682,6 +682,9 @@ impl ImmichClient {
         #[serde(rename_all = "camelCase")]
         struct RawDupAsset {
             id: String,
+            live_photo_video_id: Option<String>,
+            is_favorite: Option<bool>,
+            tags: Option<Vec<serde_json::Value>>,
             #[serde(rename = "type", default)]
             asset_type: String,
             #[serde(default)]
@@ -759,6 +762,12 @@ impl ImmichClient {
                     .and_then(|e| e.exif_image_height)
                     .unwrap_or(0);
                 assets.push(ImmichDuplicateAsset {
+                    review: ReviewMetadata::from_fields(
+                        a.is_favorite,
+                        a.tags,
+                        a.exif_info.as_ref(),
+                    ),
+                    live: a.live_photo_video_id.is_some(),
                     id: a.id,
                     original_filename: a.original_file_name,
                     media_type,
@@ -1189,6 +1198,16 @@ impl ImmichClient {
     }
 
     pub async fn get_asset_info(&self, asset_id: &str) -> AppResult<Option<ImmichAssetSummary>> {
+        Ok(self
+            .get_asset_review(asset_id)
+            .await?
+            .map(|(asset, _)| asset))
+    }
+
+    pub(crate) async fn get_asset_review(
+        &self,
+        asset_id: &str,
+    ) -> AppResult<Option<(ImmichAssetSummary, ReviewMetadata)>> {
         let url = format!("{}/api/assets/{}", self.base_url, asset_id);
         let resp = self
             .http
@@ -1211,6 +1230,8 @@ impl ImmichClient {
         #[serde(rename_all = "camelCase")]
         struct AssetDto {
             id: String,
+            is_favorite: Option<bool>,
+            tags: Option<Vec<serde_json::Value>>,
             #[serde(default)]
             checksum: String,
             #[serde(rename = "type", default)]
@@ -1269,23 +1290,24 @@ impl ImmichClient {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| infer_mime_type(&dto.original_file_name, media_type));
 
-        Ok(Some(ImmichAssetSummary {
-            id: dto.id,
-            raw_sha1,
-            media_type,
-            mime_type,
-            original_filename: dto.original_file_name,
-            file_size: dto
-                .exif_info
-                .and_then(|e| e.file_size_in_byte)
-                .unwrap_or(0),
-            taken_at,
-            tz_offset_seconds,
-            exif_status,
-            global_status,
-            live_photo_video_id: dto.live_photo_video_id,
-            album_name: None,
-        }))
+        let review = ReviewMetadata::from_fields(dto.is_favorite, dto.tags, dto.exif_info.as_ref());
+        Ok(Some((
+            ImmichAssetSummary {
+                id: dto.id,
+                raw_sha1,
+                media_type,
+                mime_type,
+                original_filename: dto.original_file_name,
+                file_size: dto.exif_info.and_then(|e| e.file_size_in_byte).unwrap_or(0),
+                taken_at,
+                tz_offset_seconds,
+                exif_status,
+                global_status,
+                live_photo_video_id: dto.live_photo_video_id,
+                album_name: None,
+            },
+            review,
+        )))
     }
 
     /// Stream original asset bytes directly from Immich.
@@ -1659,6 +1681,8 @@ impl ImmichClient {
 
 #[derive(Debug, Clone)]
 pub struct ImmichDuplicateAsset {
+    pub(crate) review: ReviewMetadata,
+    pub(crate) live: bool,
     pub id: String,
     pub original_filename: String,
     pub media_type: MediaType,
@@ -1679,6 +1703,9 @@ pub struct ImmichDuplicateGroup {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImmichExifDto {
+    description: Option<String>,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
     #[serde(default)]
     file_size_in_byte: Option<i64>,
     #[serde(default)]
@@ -1703,6 +1730,90 @@ struct ImmichExifDto {
     iso: Option<serde_json::Value>,
     #[serde(default)]
     focal_length: Option<serde_json::Value>,
+}
+
+// Transient only. Never serialize coordinates, user text or tag identifiers.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReviewMetadata {
+    favorite: Option<bool>,
+    tags: Option<Vec<String>>,
+    gps: Option<(Option<f64>, Option<f64>)>,
+    description: Option<String>,
+    pub exif_fields: u8,
+}
+
+impl ReviewMetadata {
+    fn from_fields(
+        favorite: Option<bool>,
+        tags: Option<Vec<serde_json::Value>>,
+        exif: Option<&ImmichExifDto>,
+    ) -> Self {
+        let tags = tags.and_then(|list| {
+            let mut ids = list
+                .iter()
+                .map(|t| {
+                    t.get("id")?
+                        .as_str()
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            ids.sort_unstable();
+            ids.dedup();
+            Some(ids)
+        });
+        let exif_fields = exif.map_or(0, |e| {
+            let camera = [
+                &e.make,
+                &e.model,
+                &e.lens_model,
+                &e.exposure_time,
+                &e.f_number,
+                &e.iso,
+                &e.focal_length,
+            ];
+            camera.into_iter().filter(|x| json_val_non_empty(x)).count() as u8
+                + u8::from(e.date_time_original.as_ref().is_some_and(|s| !s.is_empty()))
+                + u8::from(e.time_zone.as_ref().is_some_and(|s| !s.is_empty()))
+                + u8::from(e.latitude.is_some() && e.longitude.is_some())
+        });
+        Self {
+            favorite,
+            tags,
+            gps: exif.map(|e| (e.latitude, e.longitude)),
+            description: exif.map(|e| e.description.clone().unwrap_or_default()),
+            exif_fields,
+        }
+    }
+
+    pub fn complete(&self) -> bool {
+        self.favorite.is_some()
+            && self.tags.is_some()
+            && self.description.is_some()
+            && matches!(self.gps, Some((None, None) | (Some(_), Some(_))))
+    }
+
+    pub fn conflicts<'a>(members: impl Iterator<Item = &'a Self> + Clone) -> Vec<String> {
+        fn differs<'a, T: PartialEq + 'a>(mut values: impl Iterator<Item = &'a T>) -> bool {
+            values
+                .next()
+                .is_some_and(|first| values.any(|x| x != first))
+        }
+        let mut out = vec![];
+        if differs(members.clone().filter_map(|m| m.favorite.as_ref())) {
+            out.push("收藏".into());
+        }
+        if differs(members.clone().filter_map(|m| m.description.as_ref())) {
+            out.push("描述".into());
+        }
+        if differs(members.clone().filter_map(|m| m.gps.as_ref())) {
+            out.push("GPS".into());
+        }
+        if differs(members.filter_map(|m| m.tags.as_ref())) {
+            out.push("标签".into());
+        }
+        out
+    }
 }
 
 fn json_val_non_empty(v: &Option<serde_json::Value>) -> bool {
@@ -1916,4 +2027,41 @@ pub(crate) async fn bounded_body(
         buf.extend_from_slice(&chunk);
     }
     Ok(buf.freeze())
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn metadata_compares_sets_and_returns_only_labels() {
+        let exif = serde_json::from_value(
+            json!({"description":"private", "latitude":1.1,"longitude":2.2,"make":"camera"}),
+        )
+        .unwrap();
+        let a = ReviewMetadata::from_fields(
+            Some(true),
+            Some(vec![json!({"id":"a"}), json!({"id":"b"})]),
+            Some(&exif),
+        );
+        let b = ReviewMetadata::from_fields(
+            Some(true),
+            Some(vec![json!({"id":"b"}), json!({"id":"a"})]),
+            Some(&exif),
+        );
+        assert!(a.complete());
+        assert_eq!(a.exif_fields, 2);
+        assert!(ReviewMetadata::conflicts([&a, &b].into_iter()).is_empty());
+        let c = ReviewMetadata::from_fields(
+            Some(false),
+            Some(vec![]),
+            Some(&serde_json::from_value(json!({})).unwrap()),
+        );
+        assert_eq!(
+            ReviewMetadata::conflicts([&a, &b, &c].into_iter()),
+            ["收藏", "描述", "GPS", "标签"]
+        );
+        assert!(!ReviewMetadata::default().complete());
+    }
 }

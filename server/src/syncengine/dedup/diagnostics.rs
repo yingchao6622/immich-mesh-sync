@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{DedupScanCache, SyncEngine};
 use crate::error::{AppError, AppResult};
-use crate::models::{DedupAssetItem, DedupGroup, DedupRule, MediaType};
+use crate::models::{DedupGroup, DedupRule, MediaType};
 use crate::store::DedupAssetRow;
 
 type Counts = BTreeMap<&'static str, usize>;
@@ -54,7 +54,7 @@ struct Breakdown {
     raw_hash: Counts,
     formats: Counts,
     device_mappings: Counts,
-    keep_reason: Counts,
+    keep_reason: BTreeMap<String, usize>,
 }
 
 fn valid_hash(s: &str) -> bool {
@@ -84,27 +84,6 @@ fn origin(row: Option<&DedupAssetRow>) -> &'static str {
         Some(4) => "linked",
         Some(0) | None => "unmapped",
         _ => "mixed_or_other",
-    }
-}
-
-// Groups are ordered by the keep comparator. Report the first distinguishing field.
-fn advantage(a: &DedupAssetItem, b: &DedupAssetItem) -> &'static str {
-    if a.albums.len() != b.albums.len() {
-        "album_count"
-    } else if a.has_time_anomaly != b.has_time_anomaly {
-        "normal_time"
-    } else if (a.exif_status == crate::models::ExifStatus::Ok)
-        != (b.exif_status == crate::models::ExifStatus::Ok)
-    {
-        "exif_ok"
-    } else if u64::from(a.width) * u64::from(a.height) != u64::from(b.width) * u64::from(b.height) {
-        "resolution"
-    } else if a.file_size != b.file_size {
-        "file_size"
-    } else if a.taken_at != b.taken_at {
-        "earlier_time"
-    } else {
-        "id_tiebreak"
     }
 }
 
@@ -161,7 +140,10 @@ impl Breakdown {
         );
         count(&mut self.time_span, time_bin(g));
         count(&mut self.raw_hash, raw_state(g, db));
-        count(&mut self.keep_reason, advantage(kept, &g.items[1]));
+        *self
+            .keep_reason
+            .entry(g.items[1].reason_code.clone())
+            .or_default() += 1;
         let mut min = kept.file_size;
         let mut max = min;
         let mut different_albums = false;
@@ -301,7 +283,7 @@ fn sample(g: &DedupGroup, db: &Index, reasons: &[&str]) -> Value {
                 "tz_offset_s":m.tz_offset_seconds, "db_tz_recorded":row.map(|r|r.tz_recorded),
                 "time_anomaly":m.has_time_anomaly, "exif":m.exif_status,
                 "album_count":m.albums.len(), "mapping":origin(row),
-                "keep_advantage":(!m.keep).then(|| advantage(keep,m))
+                "keep_advantage":(!m.keep).then_some(&m.reason_code)
             })
         })
         .collect();

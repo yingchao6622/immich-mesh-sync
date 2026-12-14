@@ -805,6 +805,7 @@ pub enum DedupAlbumFilter {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DedupProtection {
+    Conflict,
     Selectable,
     Protected,
 }
@@ -830,6 +831,7 @@ pub struct DedupFilters {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DedupScanQuery {
+    pub priority: Option<String>,
     #[serde(flatten)]
     pub filters: DedupFilters,
     /// If `true`, re-fetches `GET /api/duplicates` and full album map from Immich
@@ -840,6 +842,8 @@ pub struct DedupScanQuery {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DedupScanSummary {
+    pub priority: String,
+    pub conflict_groups: usize,
     pub scanned_at: i64,
     pub immich_raw_groups: usize,
     pub immich_skipped_false_positive_groups: usize,
@@ -859,6 +863,9 @@ pub struct DedupScanSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupAssetItem {
+    pub time_confidence: u8,
+    pub exif_fields: u8,
+    pub reason_code: String,
     pub immich_asset_id: String,
     pub original_filename: String,
     pub media_type: MediaType,
@@ -876,6 +883,8 @@ pub struct DedupAssetItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupGroup {
+    pub conflicts: Vec<String>,
+    pub metadata_complete: bool,
     pub protected: bool,
     pub group_id: String,
     /// `T1` (pixel SHA-1), `T2` (exact filename + size / Immich group), `T3` (AI + exact second + resolution)
@@ -900,6 +909,7 @@ pub struct DedupScanResponse {
     pub filter_us: u64,
     pub handler_us: u64,
     pub protected_matched: usize,
+    pub conflict_matched: usize,
     pub matched_bytes: i64,
     pub total_matched: usize,
     pub items: Vec<DedupGroup>,
