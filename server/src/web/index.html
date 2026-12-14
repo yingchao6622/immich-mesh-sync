@@ -2314,7 +2314,7 @@
           actBadge.textContent = m.keep ? "保留" : "移入回收站";
           const fname = document.createElement("span");
           fname.className = "mono";
-          fname.style.cssText = "font-size:12px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px;";
+          fname.style.cssText = "font-size:12px;font-weight:700;overflow-wrap:anywhere;word-break:break-all;";
           fname.textContent = m.original_filename;
           fname.title = m.original_filename;
           topLine.appendChild(actBadge);
