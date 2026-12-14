@@ -280,11 +280,11 @@
     #panelDedup .tf-tag, .dedup-group-hd { overflow-wrap:anywhere; }
     #panelDedup .tf-tool-group, .dedup-group-hd > div { min-width:0; }
     .dd-filename { min-width:0; flex:1 1 100%; order:1; font-weight:700; white-space:pre-wrap; overflow-wrap:anywhere; }
-    #ddLogDialog { width:min(920px,94vw); background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:14px; }
+    #ddPreviewDialog, #ddLogDialog { width:min(920px,94vw); background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:14px; }
     #ddLogDialog .actions-row { gap:6px; }
     #ddLogDialog .btn[aria-pressed="true"] { border-color:var(--primary); color:var(--primary); }
     #ddLogStatus { font-size:12px; color:var(--muted); margin:10px 0; }
-    #ddLogDialog::backdrop { background:rgba(0,0,0,.6); }
+    #ddPreviewDialog::backdrop, #ddLogDialog::backdrop { background:rgba(0,0,0,.6); }
     #ddLogText { width:100%; height:48vh; resize:vertical; background:var(--surface-2); color:var(--text); border:1px solid var(--border); padding:10px; margin-bottom:10px; }
     @media (max-width:720px) {
       #panelDedup .tf-summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
@@ -521,9 +521,14 @@
           <div class="tf-stat-sub">无相机 EXIF 拍摄时间标签</div>
         </button>
         <button class="tf-stat-card" data-cat="video_tz">
-          <div class="tf-stat-title">视频 8h 时区异常</div>
+          <div class="tf-stat-title">视频时区异常</div>
           <div id="tfCntVideoTz" class="tf-stat-num" style="color: #a78bfa;">-</div>
-          <div class="tf-stat-sub">疑似 UTC 与东八区偏移 8 小时</div>
+          <div class="tf-stat-sub">视频时区标记或默认时区偏移</div>
+        </button>
+        <button class="tf-stat-card" data-cat="shift8h">
+          <div class="tf-stat-title">文件名相差约 8 小时</div>
+          <div id="tfCntShift" class="tf-stat-num">-</div>
+          <div class="tf-stat-sub">图片与视频 · ±60 秒 · 排除导出时间</div>
         </button>
         <button class="tf-stat-card" data-cat="all">
           <div class="tf-stat-title">全部活跃资产</div>
@@ -595,6 +600,7 @@
           </div>
         </div>
 
+        <p id="tfPlan" class="muted" aria-live="polite"></p>
         <div id="tfJobBanner" class="job-banner hidden">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;">
             <strong id="tfJobText">批量时间修复进行中...</strong>
@@ -662,6 +668,12 @@
             <button id="ddRescanBtn" class="btn primary sm">重新扫描</button>
           </div>
         </div>
+        <dialog id="ddPreviewDialog" aria-labelledby="ddPreviewTitle">
+          <div class="section-head"><h2 id="ddPreviewTitle">只读预演</h2>
+            <button id="ddPreviewClose" class="btn sm">关闭</button></div>
+          <div id="ddPreviewText" style="white-space:pre-wrap;line-height:1.9" aria-live="polite"></div>
+          <p class="muted">按扫描快照估算，不读取原图，不修改图库。副本大小不等于实际释放空间。执行前仍要逐组核对资产详情，仅迁移相册。</p>
+        </dialog>
         <dialog id="ddLogDialog">
           <div class="section-head"><h2>去重诊断日志</h2><button id="ddLogClose" class="btn sm">关闭</button></div>
           <div class="actions-row">
@@ -749,6 +761,7 @@
             <span id="ddSelCount" class="pill">已选 0 组</span>
           </div>
           <div class="tf-tool-group">
+            <button id="ddPreview" class="btn sm">预演全部匹配</button>
             <button id="ddExecSelBtn" class="btn danger" disabled>移入回收站（0 组）</button>
             <button id="ddExecAllBtn" class="btn" disabled>按筛选处理全部 T0</button>
           </div>
@@ -930,6 +943,11 @@
       clearInterval(pollTimer);
       pollTimer = null;
       authToken = "";
+      clearTimeout(tfBulkTimer);
+      clearTimeout(tfSearchTimer);
+      tfBulkTimer = null;
+      tfReady = false;
+      tfVersion++;
       clearTimeout(ddJobTimer);
       clearTimeout(ddSearchTimer);
       ddJobTimer = null;
@@ -1536,6 +1554,15 @@
     let tfPageOffset = 0;
     const TF_PAGE_SIZE = 50;
     let tfTotalMatched = 0;
+    let tfPlan = null;
+    function timePlanText() {
+      return `全筛选建议提前 ${tfPlan.earlier} 项、推后 ${tfPlan.later} 项，另联动 ${tfPlan.companions} 个实况视频。排除导出时间、无建议和无需更改项。`;
+    }
+    function resetDedupAfterTime() {
+      invalidateDedup();
+      ddLoadedOnce = false;
+      changeDiagnosticScan(null);
+    }
     let tfDefaultTz = 28800;
     let tfItems = [];
     const tfSelected = new Set();
@@ -1641,11 +1668,11 @@
       $("tfPrevPageBtn").disabled = tfPageOffset <= 0;
       $("tfNextPageBtn").disabled = tfPageOffset + TF_PAGE_SIZE >= tfTotalMatched;
 
-      const autoSuggest = tfCategory === "filename_mismatch" || tfCategory === "suspicious" || tfCategory === "video_tz";
+      const autoSuggest = tfCategory === "filename_mismatch" || tfCategory === "suspicious" || tfCategory === "video_tz" || tfCategory === "shift8h";
 
       for (const item of tfItems) {
         if (!tfEdits.has(item.immich_asset_id)) {
-          if (autoSuggest && item.suggested_taken_at != null) {
+          if (autoSuggest && !item.reasons.includes("export_time") && item.suggested_taken_at != null) {
             tfEdits.set(item.immich_asset_id, {
               targetEpoch: item.suggested_taken_at,
               ruleNote: item.suggested_rule || "文件名建议时间",
@@ -1711,7 +1738,9 @@
           if (r === "filename_mismatch") { t.className = "tf-tag warn"; t.textContent = "文件名不符"; }
           else if (r === "suspicious") { t.className = "tf-tag err"; t.textContent = "可疑时间"; }
           else if (r === "missing_exif") { t.className = "tf-tag info"; t.textContent = "缺 EXIF"; }
-          else if (r === "video_tz") { t.className = "tf-tag warn"; t.textContent = "8h 偏移"; }
+          else if (r === "video_tz") { t.className = "tf-tag warn"; t.textContent = "视频时区存疑"; }
+          else if (r === "earlier_8h" || r === "later_8h") { t.className = "tf-tag warn"; t.textContent = r === "earlier_8h" ? "建议提前约 8 小时" : "建议推后约 8 小时"; }
+          else if (r === "export_time") { t.className = "tf-tag warn"; t.textContent = "导出时间 · 仅供参考"; }
           else continue;
           tags.appendChild(t);
         }
@@ -1807,6 +1836,7 @@
     let tfVersion = 0;
     let tfReady = false;
     async function loadTimeFixScan(resetPage = true) {
+      $("tfPlan").textContent = "正在计算修复范围…";
       const version = ++tfVersion;
       tfReady = false;
       if (resetPage) {
@@ -1847,6 +1877,11 @@
         tfLoadedOnce = true;
         tfDefaultTz = data.summary.default_tz_offset_seconds ?? 28800;
         tfTotalMatched = data.total_matched;
+        tfPlan = {plan_id:data.plan_id, earlier:data.earlier, later:data.later, companions:data.companions};
+        $("tfPlan").textContent = timePlanText();
+        $("tfCntShift").textContent = data.summary.shift_8h.toLocaleString();
+        ddLog("time_scan",{category:tfCategory,matched:tfTotalMatched,shift8h:data.summary.shift_8h,
+          earlier:data.earlier,later:data.later,companions:data.companions});
         tfItems = data.items || [];
 
         $("tfCntMismatch").textContent = data.summary.filename_mismatch.toLocaleString();
@@ -1887,6 +1922,9 @@
 
         renderTfList();
       } catch (err) {
+        if (version !== tfVersion) return;
+        $("tfPlan").textContent = "时间预览失败，请重新扫描。";
+        ddLog("time_scan_error",{status:err.status||0});
         showToast(`时间巡检失败：${err.message}`, true);
       }
     }
@@ -2025,6 +2063,7 @@
         if (!edit || edit.targetEpoch === item.current_taken_at) continue;
         payloadItems.push({
           immich_asset_id: item.immich_asset_id,
+          expected_taken_at:item.current_taken_at,
           new_taken_at: edit.targetEpoch,
           new_tz_offset: itemTargetTz(item),
           rule_note: edit.ruleNote || "Web 时间修复",
@@ -2047,11 +2086,14 @@
           body: JSON.stringify({ items: payloadItems }),
         });
         const res = await resp.json();
+        resetDedupAfterTime();
+        ddLog("time_apply",{updated:res.updated_count,failed:res.failed_count,companions:res.companion_updated_count});
         const extra = res.companion_updated_count > 0 ? `（含实况视频 ${res.companion_updated_count} 项）` : "";
         const errHint = res.failed_count > 0 && res.errors?.length ? `（${res.errors[0]}）` : "";
         showToast(`✅ 修复完成：成功 ${res.updated_count} 项${extra}${res.failed_count > 0 ? `，失败 ${res.failed_count} 项${errHint}` : ""}`, res.failed_count > 0);
         await Promise.all([loadTimeFixScan(true), loadLogs()]);
       } catch (err) {
+        ddLog("time_apply_error",{status:err.status||0});
         showToast(`应用修复失败：${err.message}`, true);
         updateTfBatchBar();
       }
@@ -2114,6 +2156,8 @@
                   body: JSON.stringify({ batch_id: b.batch_id }),
                 });
                 const uRes = await uResp.json();
+                resetDedupAfterTime();
+                ddLog("time_undo",{failed:uRes.failed_count});
                 const errHint = uRes.failed_count > 0 && uRes.errors?.length ? `（${uRes.errors[0]}）` : "";
                 showToast(`↩️ 已撤销批次：恢复 ${uRes.reverted_count} 项${uRes.failed_count > 0 ? `，失败 ${uRes.failed_count} 项${errHint}` : ""}`, uRes.failed_count > 0);
                 await Promise.all([openTimeFixHistory(), loadTimeFixScan(true), loadLogs()]);
@@ -2162,9 +2206,13 @@
         } else if (tfBulkTimer) {
           clearTimeout(tfBulkTimer);
           tfBulkTimer = null;
+          ddLog("time_finished",{updated:st.updated_count,failed:st.failed_count,companions:st.companion_updated_count});
           await Promise.all([loadTimeFixScan(true), loadLogs()]);
         }
-      } catch (_) {}
+      } catch (err) {
+        ddLog("time_poll_error",{status:err.status||0});
+        if (authToken && tfBulkTimer) tfBulkTimer = setTimeout(pollTfBulkJob, 5000);
+      }
     }
 
     $("tfApplyAllBtn").addEventListener("click", async () => {
@@ -2173,10 +2221,11 @@
         showToast("当前筛选条件下没有可修复的资产", true);
         return;
       }
-      if (!confirm(`确认对当前筛选条件下的全部 ${tfTotalMatched.toLocaleString()} 项资产批量应用「文件名建议时间」？\n\n· 仅修改有文件名建议且与当前时间不同的资产\n· 后台分批限流写入 Immich（不改原图字节），且全部写入「修复历史与撤销」支持一键恢复。`)) {
-        return;
-      }
+      const n = tfPlan.earlier + tfPlan.later;
+      if (!n) return showToast("没有可批量应用的建议时间", true);
+      if (!confirm(`确认对 ${n} 项应用文件名时间？\n${timePlanText()}\n文件名可能记录的是保存时间，请先核对。可在修复历史中撤销。`)) return;
       const payload = {
+        plan_id: tfPlan.plan_id,
         category: tfCategory,
         min_delta_secs: Number($("tfMinDelta").value || "3600"),
         direction: $("tfDirection").value || "earlier",
@@ -2194,9 +2243,13 @@
           body: JSON.stringify(payload),
         });
         const st = await resp.json();
+        resetDedupAfterTime();
+        ddLog("time_bulk",{count:st.total_items});
         showToast(`🚀 已启动跨页批量时间修复：共 ${st.total_items.toLocaleString()} 项`);
-        pollTfBulkJob();
+        clearTimeout(tfBulkTimer);
+        tfBulkTimer = setTimeout(pollTfBulkJob, 250);
       } catch (err) {
+        ddLog("time_bulk_error",{status:err.status||0});
         showToast(`启动批量时间修复失败：${err.message}`, true);
       }
     });
@@ -2305,7 +2358,7 @@
       const {hash:h, scan:{skipped:k, ms:t}} = a;
       const rate = (n, total) => total ? (100*n/total).toFixed(2) + "%" : "—";
       const lines = [
-        "# Immich Mesh Sync · 去重诊断 v2",
+        "# Immich Mesh Sync · 去重诊断 v3",
         `服务端 ${ddReport.version} · 本页快照 ${ddGeneration} · ${new Date(s.scanned_at*1000).toISOString()}`,
         `索引 ${s.indexed_assets} 项 · 候选 ${s.total_groups} 组 · 已忽略 ${a.scan.ignored} 组`,
         `T0 ${s.t0_groups} · T1 ${s.t1_groups}（${rate(s.t1_groups,s.total_groups)}） · T2 ${s.t2_groups} · T3 ${s.t3_groups}`,
@@ -2347,6 +2400,10 @@
         if (!b.groups) continue;
         const {copies:c, byte_spread:d, raw_hash:r, time_span:w, formats:f, device_mappings:m} = b;
         lines.push("", `## ${tier} · ${b.groups} 组 / ${b.members} 项 · 实况保护 ${b.protected} 组`,
+          `待核对 ${b.review_state.pending||0} 组 · 冲突（不含实况）${b.review_state.conflict||0} 组 · 已核对一致 ${b.review_state.consistent||0} 组`,
+          "冲突字段（可重叠，含实况） " + (Object.entries(b.conflict_fields).map(([k,v])=>k+" "+v).join("，")||"无"),
+          "保留依据 " + Object.entries(b.keep_reason).sort((a,b)=>b[1]-a[1]).map(([k,v])=>
+            ({time_confidence:"时间可信度",exif_fields:"EXIF",resolution:"像素",album_count:"相册",earlier_time:"更早时间",id_tiebreak:"仅 ID"}[k]||k)+" "+v+" ("+rate(v,b.groups)+")").join("，"),
           `组内成员：2 项 ${c.two||0}，3 项 ${c.three||0}，4–9 项 ${c.four_to_nine||0}，≥10 项 ${c.ten_plus||0}，最大 ${b.max_members} 项`,
           `全组完全同名 ${b.same_name}（${rate(b.same_name,b.groups)}） · 原始哈希全同 ${r.all_equal||0}，存在差异 ${r.differ||0}，不完整 ${(r.invalid_or_missing||0)+(r.not_indexed||0)}`,
           `大小差：相同 ${d.same||0}，不足 1 KiB ${d.under_1k||0}，1 KiB 至不足 1 MiB ${d.under_1m||0}，≥1 MiB ${d.one_m_plus||0}，未知 ${d.unknown||0}`,
@@ -2364,6 +2421,14 @@
         `全库扫描 ${s.scan_ms} ms · 并行读取 ${t.parallel_read} ms（SQLite ${t.sqlite} / Immich 重复组 ${t.immich_duplicates} / 相册 ${t.immich_albums}，不可相加）`,
         `准备 ${t.prepare} / T0 ${t.t0} / T1 ${t.t1} / Immich T2+T3 ${t.immich_t2_t3} / 全库 T2 ${t.library_t2} / 排序保护 ${t.sort_and_protect} / 诊断 ${t.diagnostics} ms`);
       if (a.memory_kib.rss) lines.push(`扫描结束时进程 RSS ${fmtBytes(a.memory_kib.rss*1024)}，进程历史峰值 ${fmtBytes(a.memory_kib.peak_rss*1024)}`);
+      const hit = bundle.current.filter(e=>e.filter_cache_hit).length;
+      lines.push(`本次快照的列表请求 ${bundle.current.length} 次，复用筛选索引 ${hit} 次。`);
+      const job = ddReport.last_job;
+      if (job) lines.push("", "## 服务启动后最近一次去重任务（可能来自其他快照）",
+        `已处理 ${job.processed}/${job.total} 组 · 移入回收站 ${job.trashed} 项 · 失败 ${job.failed} 项`,
+        "失败组数 " + (Object.entries(job.failure_groups).map(([k,n])=>({
+          asset_check:"资产核对",metadata_conflict:"元数据冲突",metadata_missing:"元数据不全",
+          album_migration:"相册迁移",trash:"回收站",local_index:"本地索引"}[k]||k)+" "+n).join("，")||"无分组错误"));
       const slowest = bundle.current.reduce((prev,x)=> !prev || x.request_ms > prev.request_ms ? x : prev, null);
       if (slowest) lines.push(`本快照最慢请求 ${slowest.request_ms} ms（${slowest.cache_hit?"命中缓存":"重新扫描"}），服务端处理 ${(slowest.handler_us/1000).toFixed(2)} ms，筛选分页 ${(slowest.filter_us/1000).toFixed(2)} ms，前端构建列表 ${slowest.render_ms} ms。`);
       lines.push("", "## 统计口径",
@@ -2534,6 +2599,8 @@
         "dedup-analysis.json":{...groups,rewrite_candidates:a.rewrite_candidates},
         "hash-analysis.json":{index:a.hash,verification:ddVerification},
         "time-analysis.json":time,
+        "review.json":{last_job:ddReport.last_job,previews:bundle.events.filter(e=>e.event==="preview"),
+          time_fixes:bundle.events.filter(e=>e.event.startsWith("time_"))},
         "samples.json":bundle.samples,
         "performance.json":{ms:a.scan.ms,memory_kib:a.memory_kib,requests:bundle.current},
         "events.log":ddEvents.join("\n"),
@@ -2581,6 +2648,8 @@
       $("ddExecSelBtn").textContent = `移入回收站（${cnt} 组）`;
       const largeConflict = cnt>1 && [...ddSelected.values()].some(g=>g.tier==="T1" && g.items.length>=10);
       if (largeConflict) $("ddSelCount").textContent += " · 大组须单独提交";
+      $("ddPreview").disabled = !ddSnapshot || !ddTotalMatched;
+      $("ddPreview").textContent = cnt ? "预演已选" : "预演全部匹配";
       $("ddExecSelBtn").disabled = !ddSnapshot || !cnt || !!pending || largeConflict;
       $("ddExecSelBtn").title = pending ? "请逐组点击“确认保留项”" : "";
       $("ddExecAllBtn").classList.toggle("hidden", ddTier !== "t0");
@@ -3008,7 +3077,7 @@
         $("ddSubSkipped").textContent = `共 ${s.immich_raw_groups.toLocaleString()} 组 · 归组和跳过原因见诊断日志`;
         $("navDedupBadge").textContent = s.total_groups > 0 ? String(s.total_groups) : "OK";
         renderDedupList();
-        ddLog("scan", {...context, cache_hit:data.cache_hit, indexed:s.indexed_assets, scan_ms:s.scan_ms,
+        ddLog("scan", {...context, filter_cache_hit:data.filter_cache_hit, cache_hit:data.cache_hit, indexed:s.indexed_assets, scan_ms:s.scan_ms,
           handler_us:data.handler_us, cache_lookup_us:data.cache_lookup_us, filter_us:data.filter_us,
           request_ms:Math.round(parsedAt - started), headers_ms:Math.round(headersAt - started),
           body_ms:Math.round(bodyAt - headersAt), parse_ms:Math.round(parsedAt - bodyAt),
@@ -3036,7 +3105,7 @@
         if (st.total_groups && (!st.running || !ddJobTimer)) {
           ddLog("job", {running:st.running, cancelled:st.cancelled, groups:st.total_groups,
             trashed:st.trashed_count, failed:st.failed_count, migrations:st.albums_migrated_count,
-            migration_failures:st.migration_failed_count, error:!!st.last_error});
+            failure_groups:st.failure_reasons, migration_failures:st.migration_failed_count, error:!!st.last_error});
         }
         const banner = $("ddJobBanner");
         $("ddJobActions").classList.toggle("hidden", !st.running || st.cancelled);
@@ -3179,24 +3248,66 @@
     $("ddExport").onclick = () => {
       if (ddSnapshot) downloadJson("dedup-page.json", { ...ddSnapshot, groups: visibleDdGroups() });
     };
+    function previewText(p) {
+      return [
+        `匹配 ${p.matched} 组 · ` + Object.entries(p.tiers).map(([k,v])=>k+" "+v).join(" / "),
+        `排除实况 ${p.protected} 组、其他元数据冲突 ${p.conflicts} 组`,
+        `其余候选共 ${p.copies} 个副本（${fmtBytes(p.bytes)}），需迁移 ${p.migrations} 条相册关系`,
+        `元数据待核对 ${p.pending_metadata} 组 · 相差约 8 小时 ${p.shift_8h} 组 · T1 大组 ${p.large_groups} 组`,
+        `尚需逐组确认 ${p.needs_review} 组。` + (p.executable ? "提交后将复查。" : "当前范围不能直接提交。")
+      ].join("\n");
+    }
+    function ddPayload(all) {
+      const selected = all ? [] : [...ddSelected.values()];
+      return {...ddSnapshot, group_ids:all ? [] : [...ddSelected.keys()], apply_all_filtered:all,
+        reviewed_keeps:Object.fromEntries(selected.filter(g => g.customKeep || ddReviewed.has(g.group_id))
+          .map(g => [g.group_id, g.keep_asset_id])), migrate_albums:true};
+    }
+    async function previewDd(payload) {
+      const version = ddVersion;
+      const response = await apiFetch("/api/v1/admin/dedup/preview", {
+        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
+      });
+      const p = await response.json();
+      if (version !== ddVersion || (payload.apply_all_filtered && ddSelected.size) || JSON.stringify(payload)!==JSON.stringify(ddPayload(payload.apply_all_filtered)))
+        throw new Error("选择已变化，请重新预演");
+      if (!payload.apply_all_filtered) {
+        p.needs_review = [...ddSelected.values()].filter(g=>g.tier!=="T0" && !ddReviewed.has(g.group_id)).length;
+        if (p.needs_review) p.executable = false;
+      }
+      ddLog("preview", {filtered:payload.apply_all_filtered, ...p});
+      return p;
+    }
+    $("ddPreviewClose").onclick = () => $("ddPreviewDialog").close();
+    $("ddPreview").onclick = async () => {
+      const dialog = $("ddPreviewDialog");
+      $("ddPreviewText").textContent = "正在计算…";
+      dialog.showModal();
+      try {
+        const plan = await previewDd(ddPayload(!ddSelected.size));
+        $("ddPreviewText").textContent = previewText(plan);
+      } catch(err) {
+        ddLog("preview_error",{status:err.status||0});
+        $("ddPreviewText").textContent = err.message;
+      }
+    };
+
     async function runDedupExecute(applyAllFiltered) {
       if (!ddSnapshot || $(applyAllFiltered ? "ddExecAllBtn" : "ddExecSelBtn").disabled) return;
       const selected = [...ddSelected.values()];
       const details = applyAllFiltered ? "仅处理当前筛选的原始 SHA-1 一致资产" :
         selected.slice(0, 8).map(g => `保留 ${g.items.find(m => m.keep).original_filename} (${g.keep_asset_id})，移入回收站 ${g.trash_asset_ids.length} 项，迁移 ${g.albums_to_migrate.length} 个相册`).join("\n")
         + (selected.length > 8 ? `\n另有 ${selected.length - 8} 组，完整方案见“仅看已选”。` : "");
-      const countText = applyAllFiltered
-        ? `当前筛选的全部 ${ddTotalMatched.toLocaleString()} 组`
-        : `跨页已选的 ${selected.length} 组，共 ${selected.reduce((n,g) => n + g.trash_asset_ids.length, 0)} 个副本`;
-      if (!confirm(`确认处理 ${countText}？\n${details}\n恢复能力取决于 Immich 回收站设置。仅迁移相册，不迁移其他元数据。`)) return;
-      const payload = {
-        ...ddSnapshot,
-        group_ids: applyAllFiltered ? [] : [...ddSelected.keys()],
-        apply_all_filtered: applyAllFiltered,
-        reviewed_keeps: Object.fromEntries(selected.filter(g => g.customKeep || ddReviewed.has(g.group_id))
-          .map(g => [g.group_id, g.keep_asset_id])),
-        migrate_albums:true
-      };
+      const payload = ddPayload(applyAllFiltered);
+      try {
+        const plan = await previewDd(payload);
+        if ($(applyAllFiltered ? "ddExecAllBtn" : "ddExecSelBtn").disabled) return;
+        if (!plan.executable) return showToast(previewText(plan),true);
+        if (!confirm(`${previewText(plan)}\n${details}\n确认移入回收站？恢复期限取决于 Immich 设置。`)) return;
+      } catch(err) {
+        ddLog("preview_error",{status:err.status||0});
+        return showToast(err.message,true);
+      }
       ddLog("execute", {filtered:applyAllFiltered, count:applyAllFiltered ? ddTotalMatched : selected.length,
         reviewed:ddReviewed.size, manual:selected.filter(g => g.customKeep).length});
       try {

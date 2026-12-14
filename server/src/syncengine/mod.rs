@@ -1819,6 +1819,9 @@ impl SyncEngine {
                         }
                     })
                     .unwrap_or(false);
+                let shift_8h = delta_seconds.is_some_and(|d| d.unsigned_abs().abs_diff(28_800) <= 60)
+                    && fn_match.is_some_and(|m| !m.is_export_time);
+                summary.shift_8h += usize::from(shift_8h);
                 let is_missing_exif = row.exif_status == ExifStatus::MissingExif;
                 let is_video_tz = row.exif_status == ExifStatus::VideoTzShifted
                     || (row.media_type == MediaType::Video && is_exact_tz_shift);
@@ -1829,7 +1832,7 @@ impl SyncEngine {
                 if is_suspicious {
                     summary.suspicious_date += 1;
                 }
-                if is_fn_mismatch || is_suspicious || is_video_tz {
+                if is_fn_mismatch || is_suspicious || is_video_tz || shift_8h {
                     summary.anomaly_union += 1;
                 }
                 if is_missing_exif {
@@ -1844,6 +1847,7 @@ impl SyncEngine {
                     "suspicious" => is_suspicious,
                     "missing_exif" => is_missing_exif,
                     "video_tz" => is_video_tz,
+                    "shift8h" => shift_8h,
                     "all" => true,
                     _ => is_fn_mismatch || is_suspicious || is_missing_exif || is_video_tz,
                 };
@@ -1911,6 +1915,17 @@ impl SyncEngine {
                     reasons.push("video_tz".to_string());
                 }
 
+                if shift_8h {
+                    reasons.push(if delta_seconds.unwrap_or_default() > 0 {
+                        "later_8h".into()
+                    } else {
+                        "earlier_8h".into()
+                    });
+                }
+                if fn_match.is_some_and(|m| m.is_export_time) {
+                    reasons.push("export_time".into());
+                }
+
                 matched.push(crate::models::TimeFixCandidate {
                     immich_asset_id: row.immich_asset_id,
                     original_filename: row.original_filename,
@@ -1945,14 +1960,40 @@ impl SyncEngine {
                 .collect();
             rule_counts.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.rule.cmp(&b.rule)));
 
+            // Bind the cross-page confirmation to the same asset versions and targets.
+            use sha1::{Digest, Sha1};
+            let mut digest = Sha1::new();
+            let (mut earlier, mut later, mut companions) = (0, 0, 0);
+            for item in &matched {
+                if let Some(delta) = item.delta_seconds
+                    && delta != 0
+                    && !item.reasons.iter().any(|r| r == "export_time")
+                {
+                    earlier += usize::from(delta < 0);
+                    later += usize::from(delta > 0);
+                    companions += usize::from(item.is_live_photo);
+                    for id in [
+                        item.immich_asset_id.as_str(),
+                        item.live_photo_video_id.as_deref().unwrap_or(""),
+                    ] {
+                        digest.update((id.len() as u64).to_le_bytes());
+                        digest.update(id.as_bytes());
+                    }
+                    digest.update(item.current_taken_at.to_le_bytes());
+                    digest.update(item.current_tz_offset.to_le_bytes());
+                    digest.update(delta.to_le_bytes());
+                    digest.update(item.target_tz_offset.to_le_bytes());
+                }
+            }
             let total_matched = matched.len();
-            let page: Vec<crate::models::TimeFixCandidate> = matched
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .collect();
+            let page: Vec<crate::models::TimeFixCandidate> =
+                matched.into_iter().skip(offset).take(limit).collect();
 
             Ok(crate::models::TimeFixScanResponse {
+                earlier,
+                later,
+                companions,
+                plan_id: hex::encode(digest.finalize()),
                 summary,
                 albums: album_set.into_iter().collect(),
                 rule_counts,
@@ -1976,7 +2017,16 @@ impl SyncEngine {
             .maintenance_lock
             .try_lock()
             .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
+        self.invalidate_dedup_after_time_change()?;
         self.apply_time_chunk(req, operation_id("tf")).await
+    }
+
+    fn invalidate_dedup_after_time_change(&self) -> AppResult<()> {
+        self.dedup_cache
+            .write()
+            .map_err(|_| AppError::Internal("cache lock".into()))?
+            .take();
+        Ok(())
     }
 
     async fn apply_time_chunk(
@@ -2040,6 +2090,12 @@ impl SyncEngine {
                     return ApplyOutcome::Failed(format!("{}: 资产不存在", item.immich_asset_id));
                 };
 
+                if item
+                    .expected_taken_at
+                    .is_some_and(|t| t != row.canonical_taken_at)
+                {
+                    return ApplyOutcome::Failed("时间已变化，请重新扫描".into());
+                }
                 let companion = if let Some(vid) = &row.live_photo_video_id {
                     match store.get_asset_for_time_fix(vid) {
                         Ok(Some(video)) => Some(video),
@@ -2199,6 +2255,7 @@ impl SyncEngine {
             .maintenance_lock
             .try_lock()
             .map_err(|_| AppError::Conflict("后台维护任务运行中".into()))?;
+        self.invalidate_dedup_after_time_change()?;
         let bid = batch_id.trim().to_string();
         if bid.is_empty() {
             return Err(AppError::BadRequest("batch_id must not be empty".to_string()));

@@ -55,6 +55,9 @@ struct Breakdown {
     formats: Counts,
     device_mappings: Counts,
     keep_reason: BTreeMap<String, usize>,
+    conflict_fields: BTreeMap<String, usize>,
+    review_state: Counts,
+    confidence: Counts,
 }
 
 fn valid_hash(s: &str) -> bool {
@@ -129,6 +132,29 @@ impl Breakdown {
         self.members += n;
         self.max_members = self.max_members.max(n);
         self.protected += usize::from(g.protected);
+        for field in &g.conflicts {
+            *self.conflict_fields.entry(field.clone()).or_default() += 1;
+        }
+        count(
+            &mut self.review_state,
+            if g.protected {
+                "live"
+            } else if !g.conflicts.is_empty() {
+                "conflict"
+            } else if !g.metadata_complete {
+                "pending"
+            } else {
+                "consistent"
+            },
+        );
+        count(
+            &mut self.confidence,
+            match kept.time_confidence {
+                2 => "filename_match",
+                1 => "plausible",
+                _ => "anomaly",
+            },
+        );
         count(
             &mut self.copies,
             match n {
@@ -281,13 +307,14 @@ fn sample(g: &DedupGroup, db: &Index, reasons: &[&str]) -> Value {
                 "same_name":m.original_filename == keep.original_filename,
                 "delta_s":m.taken_at.saturating_sub(keep.taken_at),
                 "tz_offset_s":m.tz_offset_seconds, "db_tz_recorded":row.map(|r|r.tz_recorded),
+                "time_confidence":m.time_confidence,"exif_fields":m.exif_fields,
                 "time_anomaly":m.has_time_anomaly, "exif":m.exif_status,
                 "album_count":m.albums.len(), "mapping":origin(row),
                 "keep_advantage":(!m.keep).then_some(&m.reason_code)
             })
         })
         .collect();
-    json!({"tier":g.tier, "rule":g.rule,"media":g.media_type,"protected":g.protected,
+    json!({"conflicts":g.conflicts,"metadata_complete":g.metadata_complete,"tier":g.tier, "rule":g.rule,"media":g.media_type,"protected":g.protected,
            "sample_reasons":reasons,"count":g.items.len(),"raw_hash":raw_state(g, db),
            "time_span":time_bin(g),"migrations":g.albums_to_migrate.len(),"members":members})
 }
@@ -344,6 +371,7 @@ pub(super) fn collect(groups: &[DedupGroup], db: &Index, mut scan: ScanStats) ->
         for (flag, label) in [
             (g.items.len() >= 10, "large_group"),
             (g.protected, "live_protected"),
+            (!g.conflicts.is_empty(), "metadata_conflict"),
             (time_bin(g) == "shift_8h", "shift_8h"),
             (
                 g.items.iter().any(|m| m.exif_status != kept.exif_status),
@@ -476,8 +504,15 @@ impl SyncEngine {
             .unwrap()
             .remove("immich_skipped_false_positive_groups");
         summary["immich_no_new_candidates"] = legacy.unwrap_or_default();
+        let job = self.dedup_job_status();
         Ok(json!({
-            "schema":"mesh-dedup-v2",
+            "schema":"mesh-dedup-v3",
+            "last_job":job.scan_id.as_ref().map(|_| json!({
+                "running":job.running, "cancelled":job.cancelled, "processed":job.processed_groups,
+                "total":job.total_groups,"trashed":job.trashed_count,"failed":job.failed_count,
+                "migrations":job.albums_migrated_count,"failure_groups":job.failure_reasons,
+                "finished_at":job.finished_at, "has_error":job.last_error.is_some()
+            })),
             "version":env!("CARGO_PKG_VERSION"),
             "summary":summary,
             "analysis":cache.diagnostics,

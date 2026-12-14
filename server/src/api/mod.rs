@@ -95,6 +95,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/dedup/verification",
             get(verification_status).post(verification_control),
         )
+        .route("/api/v1/admin/dedup/preview", post(handle_dedup_preview))
         .route("/api/v1/admin/dedup/execute", post(handle_dedup_execute))
         .route("/api/v1/admin/dedup/job-status", get(handle_dedup_job_status))
         .route("/api/v1/devices/register", post(handle_register_device))
@@ -512,6 +513,15 @@ async fn handle_dedup_control(
     Ok(Json(
         state.engine.control_dedup(&body.scan_id, &body.action)?,
     ))
+}
+
+async fn handle_dedup_preview(
+    State(state): State<AppState>,
+    Json(req): Json<crate::models::DedupExecuteRequest>,
+) -> AppResult<Json<crate::models::DedupPreview>> {
+    tokio::task::spawn_blocking(move || state.engine.preview_dedup(req).map(Json))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
 }
 
 async fn handle_dedup_execute(

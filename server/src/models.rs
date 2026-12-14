@@ -648,6 +648,8 @@ pub struct TimeFixScanSummary {
     pub missing_exif: usize,
     pub video_tz_shifted: usize,
     #[serde(default)]
+    pub shift_8h: usize,
+    #[serde(default)]
     pub anomaly_union: usize,
     pub default_tz_offset_seconds: i32,
 }
@@ -679,6 +681,10 @@ pub struct TimeFixCandidate {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TimeFixScanResponse {
+    pub plan_id: String,
+    pub earlier: usize,
+    pub later: usize,
+    pub companions: usize,
     pub summary: TimeFixScanSummary,
     pub albums: Vec<String>,
     #[serde(default)]
@@ -689,6 +695,7 @@ pub struct TimeFixScanResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TimeFixApplyItem {
+    pub expected_taken_at: Option<i64>,
     pub immich_asset_id: String,
     pub new_taken_at: i64,
     pub new_tz_offset: Option<i32>,
@@ -741,6 +748,7 @@ pub struct TimeFixUndoResponse {
 /// Bulk-apply suggested filename timestamps across all pages matching the current filter.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TimeFixBulkApplyRequest {
+    pub plan_id: Option<String>,
     pub category: Option<String>,
     pub min_delta_secs: Option<i64>,
     pub direction: Option<String>,
@@ -786,7 +794,7 @@ pub enum DedupRule {
     Similar,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DedupTime {
     Shift8h,
@@ -794,7 +802,7 @@ pub enum DedupTime {
     Same,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DedupAlbumFilter {
     Migrate,
@@ -802,7 +810,7 @@ pub enum DedupAlbumFilter {
     None,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DedupProtection {
     Conflict,
@@ -810,14 +818,14 @@ pub enum DedupProtection {
     Protected,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DedupSize {
     Large,
     Regular,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DedupFilters {
     pub tier: Option<String>,
     pub media_type: Option<String>,
@@ -829,7 +837,7 @@ pub struct DedupFilters {
     pub group_size: Option<DedupSize>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DedupScanQuery {
     pub priority: Option<String>,
     #[serde(flatten)]
@@ -902,6 +910,7 @@ pub struct DedupGroup {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DedupScanResponse {
+    pub filter_cache_hit: bool,
     pub scan_id: String,
     pub summary: DedupScanSummary,
     pub cache_hit: bool,
@@ -940,7 +949,25 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct DedupPreview {
+    pub matched: usize,
+    pub protected: usize,
+    pub conflicts: usize,
+    pub pending_metadata: usize,
+    pub needs_review: usize,
+    pub large_groups: usize,
+    pub shift_8h: usize,
+    pub copies: usize,
+    pub bytes: i64,
+    pub migrations: usize,
+    pub tiers: std::collections::BTreeMap<String, usize>,
+    pub executable: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DedupJobStatus {
+    #[serde(default)]
+    pub failure_reasons: std::collections::BTreeMap<String, usize>,
     pub scan_id: Option<String>,
     pub paused: bool,
     pub cancelled: bool,

@@ -2741,6 +2741,7 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
         // 4. Bare 10-digit numeric ID filename -> must NOT parse as epoch
         // 5. Tokyo travel photo with explicit +09:00 EXIF timezone -> must NOT false-positive
         for (id, fname, ts_str) in [
+            ("tf-vid-8h", "VID_20240501_120000.mp4", "2024-05-01T12:00:00+00:00"),
             ("tf-pixel-ok", "PXL_20240501_043000123.jpg", "2024-05-01T12:30:00+08:00"),
             ("tf-id-ok", "1523456789.jpg", "2025-02-01T08:00:00+08:00"),
             ("tf-tokyo-ok", "IMG_20240501_120000.jpg", "2024-05-01T12:00:00+09:00"),
@@ -2866,6 +2867,30 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
     assert_eq!(scan.summary.total_active, 10, "companion live video should be excluded from list");
     assert_eq!(scan.summary.filename_mismatch, 3);
     assert_eq!(scan.summary.video_tz_shifted, 1);
+    assert_eq!(scan.summary.shift_8h, 1);
+    assert_eq!((scan.earlier, scan.later, scan.companions), (1, 0, 0));
+    let (_, shifts) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/time-fix/scan?category=shift8h",
+        json!({}),
+    )
+    .await;
+    assert_eq!(shifts["total_matched"], 1);
+    assert_eq!(shifts["items"][0]["immich_asset_id"], "tf-vid-8h");
+    assert_eq!(shifts["earlier"], 1);
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/apply-filtered",
+        json!({"category":"shift8h","plan_id":"stale"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (_, stale) = send_json(&app,"POST","/api/v1/admin/time-fix/apply",
+        json!({"items":[{"immich_asset_id":"tf-vid-8h","expected_taken_at":1,"new_taken_at":vid_real_ts}]})).await;
+    assert_eq!(stale["failed_count"], 1);
+    assert_eq!(stale["updated_count"], 0);
     assert_eq!(scan.summary.anomaly_union, 3);
     assert_eq!(scan.summary.missing_exif, 1);
     assert_eq!(scan.items.len(), 3);
@@ -3046,6 +3071,41 @@ async fn test_admin_time_fix_scan_apply_and_undo() {
                 .starts_with("2025-11-01T10:00:05+08:00")
         );
     }
+    // A reviewed shift applies to the suggested timestamp and can be undone.
+    let (status, started) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/apply-filtered",
+        json!({"category":"shift8h","plan_id":shifts["plan_id"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while engine.time_fix_bulk_status().running {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(engine.time_fix_bulk_status().updated_count, 1);
+    let timestamp = || {
+        engine
+            .store
+            .get_asset_for_time_fix("tf-vid-8h")
+            .unwrap()
+            .unwrap()
+            .canonical_taken_at
+    };
+    assert_eq!(timestamp(), vid_real_ts);
+    let (_, undo) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/undo",
+        json!({"batch_id":started["batch_id"]}),
+    )
+    .await;
+    assert_eq!(undo["reverted_count"], 1);
+    assert_eq!(timestamp(), vid_real_ts + 28800);
 }
 
 #[tokio::test]
@@ -3298,6 +3358,24 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
         .is_client_error()
     );
 
+    let (_, next) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/dedup/scan?tier=t2&limit=1&offset=0",
+        json!({}),
+    )
+    .await;
+    assert_eq!(next["filter_cache_hit"], true);
+    assert_eq!(next["total_matched"], 2);
+    let (_, other) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/dedup/scan?tier=t2&q=unknown",
+        json!({}),
+    )
+    .await;
+    assert_eq!(other["filter_cache_hit"], false);
+    assert_eq!(other["total_matched"], 0);
     // Verify anti-largest-file retention on Amap: keeps 722 KiB amap-orig (2 albums), trashes 724 KiB amap-copy!
     let amap_g = scan.items.iter().find(|g| g.keep_asset_id == "amap-orig").expect("must keep amap-orig");
     assert_eq!(amap_g.trash_asset_ids, vec!["amap-copy".to_string()]);
@@ -3313,9 +3391,46 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
     assert_eq!(t1_g.albums_to_migrate[0].id, "alb-extra");
 
     assert_eq!(vid_g.time_span_seconds, 28801);
+    let preview = "/api/v1/admin/dedup/preview";
+    let (status, plan) = send_json(
+        &app,
+        "POST",
+        preview,
+        json!({"scan_id":scan.scan_id,"apply_all_filtered":true,"tier":"t1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(plan["needs_review"], 1);
+    assert_eq!(plan["executable"], false);
+    assert_eq!(plan["bytes"], 1_999_500);
+    assert_eq!(plan["migrations"], 1);
+    let (_, manual) = send_json(
+        &app,
+        "POST",
+        preview,
+        json!({"scan_id":scan.scan_id,"group_ids":[t1_g.group_id],"keep_asset_id":"t1-b"}),
+    )
+    .await;
+    assert_eq!(manual["executable"], true);
+    assert_eq!(manual["bytes"], 2_000_000);
+    assert!(!manual.to_string().contains("t1-b"));
+    assert!(migrated_albums.lock().unwrap().is_empty());
+    assert!(trashed_batches.lock().unwrap().is_empty());
+    assert_eq!(
+        send_json(
+            &app,
+            "POST",
+            preview,
+            json!({"scan_id":"old","apply_all_filtered":true})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
     // Unreviewed and stale operations must fail before touching Immich.
     for payload in [
         json!({"apply_all_filtered":true,"tier":"all","scan_id":scan.scan_id}),
+        json!({"scan_id":scan.scan_id,"group_ids":[t1_g.group_id]}),
         json!({"scan_id":scan.scan_id,"group_ids":[vid_g.group_id,t1_g.group_id]}),
         json!({"scan_id":scan.scan_id,"group_ids":[vid_g.group_id,t1_g.group_id],
             "reviewed_keeps":{(vid_g.group_id.clone()):"vid-good"}}),
@@ -3332,7 +3447,7 @@ async fn test_admin_safe_dedup_t1_t2_t3_album_migration_and_bulk_time_fix() {
         &app,
         "POST",
         "/api/v1/admin/dedup/execute",
-        json!({"scan_id":scan.scan_id,"group_ids":[t1_g.group_id]}),
+        json!({"scan_id":scan.scan_id,"group_ids":[t1_g.group_id],"keep_asset_id":"t1-a"}),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -3709,6 +3824,21 @@ async fn exact_dedup_requires_current_snapshot_and_preserves_surviving_alias() {
         let status = engine.dedup_job_status();
         assert_eq!(status.trashed_count, 0);
         assert!(status.last_error.unwrap().contains(message));
+        let reason = if state == 1 {
+            "metadata_conflict"
+        } else {
+            "metadata_missing"
+        };
+        assert_eq!(status.failure_reasons[reason], 1);
+        let (_, current) = send_json(&app, "GET", scan, json!({})).await;
+        let path = format!(
+            "/api/v1/admin/dedup/diagnostics?scan_id={}",
+            current["scan_id"].as_str().unwrap()
+        );
+        let (_, report) = send_json(&app, "GET", &path, json!({})).await;
+        assert_eq!(report["schema"], "mesh-dedup-v3");
+        assert_eq!(report["last_job"]["failure_groups"][reason], 1);
+        assert!(report["last_job"].get("last_error").is_none());
     }
     mode.store(0, std::sync::atomic::Ordering::SeqCst);
     let (_, fresh) = send_json(&app, "GET", scan, json!({})).await;
