@@ -1365,19 +1365,25 @@ export class GalleryRepository {
         return false;
       }
 
-      outFile = fileIo.openSync(
+      outFile = await fileIo.open(
         targetMp4Path,
         fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
       );
-      fileIo.writeSync(outFile.fd, videoBuf);
-      fileIo.closeSync(outFile);
+      let writtenTotal: number = 0;
+      while (writtenTotal < videoBuf.byteLength) {
+        const sliceBuf: ArrayBuffer = writtenTotal === 0 ? videoBuf : videoBuf.slice(writtenTotal);
+        const written: number = await fileIo.write(outFile.fd, sliceBuf);
+        if (written <= 0) {
+          throw new Error(`short write exporting moving photo video (${writtenTotal}/${videoBuf.byteLength})`);
+        }
+        writtenTotal += written;
+      }
+      await fileIo.close(outFile);
       outFile = null;
       return true;
     } catch (_) {
       try {
-        if (fileIo.accessSync(targetMp4Path)) {
-          fileIo.unlinkSync(targetMp4Path);
-        }
+        await fileIo.unlink(targetMp4Path);
       } catch (_) {
         // ignore
       }
@@ -1385,7 +1391,7 @@ export class GalleryRepository {
     } finally {
       if (outFile !== null) {
         try {
-          fileIo.closeSync(outFile);
+          await fileIo.close(outFile);
         } catch (_) {
           // ignore
         }

@@ -758,15 +758,51 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub fn retention_page(&self, after: &str) -> AppResult<Vec<String>> {
+    pub fn retention_page_with_status(
+        &self,
+        after: &str,
+    ) -> AppResult<Vec<(String, GlobalStatus, i64)>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT immich_asset_id FROM assets WHERE global_status IN ('ARCHIVED_RETENTION','TRASHED')
+            "SELECT immich_asset_id, global_status, updated_at FROM assets WHERE global_status IN ('ARCHIVED_RETENTION','TRASHED')
              AND immich_asset_id > ?1 ORDER BY immich_asset_id LIMIT 32",
         )?;
-        Ok(stmt
-            .query_map([after], |r| r.get(0))?
-            .collect::<Result<_, _>>()?)
+        let rows = stmt.query_map([after], |r| {
+            let id: String = r.get(0)?;
+            let gs_str: String = r.get(1)?;
+            let updated_at: i64 = r.get(2)?;
+            Ok((id, GlobalStatus::from_db(&gs_str), updated_at))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn set_global_status_from_batch(
+        &self,
+        items: &[(String, GlobalStatus, i64)],
+        target: GlobalStatus,
+    ) -> AppResult<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().timestamp();
+        let mut updated = 0usize;
+        for (id, expected_from, expected_updated_at) in items {
+            let next_updated_at = now.max(expected_updated_at.saturating_add(1));
+            updated += tx.execute(
+                "UPDATE assets SET global_status = ?1, updated_at = ?2 WHERE immich_asset_id = ?3 AND global_status = ?4 AND updated_at = ?5",
+                params![
+                    target.as_str(),
+                    next_updated_at,
+                    id,
+                    expected_from.as_str(),
+                    expected_updated_at
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn set_global_status_batch(
