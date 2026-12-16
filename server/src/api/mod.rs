@@ -863,14 +863,15 @@ async fn handle_live_video(
         )));
     }
 
-    let raw_vec = bytes.to_vec();
     let (out_bytes, remux_header) = tokio::task::spawn_blocking(move || {
-        match crate::isobmff::remux_to_mp4(&raw_vec) {
-            Ok(crate::isobmff::RemuxOutcome::Remuxed(mp4)) => (mp4, "true"),
-            Ok(crate::isobmff::RemuxOutcome::Passthrough(mp4)) => (mp4, "passthrough"),
+        match crate::isobmff::remux_to_mp4(&bytes) {
+            Ok(crate::isobmff::RemuxOutcome::Remuxed(mp4)) => (bytes::Bytes::from(mp4), "true"),
+            Ok(crate::isobmff::RemuxOutcome::Passthrough(mp4)) => {
+                (bytes::Bytes::from(mp4), "passthrough")
+            }
             Err(err) => {
                 tracing::warn!("pure-Rust ISOBMFF remux skipped ({err}), returning original bytes");
-                (raw_vec, "fallback")
+                (bytes, "fallback")
             }
         }
     })

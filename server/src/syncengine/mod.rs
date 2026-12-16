@@ -63,6 +63,7 @@ fn operation_id(prefix: &str) -> String {
 
 pub struct SyncEngine {
     delete_plans: Arc<std::sync::Mutex<HashMap<String, DeletePlan>>>,
+    manifest_generations: std::sync::Mutex<HashMap<String, u64>>,
     deletion_lock: tokio::sync::Mutex<()>,
     retention_cursor: tokio::sync::Mutex<String>,
     maintenance_lock: Arc<tokio::sync::Mutex<()>>,
@@ -111,6 +112,7 @@ impl SyncEngine {
 
         Self {
             delete_plans: Default::default(),
+            manifest_generations: Default::default(),
             deletion_lock: Default::default(),
             retention_cursor: Default::default(),
             maintenance_lock: Default::default(),
@@ -247,42 +249,50 @@ impl SyncEngine {
         })
     }
 
-    /// Reconcile assets previously moved to retention:
-    /// - If user unarchived them in Immich Web -> transition back to ACTIVE
-    /// - If user permanently emptied trash in Immich Web -> transition to DELETED_PERMANENT
-    ///
-    /// Runs with bounded concurrency (8 parallel Immich lookups) and tolerates transient
-    /// per-asset errors so a momentary Immich hiccup never aborts phone manifest sync.
-    pub async fn reconcile_retention_status(&self) -> AppResult<usize> {
-        let mut cursor = self.retention_cursor.lock().await;
-        let after = cursor.clone();
-        let store = self.store.clone();
-        let archived_ids = tokio::task::spawn_blocking(move || store.retention_page(&after))
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))??;
-        *cursor = if archived_ids.len() == 32 {
-            archived_ids.last().cloned().unwrap_or_default()
-        } else {
-            String::new()
+    /// Phase 1 of retention reconciliation (lock-free network I/O):
+    /// Reads up to 32 retention/trashed assets under `retention_cursor`, releases the cursor lock,
+    /// and probes Immich with bounded concurrency (8) without holding `deletion_lock`.
+    async fn probe_retention_page(
+        &self,
+    ) -> AppResult<Vec<(String, GlobalStatus, i64, GlobalStatus)>> {
+        let archived_rows = {
+            let mut cursor = self.retention_cursor.lock().await;
+            let after = cursor.clone();
+            let store = self.store.clone();
+            let rows = tokio::task::spawn_blocking(move || store.retention_page_with_status(&after))
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))??;
+            *cursor = if rows.len() == 32 {
+                rows.last().map(|(id, _, _)| id.clone()).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            rows
         };
 
-        if archived_ids.is_empty() {
-            return Ok(0);
+        if archived_rows.is_empty() {
+            return Ok(Vec::new());
         }
 
         let sem = Arc::new(tokio::sync::Semaphore::new(8));
-        let mut handles = Vec::with_capacity(archived_ids.len());
-        for id in archived_ids {
+        let mut handles = Vec::with_capacity(archived_rows.len());
+        for (id, prev_status, prev_updated_at) in archived_rows {
             let sem = sem.clone();
             let immich = self.immich.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = sem.acquire_owned().await.ok()?;
                 match immich.get_asset_info(&id).await {
-                    Ok(None) => Some((id, GlobalStatus::DeletedPermanent)),
+                    Ok(None) => Some((id, prev_status, prev_updated_at, GlobalStatus::DeletedPermanent)),
                     Ok(Some(info)) => match info.global_status {
-                        GlobalStatus::Active => Some((id, GlobalStatus::Active)),
-                        gs @ (GlobalStatus::Trashed | GlobalStatus::DeletedPermanent) => Some((id, gs)),
-                        GlobalStatus::ArchivedRetention => None,
+                        GlobalStatus::Active => Some((id, prev_status, prev_updated_at, GlobalStatus::Active)),
+                        gs @ (GlobalStatus::Trashed | GlobalStatus::DeletedPermanent)
+                            if gs != prev_status =>
+                        {
+                            Some((id, prev_status, prev_updated_at, gs))
+                        }
+                        GlobalStatus::ArchivedRetention
+                        | GlobalStatus::Trashed
+                        | GlobalStatus::DeletedPermanent => None,
                     },
                     Err(e) => {
                         tracing::warn!(
@@ -296,44 +306,64 @@ impl SyncEngine {
             }));
         }
 
+        let mut transitions = Vec::new();
+        for h in handles {
+            if let Ok(Some(item)) = h.await {
+                transitions.push(item);
+            }
+        }
+        Ok(transitions)
+    }
+
+    /// Phase 2 of retention reconciliation (local SQLite only):
+    /// Applies conditional status updates (`WHERE global_status = expected_prev AND updated_at = expected_ts`)
+    /// so stale probes can never overwrite concurrent state changes, and returns the exact count restored to ACTIVE.
+    async fn commit_retention_probe(
+        &self,
+        transitions: Vec<(String, GlobalStatus, i64, GlobalStatus)>,
+    ) -> AppResult<usize> {
+        if transitions.is_empty() {
+            return Ok(0);
+        }
+
         let mut restored = Vec::new();
         let mut deleted = Vec::new();
         let mut trashed = Vec::new();
-        for h in handles {
-            if let Ok(Some((id, target))) = h.await {
-                match target {
-                    GlobalStatus::Active => restored.push(id),
-                    GlobalStatus::DeletedPermanent => deleted.push(id),
-                    GlobalStatus::Trashed => trashed.push(id),
-                    GlobalStatus::ArchivedRetention => {}
-                }
+        for (id, prev, prev_ts, target) in transitions {
+            match target {
+                GlobalStatus::Active => restored.push((id, prev, prev_ts)),
+                GlobalStatus::DeletedPermanent => deleted.push((id, prev, prev_ts)),
+                GlobalStatus::Trashed => trashed.push((id, prev, prev_ts)),
+                GlobalStatus::ArchivedRetention => {}
             }
         }
 
-        let restored_count = restored.len();
-        if !restored.is_empty() || !deleted.is_empty() || !trashed.is_empty() {
-            let store = self.store.clone();
-            tokio::task::spawn_blocking(move || -> AppResult<()> {
-                store.set_global_status_batch(&restored, GlobalStatus::Active)?;
-                store.set_global_status_batch(&trashed, GlobalStatus::Trashed)?;
-                store.set_global_status_batch(&deleted, GlobalStatus::DeletedPermanent)?;
-                Ok(())
-            })
-            .await
-            .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
-        }
+        let store = self.store.clone();
+        let restored_count = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+            let r = store.set_global_status_from_batch(&restored, GlobalStatus::Active)?;
+            store.set_global_status_from_batch(&trashed, GlobalStatus::Trashed)?;
+            store.set_global_status_from_batch(&deleted, GlobalStatus::DeletedPermanent)?;
+            Ok(r)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
 
         Ok(restored_count)
     }
 
+    /// Reconcile assets previously moved to retention:
+    /// - If user unarchived them in Immich Web -> transition back to ACTIVE
+    /// - If user permanently emptied trash in Immich Web -> transition to DELETED_PERMANENT
+    ///
+    /// Runs remote Immich lookups without holding `deletion_lock`, then commits conditional
+    /// transitions to SQLite so concurrent updates are never clobbered.
+    pub async fn reconcile_retention_status(&self) -> AppResult<usize> {
+        let transitions = self.probe_retention_page().await?;
+        self.commit_retention_probe(transitions).await
+    }
+
     /// Core 100k-scale manifest diff with deletion circuit breaker.
     pub async fn process_manifest(&self, req: ManifestRequest) -> AppResult<ManifestResponse> {
-        let _guard = self.deletion_lock.lock().await;
-        let plans = self.delete_plans.clone();
-        plans
-            .lock()
-            .map_err(|_| AppError::Internal("plan lock".into()))?
-            .remove(&req.device_id);
         let device_id = req.device_id.clone();
         let store_check = self.store.clone();
         let exists = tokio::task::spawn_blocking({
@@ -350,7 +380,50 @@ impl SyncEngine {
             )));
         }
 
-        let restored_count = self.reconcile_retention_status().await?;
+        // Advance per-device manifest generation and invalidate any stale delete plan
+        // BEFORE probing Immich so a concurrent confirm_deletes cannot execute an outdated
+        // plan, and an older overlapping manifest cannot later overwrite a newer plan.
+        let my_gen = {
+            let _guard = self.deletion_lock.lock().await;
+            self.delete_plans
+                .lock()
+                .map_err(|_| AppError::Internal("plan lock".into()))?
+                .remove(&req.device_id);
+            let mut gens = self
+                .manifest_generations
+                .lock()
+                .map_err(|_| AppError::Internal("manifest generation lock".into()))?;
+            let entry = gens.entry(req.device_id.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+
+        // Phase 1: probe Immich outside `deletion_lock` so remote latency never stalls
+        // concurrent delete confirmations or other devices' manifest diffs.
+        let retention_transitions = self.probe_retention_page().await?;
+
+        let _guard = self.deletion_lock.lock().await;
+        // Phase 2: commit guarded transitions inside `deletion_lock` before checking generation / diff.
+        let restored_count = self.commit_retention_probe(retention_transitions).await?;
+
+        let latest_gen = self
+            .manifest_generations
+            .lock()
+            .map_err(|_| AppError::Internal("manifest generation lock".into()))?
+            .get(&req.device_id)
+            .copied()
+            .unwrap_or(0);
+        if latest_gen != my_gen {
+            return Err(AppError::Conflict(
+                "superseded by a newer manifest for this device".to_string(),
+            ));
+        }
+
+        let plans = self.delete_plans.clone();
+        plans
+            .lock()
+            .map_err(|_| AppError::Internal("plan lock".into()))?
+            .remove(&req.device_id);
 
         let store = self.store.clone();
         let cb_abs = self.config.delete_circuit_breaker_abs;
@@ -2222,105 +2295,128 @@ impl SyncEngine {
             Failed(String),
         }
 
-        let sem = Arc::new(tokio::sync::Semaphore::new(4));
-        let mut handles = Vec::new();
+        use futures_util::stream::{self, StreamExt};
 
-        for row in rows {
-            if row.reverted_at.is_some() {
-                continue;
-            }
-            let sem = sem.clone();
-            let store = self.store.clone();
-            let immich = self.immich.clone();
+        let unreverted: Vec<_> = rows.into_iter().filter(|r| r.reverted_at.is_none()).collect();
+        let store = self.store.clone();
+        let immich = self.immich.clone();
 
-            handles.push(tokio::spawn(async move {
-                let _permit = match sem.acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => return UndoOutcome::Failed(format!("{}: semaphore closed", row.original_filename)),
-                };
+        let outcomes: Vec<UndoOutcome> = stream::iter(unreverted)
+            .map(|row| {
+                let store = store.clone();
+                let immich = immich.clone();
+                async move {
+                    // Spawn each active item independently so an HTTP disconnect cannot cancel
+                    // local SQLite revert after Immich already accepted the datetime update,
+                    // while buffer_unordered(4) ensures at most 4 tasks are ever spawned at once.
+                    match tokio::spawn(async move {
+                        match immich.get_asset_info(&row.immich_asset_id).await {
+                            Ok(Some(current)) if current.taken_at == row.new_taken_at => {}
+                            _ => {
+                                return UndoOutcome::Failed(format!(
+                                    "{}: 无法验证远端当前时间或已发生修改",
+                                    row.original_filename
+                                ));
+                            }
+                        }
+                        let store_check = store.clone();
+                        let row_for_check = row.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            store_check.can_undo(&row_for_check)
+                        })
+                        .await
+                        {
+                            Ok(Ok(true)) => {}
+                            Ok(Ok(false)) => {
+                                return UndoOutcome::Failed(format!(
+                                    "{}: 已有后续修改，跳过撤销",
+                                    row.original_filename
+                                ));
+                            }
+                            Ok(Err(e)) => return UndoOutcome::Failed(e.to_string()),
+                            Err(e) => {
+                                return UndoOutcome::Failed(format!(
+                                    "{}: 撤销校验异常: {e}",
+                                    row.original_filename
+                                ));
+                            }
+                        }
+                        let Some(iso_str) = crate::exifnorm::format_rfc3339_with_offset(
+                            row.old_taken_at,
+                            row.old_tz_offset,
+                        ) else {
+                            return UndoOutcome::Failed(format!(
+                                "{}: 原始时间戳格式无效",
+                                row.original_filename
+                            ));
+                        };
 
-                match immich.get_asset_info(&row.immich_asset_id).await {
-                    Ok(Some(current)) if current.taken_at == row.new_taken_at => {}
-                    _ => {
-                        return UndoOutcome::Failed(format!(
-                            "{}: 无法验证远端当前时间或已发生修改",
-                            row.original_filename
-                        ));
-                    }
-                }
-                match store.can_undo(&row) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return UndoOutcome::Failed(format!(
-                            "{}: 已有后续修改，跳过撤销",
-                            row.original_filename
-                        ));
-                    }
-                    Err(e) => return UndoOutcome::Failed(e.to_string()),
-                }
-                let Some(iso_str) =
-                    crate::exifnorm::format_rfc3339_with_offset(row.old_taken_at, row.old_tz_offset)
-                else {
-                    return UndoOutcome::Failed(format!("{}: 原始时间戳格式无效", row.original_filename));
-                };
+                        if let Err(e) = immich
+                            .update_asset_datetime(&row.immich_asset_id, &iso_str)
+                            .await
+                        {
+                            return UndoOutcome::Failed(format!("{}: {e}", row.original_filename));
+                        }
 
-                if let Err(e) = immich
-                    .update_asset_datetime(&row.immich_asset_id, &iso_str)
+                        let store_u = store.clone();
+                        let aid = row.immich_asset_id.clone();
+                        let fname = row.original_filename.clone();
+                        let row_id = row.id;
+                        let old_ts = row.old_taken_at;
+                        let old_tz = row.old_tz_offset;
+                        let old_exp = row.old_tz_explicit;
+                        let old_status = row.old_exif_status;
+
+                        match tokio::task::spawn_blocking(move || {
+                            store_u.revert_asset_and_mark_history_row(
+                                row_id,
+                                &aid,
+                                old_ts,
+                                old_tz,
+                                old_exp,
+                                old_status,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                return UndoOutcome::Failed(format!(
+                                    "{fname}: 本地库撤销失败: {e}"
+                                ));
+                            }
+                            Err(e) => {
+                                return UndoOutcome::Failed(format!(
+                                    "{fname}: 本地库写入异常: {e}"
+                                ));
+                            }
+                        }
+
+                        // Companion assets have their own before/after rows. Never infer an
+                        // unknown historical video timestamp from its still.
+                        UndoOutcome::Reverted
+                    })
                     .await
-                {
-                    return UndoOutcome::Failed(format!("{}: {e}", row.original_filename));
-                }
-
-                let store_u = store.clone();
-                let aid = row.immich_asset_id.clone();
-                let fname = row.original_filename.clone();
-                let row_id = row.id;
-                let old_ts = row.old_taken_at;
-                let old_tz = row.old_tz_offset;
-                let old_exp = row.old_tz_explicit;
-                let old_status = row.old_exif_status;
-
-                match tokio::task::spawn_blocking(move || {
-                    store_u.revert_asset_and_mark_history_row(
-                        row_id,
-                        &aid,
-                        old_ts,
-                        old_tz,
-                        old_exp,
-                        old_status,
-                    )
-                })
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        return UndoOutcome::Failed(format!("{fname}: 本地库撤销失败: {e}"));
-                    }
-                    Err(e) => {
-                        return UndoOutcome::Failed(format!("{fname}: 本地库写入异常: {e}"));
+                    {
+                        Ok(outcome) => outcome,
+                        Err(e) => UndoOutcome::Failed(format!("task join error: {e}")),
                     }
                 }
-
-                // Companion assets have their own before/after rows. Never infer an
-                // unknown historical video timestamp from its still.
-                UndoOutcome::Reverted
-            }));
-        }
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
 
         let mut reverted_count = 0usize;
         let mut failed_count = 0usize;
         let mut errors = Vec::new();
 
-        for h in handles {
-            match h.await {
-                Ok(UndoOutcome::Reverted) => reverted_count += 1,
-                Ok(UndoOutcome::Failed(msg)) => {
+        for outcome in outcomes {
+            match outcome {
+                UndoOutcome::Reverted => reverted_count += 1,
+                UndoOutcome::Failed(msg) => {
                     failed_count += 1;
                     errors.push(msg);
-                }
-                Err(e) => {
-                    failed_count += 1;
-                    errors.push(format!("task join error: {e}"));
                 }
             }
         }

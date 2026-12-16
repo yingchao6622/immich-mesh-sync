@@ -3772,3 +3772,186 @@ async fn confirm_deletes_retains_plan_on_transient_immich_failure_for_retry() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
 }
+
+#[test]
+fn conditional_retention_status_update_prevents_stale_clobber() {
+    let store = Store::open_in_memory().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    for (id, status) in [
+        ("ret-1", GlobalStatus::ArchivedRetention),
+        ("ret-2", GlobalStatus::Trashed),
+    ] {
+        store
+            .upsert_asset(&AssetRecord {
+                immich_asset_id: id.into(),
+                raw_sha1: format!("sha-{id}"),
+                media_type: MediaType::Image,
+                mime_type: "image/jpeg".into(),
+                original_filename: format!("{id}.jpg"),
+                file_size: 128,
+                canonical_taken_at: now - 1000,
+                tz_offset_seconds: None,
+                exif_status: ExifStatus::Ok,
+                global_status: status,
+                album_name: None,
+                live_photo_video_id: None,
+                updated_at: now,
+            })
+            .unwrap();
+    }
+
+    // ret-1 matches ArchivedRetention + updated_at -> transitions to Active;
+    // ret-2 is already Trashed, so a stale probe expecting ArchivedRetention must NOT clobber it;
+    // ret-1 with stale updated_at also must NOT match (ABA protection).
+    let updated = store
+        .set_global_status_from_batch(
+            &[
+                ("ret-1".into(), GlobalStatus::ArchivedRetention, now),
+                ("ret-2".into(), GlobalStatus::ArchivedRetention, now),
+            ],
+            GlobalStatus::Active,
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    assert_eq!(
+        store.get_asset("ret-1").unwrap().unwrap().global_status,
+        GlobalStatus::Active
+    );
+    assert_eq!(
+        store.get_asset("ret-2").unwrap().unwrap().global_status,
+        GlobalStatus::Trashed
+    );
+    // Stale ABA probe with old `now` timestamp must not match even if status matches
+    let stale_aba = store
+        .set_global_status_from_batch(
+            &[("ret-1".into(), GlobalStatus::Active, now)],
+            GlobalStatus::ArchivedRetention,
+        )
+        .unwrap();
+    assert_eq!(stale_aba, 0);
+}
+
+#[tokio::test]
+async fn bulk_time_fix_multi_chunk_reuses_single_batch_and_undoes_all() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    let remote_times: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let rt_get = remote_times.clone();
+    let rt_put = remote_times.clone();
+
+    let mock_immich = Router::new()
+        .route(
+            "/api/assets/{id}",
+            axum::routing::get(move |axum::extract::Path(id): axum::extract::Path<String>| {
+                let rt = rt_get.clone();
+                async move {
+                    let dt = rt
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_else(|| "2026-01-01T00:00:00Z".into());
+                    Json(json!({
+                        "id": id,
+                        "type": "IMAGE",
+                        "originalFileName": format!("IMG_20240512_021303_{id}.jpg"),
+                        "fileCreatedAt": dt,
+                        "exifInfo": { "dateTimeOriginal": dt },
+                        "isArchived": false,
+                        "isTrashed": false
+                    }))
+                }
+            })
+            .put(
+                move |axum::extract::Path(id): axum::extract::Path<String>,
+                      Json(body): Json<serde_json::Value>| {
+                    let rt = rt_put.clone();
+                    async move {
+                        if let Some(dt) = body.get("dateTimeOriginal").and_then(|v| v.as_str()) {
+                            rt.lock().unwrap().insert(id, dt.to_string());
+                        }
+                        StatusCode::OK
+                    }
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_immich).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(format!("http://{addr}"), &tmp);
+    let now = chrono::Utc::now().timestamp();
+    let total = 250usize; // spans 3 chunks of 100 in start_time_fix_apply_filtered
+    let orig_ts = 1_767_225_600i64; // 2026-01-01T00:00:00Z
+
+    for i in 0..total {
+        let id = format!("bulk-{i:04}");
+        engine
+            .store
+            .upsert_asset(&AssetRecord {
+                immich_asset_id: id.clone(),
+                raw_sha1: format!("sha-bulk-{i:04}"),
+                media_type: MediaType::Image,
+                mime_type: "image/jpeg".into(),
+                original_filename: format!("IMG_20240512_021303_{i:04}.jpg"),
+                file_size: 1024,
+                canonical_taken_at: orig_ts,
+                tz_offset_seconds: Some(28800),
+                exif_status: ExifStatus::Ok,
+                global_status: GlobalStatus::Active,
+                album_name: None,
+                live_photo_video_id: None,
+                updated_at: now,
+            })
+            .unwrap();
+    }
+
+    let (st, start_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/apply-filtered",
+        json!({ "category": "filename_mismatch", "min_delta_secs": 3600, "direction": "earlier" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let expected_batch_id = start_val["batch_id"].as_str().unwrap().to_string();
+
+    let mut final_tf = coordinator::models::TimeFixBulkJobStatus::default();
+    for _ in 0..200 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let (st, v) = send_json(&app, "GET", "/api/v1/admin/time-fix/job-status", json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        final_tf = serde_json::from_value(v).unwrap();
+        if !final_tf.running && final_tf.finished_at.is_some() {
+            break;
+        }
+    }
+    assert!(!final_tf.running);
+    assert_eq!(final_tf.updated_count, total);
+    assert_eq!(final_tf.failed_count, 0);
+
+    // All 250 items across 3 chunks MUST share a single batch_id in history
+    let (st, hist_val) = send_json(&app, "GET", "/api/v1/admin/time-fix/history", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let batches = hist_val["batches"].as_array().unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0]["batch_id"].as_str().unwrap(), expected_batch_id);
+    assert_eq!(batches[0]["item_count"].as_u64().unwrap() as usize, total);
+
+    // Bounded undo reverts all 250 items cleanly in one shot
+    let (st, undo_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/undo",
+        json!({ "batch_id": expected_batch_id }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(undo_val["reverted_count"].as_u64().unwrap() as usize, total);
+    assert_eq!(undo_val["failed_count"].as_u64().unwrap(), 0);
+}
