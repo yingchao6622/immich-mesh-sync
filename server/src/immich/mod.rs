@@ -54,6 +54,7 @@ pub struct ImmichClient {
     retention_album_id: RwLock<Option<String>>,
     album_cache: RwLock<std::collections::HashMap<String, String>>,
     server_info: RwLock<Option<ImmichServerInfo>>,
+    album_asset_filter_supported: std::sync::OnceLock<bool>,
 }
 
 impl ImmichClient {
@@ -81,6 +82,7 @@ impl ImmichClient {
             retention_album_id: RwLock::new(retention_album_id),
             album_cache: RwLock::new(std::collections::HashMap::new()),
             server_info: RwLock::new(None),
+            album_asset_filter_supported: std::sync::OnceLock::new(),
         })
     }
 
@@ -568,9 +570,11 @@ impl ImmichClient {
         let ret_id = self.cached_retention_album_id();
         let mut album_count = 0usize;
         for album in albums {
-            if album.album_name == self.retention_album_name
-                || ret_id.as_deref() == Some(album.id.as_str())
-            {
+            let is_retention = match ret_id.as_deref() {
+                Some(rid) => album.id == rid,
+                None => album.album_name == self.retention_album_name,
+            };
+            if is_retention {
                 continue;
             }
 
@@ -642,9 +646,11 @@ impl ImmichClient {
             .map_err(|e| AppError::Immich(format!("无法验证相册数量: {e}")))?;
         let ret_id = self.cached_retention_album_id();
         for album in albums {
-            if album.album_name == self.retention_album_name
-                || ret_id.as_deref() == Some(album.id.as_str())
-            {
+            let is_retention = match ret_id.as_deref() {
+                Some(rid) => album.id == rid,
+                None => album.album_name == self.retention_album_name,
+            };
+            if is_retention {
                 continue;
             }
             let asset_ids = self
@@ -670,6 +676,141 @@ impl ImmichClient {
                 if !list.iter().any(|x| x.id == album_ref.id) {
                     list.push(album_ref.clone());
                 }
+            }
+        }
+        Ok(map)
+    }
+
+    /// Targeted per-asset album membership lookup for small/single-group dedup executions.
+    /// Uses `GET /api/albums?assetId={id}` with bounded concurrency (4) after verifying once via
+    /// a nil-UUID sentinel probe that the server actually filters by `assetId` (automatically
+    /// falling back to [`Self::fetch_full_asset_albums_map`] for bulk runs or mocks/versions that
+    /// ignore the query parameter). Fails closed on any HTTP or parse error.
+    pub async fn fetch_albums_for_assets(
+        &self,
+        asset_ids: &[String],
+    ) -> AppResult<std::collections::HashMap<String, Vec<crate::models::DedupAlbumRef>>> {
+        use futures_util::stream::{self, StreamExt};
+
+        let mut seen = std::collections::HashSet::new();
+        let unique_ids: Vec<String> = asset_ids
+            .iter()
+            .filter(|id| !id.is_empty() && seen.insert((*id).clone()))
+            .cloned()
+            .collect();
+        if unique_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        if unique_ids.len() > 40 {
+            return self.fetch_full_asset_albums_map().await;
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AlbumShortItem {
+            id: String,
+            album_name: String,
+        }
+
+        let supported = if let Some(&cached) = self.album_asset_filter_supported.get() {
+            cached
+        } else {
+            let list_url = format!("{}/api/albums", self.base_url);
+            let all_resp = self
+                .http
+                .get(&list_url)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| AppError::Immich(format!("相册列表不可用，停止去重: {e}")))?;
+            let all_albums: Vec<AlbumShortItem> = all_resp
+                .json()
+                .await
+                .map_err(|e| AppError::Immich(format!("无法验证相册数量: {e}")))?;
+            if all_albums.is_empty() {
+                return Ok(std::collections::HashMap::new());
+            }
+
+            // Nil-UUID sentinel probe: real Immich filters by assetId and returns `[]`,
+            // whereas naive mocks or gateways ignoring `?assetId=` return non-empty albums.
+            let probe_url = format!("{list_url}?assetId=00000000-0000-0000-0000-000000000000");
+            let probe_resp = self.http.get(&probe_url).send().await;
+            let ok_filtered = match probe_resp {
+                Ok(r) if r.status().is_success() => r
+                    .json::<Vec<AlbumShortItem>>()
+                    .await
+                    .map(|v| v.is_empty())
+                    .unwrap_or(false),
+                _ => false,
+            };
+            let _ = self.album_asset_filter_supported.set(ok_filtered);
+            ok_filtered
+        };
+
+        if !supported {
+            return self.fetch_full_asset_albums_map().await;
+        }
+
+        let ret_id = self.cached_retention_album_id();
+        let ret_name = self.retention_album_name.clone();
+        let list_url = format!("{}/api/albums", self.base_url);
+
+        let pairs: Vec<AppResult<(String, Vec<crate::models::DedupAlbumRef>)>> =
+            stream::iter(unique_ids)
+                .map(|aid| {
+                    let http = self.http.clone();
+                    let url = list_url.clone();
+                    let ret_id = ret_id.clone();
+                    let ret_name = ret_name.clone();
+                    async move {
+                        let mut encoded = String::with_capacity(aid.len());
+                        for b in aid.bytes() {
+                            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                                encoded.push(b as char);
+                            } else {
+                                encoded.push_str(&format!("%{b:02X}"));
+                            }
+                        }
+                        let asset_url = format!("{url}?assetId={encoded}");
+                        let resp = http
+                            .get(&asset_url)
+                            .send()
+                            .await
+                            .and_then(|r| r.error_for_status())
+                            .map_err(|e| {
+                                AppError::Immich(format!("查询资产 {aid} 所属相册失败: {e}"))
+                            })?;
+                        let items: Vec<AlbumShortItem> = resp.json().await.map_err(|e| {
+                            AppError::Immich(format!("解析资产 {aid} 所属相册失败: {e}"))
+                        })?;
+                        let mut refs = Vec::new();
+                        for alb in items {
+                            let is_retention = match ret_id.as_deref() {
+                                Some(rid) => alb.id == rid,
+                                None => alb.album_name == ret_name,
+                            };
+                            if is_retention {
+                                continue;
+                            }
+                            if !refs.iter().any(|x: &crate::models::DedupAlbumRef| x.id == alb.id) {
+                                refs.push(crate::models::DedupAlbumRef {
+                                    id: alb.id,
+                                    name: alb.album_name,
+                                });
+                            }
+                        }
+                        Ok((aid, refs))
+                    }
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+
+        let mut map = std::collections::HashMap::with_capacity(pairs.len());
+        for res in pairs {
+            let (aid, refs) = res?;
+            if !refs.is_empty() {
+                map.insert(aid, refs);
             }
         }
         Ok(map)

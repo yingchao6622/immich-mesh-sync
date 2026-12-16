@@ -697,8 +697,42 @@ impl SyncEngine {
             return Err(AppError::Conflict("分组已变化，请重新扫描".into()));
         }
         self.store.set_dedup_ignored(id, ignored)?;
-        cache.take();
+        if ignored {
+            if let Some(existing) = cache.as_ref() {
+                let mut next = (**existing).clone();
+                next.groups.retain(|g| g.group_id != id);
+                *cache = Some(Arc::new(next));
+            }
+        } else {
+            cache.take();
+        }
         Ok(())
+    }
+
+    fn prune_dedup_cache_group(&self, scan_id: &str, group: &DedupGroup) {
+        let Ok(mut guard) = self.dedup_cache.write() else {
+            return;
+        };
+        let Some(existing) = guard.as_ref() else {
+            return;
+        };
+        if existing.id != scan_id {
+            return;
+        }
+        let touched_assets: HashSet<&str> = group
+            .items
+            .iter()
+            .map(|it| it.immich_asset_id.as_str())
+            .collect();
+        let mut next = (**existing).clone();
+        next.groups.retain(|g| {
+            g.group_id != group.group_id
+                && !g
+                    .items
+                    .iter()
+                    .any(|it| touched_assets.contains(it.immich_asset_id.as_str()))
+        });
+        *guard = Some(Arc::new(next));
     }
 
     pub fn control_dedup(&self, scan_id: &str, action: &str) -> AppResult<DedupJobStatus> {
@@ -853,15 +887,26 @@ impl SyncEngine {
 
         let engine = Arc::clone(self);
         let scan = cache.id.clone();
-        self.dedup_cache
-            .write()
-            .map_err(|_| AppError::Internal("cache lock".into()))?
-            .take();
+        if req.apply_all_filtered {
+            self.dedup_cache
+                .write()
+                .map_err(|_| AppError::Internal("cache lock".into()))?
+                .take();
+        }
         tokio::spawn(async move {
             let _lock = lock;
             let worker = engine.clone();
             let result =
                 tokio::spawn(async move { worker.run_dedup(&scan, selected_groups).await }).await;
+            let fatal = matches!(
+                &result,
+                Err(_) | Ok(Err(AppError::Internal(_))) | Ok(Err(AppError::Database(_)))
+            );
+            if fatal
+                && let Ok(mut c) = engine.dedup_cache.write()
+            {
+                c.take();
+            }
             if let Ok(mut st) = engine.dedup_job_status.write() {
                 match result {
                     Ok(Ok(())) => {}
@@ -885,8 +930,17 @@ impl SyncEngine {
 
     async fn run_dedup(&self, scan: &str, groups: Vec<DedupGroup>) -> AppResult<()> {
         let mut control = self.dedup_control.subscribe();
-        let mut albums = self.immich.fetch_full_asset_albums_map().await?;
-        for g in groups {
+        let collect_ids = |slice: &[DedupGroup]| -> Vec<String> {
+            slice
+                .iter()
+                .flat_map(|g| g.items.iter().map(|it| it.immich_asset_id.clone()))
+                .collect()
+        };
+        let mut albums = self
+            .immich
+            .fetch_albums_for_assets(&collect_ids(&groups))
+            .await?;
+        for (idx, g) in groups.iter().enumerate() {
             if *control.borrow() == Control::Pause {
                 let resumed = tokio::time::timeout(std::time::Duration::from_secs(300), async {
                     control.wait_for(|c| *c != Control::Pause).await.map(|c| *c)
@@ -901,12 +955,15 @@ impl SyncEngine {
                         ));
                     }
                 }
-                albums = self.immich.fetch_full_asset_albums_map().await?;
+                albums = self
+                    .immich
+                    .fetch_albums_for_assets(&collect_ids(&groups[idx..]))
+                    .await?;
             }
             if *control.borrow() == Control::Cancel {
                 break;
             }
-            let record_id = self.store.begin_dedup(scan, &g)?;
+            let record_id = self.store.begin_dedup(scan, g)?;
             let mut migration_error = false;
             let mut migrated = 0;
             let mut trashed = 0;
@@ -977,6 +1034,9 @@ impl SyncEngine {
             .await;
             self.store
                 .finish_dedup(record_id, result.is_ok(), trashed)?;
+            if result.is_ok() || migrated > 0 || trashed > 0 {
+                self.prune_dedup_cache_group(scan, g);
+            }
             let mut st = self
                 .dedup_job_status
                 .write()
@@ -1002,6 +1062,30 @@ impl SyncEngine {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    pub fn control_time_fix(
+        &self,
+        batch_id: &str,
+        action: &str,
+    ) -> AppResult<TimeFixBulkJobStatus> {
+        let mut status = self
+            .time_fix_bulk_status
+            .write()
+            .map_err(|_| AppError::Internal("time_fix_bulk_status lock".into()))?;
+        if !status.running || status.cancelled || status.batch_id.as_deref() != Some(batch_id) {
+            return Err(AppError::Conflict("批量时间修复任务已改变或结束".into()));
+        }
+        let command = match action {
+            "pause" => Control::Pause,
+            "resume" => Control::Run,
+            "cancel" => Control::Cancel,
+            _ => return Err(AppError::BadRequest("无效的时间修复控制操作".into())),
+        };
+        status.cancelled = command == Control::Cancel;
+        status.paused = command == Control::Pause;
+        self.time_fix_control.send_replace(command);
+        Ok(status.clone())
     }
 
     /// Bulk-apply suggested filename timestamps across ALL pages matching the current filter
@@ -1054,8 +1138,11 @@ impl SyncEngine {
 
         let total_items = apply_items.len();
         let batch_id = super::operation_id("tf");
+        self.time_fix_control.send_replace(Control::Run);
         let initial = TimeFixBulkJobStatus {
             running: true,
+            paused: false,
+            cancelled: false,
             batch_id: Some(batch_id.clone()),
             total_items,
             processed_items: 0,
@@ -1076,15 +1163,40 @@ impl SyncEngine {
 
         tokio::spawn(async move {
             engine.record_info(format!("启动跨页批量时间修复：共 {total_items} 项"));
+            let mut control = engine.time_fix_control.subscribe();
             let mut updated_total = 0usize;
             let mut companion_total = 0usize;
             let mut failed_total = 0usize;
             let mut processed_total = 0usize;
             let mut last_error: Option<String> = None;
+            let mut was_cancelled = false;
             let _lock = lock;
 
             // Process in chunks of 100 so progress updates smoothly and memory stays tiny
             for chunk in apply_items.chunks(100) {
+                if *control.borrow() == Control::Pause {
+                    let resumed =
+                        tokio::time::timeout(std::time::Duration::from_secs(300), async {
+                            control.wait_for(|c| *c != Control::Pause).await.map(|c| *c)
+                        })
+                        .await;
+                    match resumed {
+                        Ok(Ok(Control::Cancel)) => {
+                            was_cancelled = true;
+                            break;
+                        }
+                        Ok(Ok(_)) => {}
+                        _ => {
+                            was_cancelled = true;
+                            last_error = Some("暂停超时，已停止剩余批量时间修复".to_string());
+                            break;
+                        }
+                    }
+                }
+                if *control.borrow() == Control::Cancel {
+                    was_cancelled = true;
+                    break;
+                }
                 match engine
                     .apply_time_chunk(
                         TimeFixApplyRequest {
@@ -1121,10 +1233,16 @@ impl SyncEngine {
             let finished = Utc::now().timestamp();
             if let Ok(mut st) = engine.time_fix_bulk_status.write() {
                 st.running = false;
+                st.paused = false;
+                st.cancelled = was_cancelled;
+                if last_error.is_some() {
+                    st.last_error = last_error.clone();
+                }
                 st.finished_at = Some(finished);
             }
             engine.record_info(format!(
-                "跨页批量时间修复完成：成功 {updated_total} 项（含实况视频 {companion_total} 项），失败 {failed_total} 项"
+                "跨页批量时间修复{}：成功 {updated_total} 项（含实况视频 {companion_total} 项），失败 {failed_total} 项",
+                if was_cancelled { "已中止" } else { "完成" }
             ));
         });
 

@@ -80,6 +80,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/time-fix/job-status",
             get(handle_time_fix_job_status),
         )
+        .route(
+            "/api/v1/admin/time-fix/control",
+            post(handle_time_fix_control),
+        )
         .route("/api/v1/admin/time-fix/history", get(handle_time_fix_history))
         .route("/api/v1/admin/time-fix/undo", post(handle_time_fix_undo))
         .route("/api/v1/admin/dedup/ignored", get(handle_ignored_groups).post(handle_set_ignored))
@@ -309,7 +313,9 @@ async fn handle_admin_backup(State(state): State<AppState>) -> AppResult<Respons
     let store = state.engine.store.clone();
     let snapshot = tokio::task::spawn_blocking(move || -> AppResult<_> {
         std::fs::create_dir_all(&dir)?;
-        let snapshot = tempfile::Builder::new().prefix("backup-").tempfile_in(dir)?;
+        let snapshot = tempfile::Builder::new()
+            .prefix("mesh-backup-")
+            .tempfile_in(dir)?;
         store.backup_to_file(snapshot.path())?;
         Ok(snapshot)
     })
@@ -442,6 +448,21 @@ async fn handle_ignored_groups(
 }
 
 #[derive(Deserialize)]
+struct TimeFixControl {
+    batch_id: String,
+    action: String,
+}
+
+async fn handle_time_fix_control(
+    State(state): State<AppState>,
+    Json(body): Json<TimeFixControl>,
+) -> AppResult<Json<crate::models::TimeFixBulkJobStatus>> {
+    Ok(Json(
+        state.engine.control_time_fix(&body.batch_id, &body.action)?,
+    ))
+}
+
+#[derive(Deserialize)]
 struct DedupControl {
     scan_id: String,
     action: String,
@@ -546,6 +567,37 @@ async fn handle_check_hashes(
     Ok(Json(res))
 }
 
+async fn read_bounded_field_bytes(
+    field: &mut axum::extract::multipart::Field<'_>,
+    limit: usize,
+    label: &str,
+) -> AppResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("{label} chunk error: {e}")))?
+    {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            return Err(AppError::PayloadTooLarge(format!(
+                "{label} exceeds {limit} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+async fn read_bounded_field_text(
+    field: &mut axum::extract::multipart::Field<'_>,
+    limit: usize,
+    label: &str,
+) -> AppResult<String> {
+    let bytes = read_bounded_field_bytes(field, limit, label).await?;
+    String::from_utf8(bytes)
+        .map_err(|_| AppError::BadRequest(format!("{label} must be valid UTF-8")))
+}
+
 async fn handle_upload(
     State(state): State<AppState>,
     mut multipart: Multipart,
@@ -566,119 +618,154 @@ async fn handle_upload(
     let mut temp_file_guard: Option<tempfile::NamedTempFile> = None;
     let mut quicktime = false;
     let mut live_video_guard: Option<tempfile::NamedTempFile> = None;
+    let mut field_count = 0usize;
 
     while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| AppError::BadRequest(format!("multipart read error: {e}")))?
     {
-        let name = field.name().unwrap_or_default().to_string();
+        field_count += 1;
+        if field_count > 32 {
+            return Err(AppError::PayloadTooLarge(
+                "multipart upload exceeds 32 fields".into(),
+            ));
+        }
+
+        let raw_name = field.name().unwrap_or_default();
+        if raw_name.len() > 128 {
+            return Err(AppError::PayloadTooLarge(
+                "multipart field name exceeds 128 bytes".into(),
+            ));
+        }
+        let name = raw_name.to_string();
         match name.as_str() {
             "device_id" => {
-                device_id = field
-                    .text()
-                    .await
-                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+                device_id = read_bounded_field_text(&mut field, 1024, "device_id").await?;
             }
             "local_id" => {
-                local_id = field
-                    .text()
-                    .await
-                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+                local_id = read_bounded_field_text(&mut field, 4096, "local_id").await?;
             }
             "original_filename" => {
-                original_filename = field
-                    .text()
-                    .await
-                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+                original_filename =
+                    read_bounded_field_text(&mut field, 4096, "original_filename").await?;
             }
             "album_name" => {
-                let s = field
-                    .text()
-                    .await
-                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
-                let trimmed = s.trim().to_string();
+                let s = read_bounded_field_text(&mut field, 4096, "album_name").await?;
+                let trimmed = s.trim();
                 if !trimmed.is_empty() {
-                    album_name = Some(trimmed);
+                    album_name = Some(trimmed.to_string());
                 }
             }
             "media_type" => {
-                let s = field
-                    .text()
-                    .await
-                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+                let s = read_bounded_field_text(&mut field, 128, "media_type").await?;
                 media_type = MediaType::from_db(&s);
             }
             "taken_at" => {
-                let s = field
-                    .text()
-                    .await
-                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+                let s = read_bounded_field_text(&mut field, 128, "taken_at").await?;
                 taken_at = s.trim().parse().unwrap_or(0);
             }
             "modified_at" => {
-                let s = field
-                    .text()
-                    .await
-                    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+                let s = read_bounded_field_text(&mut field, 128, "modified_at").await?;
                 modified_at = s.trim().parse().unwrap_or(0);
             }
             "file" => {
+                if temp_file_guard.is_some() {
+                    return Err(AppError::BadRequest("duplicate 'file' part".into()));
+                }
                 if original_filename.is_empty()
-                    && let Some(fname) = field.file_name() {
-                        original_filename = fname.to_string();
+                    && let Some(fname) = field.file_name()
+                {
+                    if fname.len() > 4096 {
+                        return Err(AppError::PayloadTooLarge(
+                            "original_filename exceeds 4096 bytes".into(),
+                        ));
                     }
+                    original_filename = fname.to_string();
+                }
                 if mime_type.is_empty()
-                    && let Some(ct) = field.content_type() {
-                        mime_type = ct.to_string();
-                    }
+                    && let Some(ct) = field.content_type()
+                    && ct.len() <= 256
+                {
+                    mime_type = ct.to_string();
+                }
 
                 // Stream chunks directly to temp file while computing SHA-1 with O(1) memory
-                let named = tempfile::NamedTempFile::new_in(&temp_dir)?;
+                let named = tempfile::Builder::new()
+                    .prefix("mesh-upload-")
+                    .tempfile_in(&temp_dir)?;
                 let mut async_file = tokio::fs::File::from_std(named.reopen()?);
                 let mut hasher = Sha1::new();
-                let mut total: i64 = 0;
+                let mut total_u64 = 0u64;
 
                 while let Some(chunk) = field
                     .chunk()
                     .await
                     .map_err(|e| AppError::BadRequest(format!("file chunk error: {e}")))?
                 {
+                    if total_u64.saturating_add(chunk.len() as u64)
+                        > state.engine.config.max_upload_bytes
+                    {
+                        return Err(AppError::PayloadTooLarge(format!(
+                            "file exceeds {} bytes",
+                            state.engine.config.max_upload_bytes
+                        )));
+                    }
+                    total_u64 = total_u64.checked_add(chunk.len() as u64).ok_or_else(|| {
+                        AppError::PayloadTooLarge("file size exceeds u64 range".into())
+                    })?;
+                    if total_u64 > i64::MAX as u64 {
+                        return Err(AppError::PayloadTooLarge(
+                            "file size exceeds supported range".into(),
+                        ));
+                    }
                     hasher.update(&chunk);
                     async_file.write_all(&chunk).await?;
-                    total += chunk.len() as i64;
+                }
+                if total_u64 == 0 {
+                    return Err(AppError::BadRequest("empty 'file' part".into()));
                 }
                 async_file.flush().await?;
 
-                file_size = total;
+                file_size = total_u64 as i64;
                 raw_sha1 = hex::encode(hasher.finalize());
                 temp_file_guard = Some(named);
             }
             "live_photo_video" => {
+                if live_video_guard.is_some() {
+                    return Err(AppError::BadRequest(
+                        "duplicate 'live_photo_video' part".into(),
+                    ));
+                }
                 quicktime = field.content_type() == Some("video/quicktime");
-                let named = tempfile::NamedTempFile::new_in(&temp_dir)?;
+                let named = tempfile::Builder::new()
+                    .prefix("mesh-live-")
+                    .tempfile_in(&temp_dir)?;
                 let mut async_file = tokio::fs::File::from_std(named.reopen()?);
-                let mut lv_total: usize = 0;
+                let mut lv_total = 0u64;
                 while let Some(chunk) = field
                     .chunk()
                     .await
                     .map_err(|e| AppError::BadRequest(format!("live_photo_video chunk error: {e}")))?
                 {
-                    lv_total += chunk.len();
-                    if lv_total > 64 * 1024 * 1024 {
-                        return Err(AppError::BadRequest(
-                            "live_photo_video exceeds 64 MB limit".to_string(),
+                    let next_total = lv_total.saturating_add(chunk.len() as u64);
+                    if next_total > 64 * 1024 * 1024 {
+                        return Err(AppError::PayloadTooLarge(
+                            "live_photo_video exceeds 64 MiB limit".into(),
                         ));
                     }
                     async_file.write_all(&chunk).await?;
+                    lv_total = next_total;
                 }
-                async_file.flush().await?;
-                if lv_total == 0 || live_video_guard.is_some() {
+                if lv_total == 0 {
                     return Err(AppError::BadRequest("伴生视频为空或重复".into()));
                 }
+                async_file.flush().await?;
                 live_video_guard = Some(named);
             }
-            _ => {}
+            _ => {
+                read_bounded_field_bytes(&mut field, 4096, "unknown field").await?;
+            }
         }
     }
 
@@ -690,7 +777,7 @@ async fn handle_upload(
     let temp_file =
         temp_file_guard.ok_or_else(|| AppError::BadRequest("missing 'file' part".to_string()))?;
     if original_filename.is_empty() {
-        original_filename = format!("{}.bin", raw_sha1);
+        original_filename = format!("{raw_sha1}.bin");
     }
     if mime_type.is_empty() {
         mime_type = if media_type == MediaType::Video {

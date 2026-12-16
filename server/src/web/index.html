@@ -577,9 +577,15 @@
         </div>
 
         <div id="tfJobBanner" class="job-banner hidden">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;flex-wrap:wrap;">
             <strong id="tfJobText">批量时间修复进行中...</strong>
-            <span id="tfJobStats" class="mono muted">0 / 0</span>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span id="tfJobStats" class="mono muted">0 / 0</span>
+              <span id="tfJobActions" class="hidden" style="display:inline-flex;gap:6px;">
+                <button id="tfPause" class="btn sm" type="button">暂停</button>
+                <button id="tfCancel" class="btn sm" type="button">停止</button>
+              </span>
+            </div>
           </div>
           <div class="job-banner-bar"><div id="tfJobFill" class="job-banner-fill"></div></div>
         </div>
@@ -2055,14 +2061,38 @@
         const resp = await apiFetch("/api/v1/admin/time-fix/job-status");
         const st = await resp.json();
         const banner = $("tfJobBanner");
+        $("tfJobActions").classList.toggle("hidden", !st.running || st.cancelled);
+        $("tfPause").textContent = st.paused ? "继续" : "暂停";
+        const control = async (action) => {
+          try {
+            await apiFetch("/api/v1/admin/time-fix/control", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ batch_id: st.batch_id, action }),
+            });
+            await pollTfBulkJob();
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        };
+        $("tfPause").onclick = () => control(st.paused ? "resume" : "pause");
+        $("tfCancel").onclick = () => {
+          if (confirm("停止剩余分片的批量时间修复？已修改的项仍归在同一批次下可一键撤销。")) {
+            control("cancel");
+          }
+        };
         if (st.running || (st.total_items > 0 && st.finished_at)) {
           banner.classList.remove("hidden");
           const pct = st.total_items > 0 ? Math.min(100, Math.round((st.processed_items / st.total_items) * 100)) : 0;
           $("tfJobFill").style.width = `${pct}%`;
           $("tfJobStats").textContent = `${st.processed_items} / ${st.total_items}（成功 ${st.updated_count}，失败 ${st.failed_count}）`;
-          $("tfJobText").textContent = st.running
-            ? "批量时间修复后台执行中（安全限流，可随时按批次撤销）..."
-            : `✅ 批量时间修复完成：成功 ${st.updated_count} 项${st.companion_updated_count > 0 ? `（含实况 ${st.companion_updated_count} 项）` : ""}${st.failed_count > 0 ? `，失败 ${st.failed_count} 项` : ""}`;
+          $("tfJobText").textContent = st.cancelled
+            ? (st.running ? "正在停止剩余分片..." : `⏹️ 批量时间修复已停止：已完成 ${st.updated_count} 项（可在修复历史中一键撤销）`)
+            : st.paused
+              ? "⏸️ 已请求暂停，将在当前分片结束后等待..."
+              : st.running
+                ? "批量时间修复后台执行中（安全限流，可随时暂停/停止或按批次撤销）..."
+                : `✅ 批量时间修复完成：成功 ${st.updated_count} 项${st.companion_updated_count > 0 ? `（含实况 ${st.companion_updated_count} 项）` : ""}${st.failed_count > 0 ? `，失败 ${st.failed_count} 项` : ""}`;
         }
         if (st.running) {
           clearTimeout(tfBulkTimer);
@@ -2144,12 +2174,11 @@
       if (!confirm(ignored ? "所有管理员将跳过此分组，直到撤销忽略或成员变化。继续？" : "重新纳入去重扫描？")) return;
       try {
         const body = JSON.stringify({group_id, ignored, scan_id: ddSnapshot?.scan_id});
-        invalidateDedup();
         await apiFetch("/api/v1/admin/dedup/ignored", {
           method: "POST", headers: {"Content-Type": "application/json"}, body
         });
         $("ddHistoryList").replaceChildren();
-        await loadDedupScan();
+        await loadDedupScan(false, !ignored);
       } catch (err) { showToast(err.message, true); }
     }
 
@@ -2431,6 +2460,10 @@
         ddLoadedOnce = true;
         $("ddCntT0").textContent = data.summary.t0_groups.toLocaleString();
         ddTotalMatched = data.total_matched;
+        if (!resetPage && ddPageOffset > 0 && ddPageOffset >= ddTotalMatched) {
+          ddPageOffset = Math.max(0, Math.floor((ddTotalMatched - 1) / DD_PAGE_SIZE) * DD_PAGE_SIZE);
+          return loadDedupScan(false, false);
+        }
         ddItems = data.items || [];
         const s = data.summary;
         $("ddCntAll").textContent = s.total_groups.toLocaleString();
@@ -2486,7 +2519,7 @@
         } else if (ddJobTimer) {
           clearTimeout(ddJobTimer);
           ddJobTimer = null;
-          await Promise.all([loadDedupScan(false, true), loadLogs()]);
+          await Promise.all([loadDedupScan(false, false), loadLogs()]);
         }
       } catch (_) {}
     }
@@ -2593,13 +2626,13 @@
         migrate_albums: migrateAlbums,
       };
       try {
-        invalidateDedup();
         const resp = await apiFetch("/api/v1/admin/dedup/execute", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
         const st = await resp.json();
+        invalidateDedup();
         showToast(`🚀 安全去重已启动：${st.total_groups} 组，待移入回收站 ${st.total_trash_assets} 项`);
         ddJobTimer = setTimeout(pollDedupJob, 300);
       } catch (err) {
