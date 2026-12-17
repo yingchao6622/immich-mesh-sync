@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS hash_aliases (
 CREATE INDEX IF NOT EXISTS idx_hash_aliases_asset
     ON hash_aliases(immich_asset_id);
 
+CREATE INDEX IF NOT EXISTS idx_hash_aliases_asset_kind_sha1
+    ON hash_aliases(immich_asset_id, kind, sha1);
+
 CREATE TABLE IF NOT EXISTS device_assets (
     device_id       TEXT NOT NULL,
     local_id        TEXT NOT NULL,

@@ -52,6 +52,28 @@ struct DeletePlan {
     pairs: HashMap<String, String>,
 }
 
+pub(crate) struct TimeFixDerivedRow {
+    pub row: crate::store::TimeScanAssetRow,
+    pub raw_fn_match: Option<crate::exifnorm::FilenameTimeMatch>,
+}
+
+pub(crate) struct TimeFixSnapshot {
+    pub assets_gen: u64,
+    pub default_tz: i32,
+    pub built_at: i64,
+    pub rows: Vec<TimeFixDerivedRow>,
+    pub albums: Vec<String>,
+}
+
+impl TimeFixDerivedRow {
+    fn filename_tz(row: &crate::store::TimeScanAssetRow, default_tz: i32) -> i32 {
+        match (row.exif_status, row.tz_offset_explicit) {
+            (ExifStatus::Ok, Some(explicit)) if explicit != 0 => explicit,
+            _ => default_tz,
+        }
+    }
+}
+
 fn operation_id(prefix: &str) -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     format!(
@@ -81,6 +103,9 @@ pub struct SyncEngine {
     heic_transcode_sem: Arc<tokio::sync::Semaphore>,
     dedup_control: tokio::sync::watch::Sender<dedup::Control>,
     time_fix_control: tokio::sync::watch::Sender<dedup::Control>,
+    time_fix_cache: Arc<RwLock<Option<Arc<TimeFixSnapshot>>>>,
+    time_fix_build_lock: Arc<tokio::sync::Mutex<()>>,
+    time_fix_snapshot_builds: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) dedup_cache: Arc<RwLock<Option<Arc<dedup::DedupScanCache>>>>,
     pub(crate) dedup_job_status: Arc<RwLock<crate::models::DedupJobStatus>>,
     pub(crate) time_fix_bulk_status: Arc<RwLock<crate::models::TimeFixBulkJobStatus>>,
@@ -139,6 +164,9 @@ impl SyncEngine {
             heic_transcode_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             dedup_control: tokio::sync::watch::channel(dedup::Control::Run).0,
             time_fix_control: tokio::sync::watch::channel(dedup::Control::Run).0,
+            time_fix_cache: Arc::new(RwLock::new(None)),
+            time_fix_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            time_fix_snapshot_builds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             dedup_cache: Arc::new(RwLock::new(None)),
             dedup_job_status: Arc::new(RwLock::new(crate::models::DedupJobStatus::default())),
             time_fix_bulk_status: Arc::new(RwLock::new(
@@ -1814,32 +1842,122 @@ impl SyncEngine {
         Ok(guard.clone())
     }
 
-    /// Scans active assets in SQLite (milliseconds even at 100k+ scale) to detect filename/DB
-    /// timestamp mismatches, suspicious/future dates, missing EXIF, and 8h video timezone shifts.
+    /// Scans cached time-fix data with a maximum page size of 200.
     pub async fn scan_time_fix_candidates(
         &self,
         query: crate::models::TimeFixScanQuery,
     ) -> AppResult<crate::models::TimeFixScanResponse> {
-        self.scan_time_fix_candidates_inner(query, 200).await
+        self.scan_time_fix_candidates_inner(query, Some(200)).await
     }
 
+    /// Returns all matching assets from the requested offset for bulk operations.
     pub(crate) async fn scan_time_fix_candidates_unbounded(
         &self,
         query: crate::models::TimeFixScanQuery,
     ) -> AppResult<crate::models::TimeFixScanResponse> {
-        self.scan_time_fix_candidates_inner(query, 200_000).await
+        self.scan_time_fix_candidates_inner(query, None).await
+    }
+
+    fn cached_time_fix_snapshot(&self) -> Option<Arc<TimeFixSnapshot>> {
+        let cache = self
+            .time_fix_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .as_ref()
+            .filter(|snap| {
+                snap.assets_gen == self.store.assets_generation()
+                    && snap.default_tz == self.config.default_tz_offset_seconds
+                    && Utc::now().timestamp() - snap.built_at <= 900
+            })
+            .cloned()
+    }
+
+    #[doc(hidden)]
+    pub fn time_fix_snapshot_builds_for_test(&self) -> usize {
+        self.time_fix_snapshot_builds.load(Ordering::Acquire)
+    }
+
+    async fn get_or_build_time_fix_snapshot(&self) -> AppResult<Arc<TimeFixSnapshot>> {
+        if let Some(snapshot) = self.cached_time_fix_snapshot() {
+            return Ok(snapshot);
+        }
+
+        // Own the single-flight lock inside a spawned task so caller cancellation cannot
+        // release the lock while the 170k blocking build is still executing.
+        let build_guard = self.time_fix_build_lock.clone().lock_owned().await;
+        if let Some(snapshot) = self.cached_time_fix_snapshot() {
+            return Ok(snapshot);
+        }
+
+        let store = self.store.clone();
+        let time_fix_cache = self.time_fix_cache.clone();
+        let build_counter = self.time_fix_snapshot_builds.clone();
+        let default_tz = self.config.default_tz_offset_seconds;
+        tokio::spawn(async move {
+            let _guard = build_guard;
+            let gen_before = store.assets_generation();
+            let store_for_blocking = store.clone();
+            let snapshot =
+                tokio::task::spawn_blocking(move || -> AppResult<Arc<TimeFixSnapshot>> {
+                    let rows = store_for_blocking.list_active_assets_for_time_scan()?;
+                    let now = Utc::now().timestamp();
+                    let mut album_set = std::collections::BTreeSet::<String>::new();
+                    let mut derived_rows = Vec::with_capacity(rows.len());
+
+                    for row in rows {
+                        if let Some(album) = row.album_name.as_deref().map(str::trim)
+                            && !album.is_empty()
+                            && !album_set.contains(album)
+                        {
+                            album_set.insert(album.to_owned());
+                        }
+
+                        let fn_tz = TimeFixDerivedRow::filename_tz(&row, default_tz);
+                        let raw_fn_match = crate::exifnorm::parse_filename_timestamp_with_rule(
+                            &row.original_filename,
+                            fn_tz,
+                            now,
+                        );
+                        derived_rows.push(TimeFixDerivedRow { row, raw_fn_match });
+                    }
+
+                    Ok(Arc::new(TimeFixSnapshot {
+                        assets_gen: gen_before,
+                        default_tz,
+                        built_at: now,
+                        rows: derived_rows,
+                        albums: album_set.into_iter().collect(),
+                    }))
+                })
+                .await
+                .map_err(|e| AppError::Internal(format!("time-fix snapshot join error: {e}")))??;
+
+            build_counter.fetch_add(1, Ordering::AcqRel);
+
+            // A concurrent asset update invalidates this build for future requests.
+            {
+                let mut cache = time_fix_cache.write().unwrap_or_else(|e| e.into_inner());
+                if store.assets_generation() == gen_before {
+                    *cache = Some(Arc::clone(&snapshot));
+                }
+            }
+
+            Ok(snapshot)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("time-fix snapshot task join error: {e}")))?
     }
 
     async fn scan_time_fix_candidates_inner(
         &self,
         query: crate::models::TimeFixScanQuery,
-        max_limit: usize,
+        max_limit: Option<usize>,
     ) -> AppResult<crate::models::TimeFixScanResponse> {
-        let store = self.store.clone();
-        let default_tz = self.config.default_tz_offset_seconds;
+        let snapshot = self.get_or_build_time_fix_snapshot().await?;
         tokio::task::spawn_blocking(move || {
-            let rows = store.list_active_assets_for_time_scan()?;
             let now = Utc::now().timestamp();
+            let default_tz = snapshot.default_tz;
             let category = query
                 .category
                 .as_deref()
@@ -1872,43 +1990,31 @@ impl SyncEngine {
                 .as_deref()
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
-            let limit = query.limit.unwrap_or(50).clamp(1, max_limit);
+            // Bulk callers may still supply the legacy 200_000 query limit.
+            // An unbounded scan must ignore that limit entirely.
+            let limit = match max_limit {
+                Some(max) => query.limit.unwrap_or(50).clamp(1, max),
+                None => usize::MAX,
+            };
             let offset = query.offset.unwrap_or(0);
 
             let mut summary = crate::models::TimeFixScanSummary {
-                total_active: rows.len(),
+                total_active: snapshot.rows.len(),
                 default_tz_offset_seconds: default_tz,
                 ..Default::default()
             };
-            let mut album_set = std::collections::BTreeSet::<String>::new();
-            let mut rule_count_map = std::collections::BTreeMap::<String, usize>::new();
-            let mut matched = Vec::<crate::models::TimeFixCandidate>::new();
+            let mut rule_count_map = std::collections::BTreeMap::<&str, usize>::new();
+            let mut matched = Vec::<(usize, i64, i64)>::new();
 
-            for row in rows {
-                if let Some(ref alb) = row.album_name {
-                    let trimmed = alb.trim();
-                    if !trimmed.is_empty() {
-                        album_set.insert(trimmed.to_string());
-                    }
-                }
-
-                // Suspicious: before 1990-01-01 (631152000), or > now + 24h
+            // Share the classification logic between scanning and page materialization.
+            // Both passes use the same request timestamp and cached filename match.
+            let classify = |d: &TimeFixDerivedRow| {
+                let row = &d.row;
                 let is_suspicious = row.canonical_taken_at < 631_152_000
                     || row.canonical_taken_at > now + 86_400;
 
-                let fn_tz = match (row.exif_status, row.tz_offset_explicit) {
-                    (ExifStatus::Ok, Some(explicit)) if explicit != 0 => explicit,
-                    _ => default_tz,
-                };
-                let raw_fn_match = crate::exifnorm::parse_filename_timestamp_with_rule(
-                    &row.original_filename,
-                    fn_tz,
-                    now,
-                );
-                // Chat/app save-time filenames (e.g. WeChat mmexport / 微信图片 / QQ图片) record when
-                // the image was saved, not originally captured. If the asset already has a plausible
-                // earlier shooting timestamp, do NOT suggest overwriting it with the save date.
-                let fn_match = raw_fn_match.filter(|m| {
+                // Preserve plausible earlier capture dates for chat/app exports.
+                let fn_match = d.raw_fn_match.filter(|m| {
                     !(m.is_export_time && !is_suspicious && m.timestamp > row.canonical_taken_at)
                 });
                 let delta_seconds = fn_match.map(|m| m.timestamp - row.canonical_taken_at);
@@ -1916,12 +2022,6 @@ impl SyncEngine {
                     && delta_seconds
                         .map(|d| (d.abs() - i64::from(default_tz.abs())).abs() <= 300)
                         .unwrap_or(false);
-                // By default (`direction = earlier`), only flag when:
-                // 1) filename is earlier than DB time (`d <= -min_delta`, typical copy/import mtime loss),
-                // 2) DB time is suspicious (<1990 or future), or
-                // 3) delta is an exact ±default_tz timezone shift (e.g. ±8h).
-                // This avoids false-flagging edited/trimmed/re-exported videos (`VID_<export_date>.mp4`)
-                // whose embedded recording timestamp is legitimately earlier than the export filename.
                 let is_fn_mismatch = delta_seconds
                     .map(|d| {
                         if include_later {
@@ -1936,6 +2036,27 @@ impl SyncEngine {
                 let is_missing_exif = row.exif_status == ExifStatus::MissingExif;
                 let is_video_tz = row.exif_status == ExifStatus::VideoTzShifted
                     || (row.media_type == MediaType::Video && is_exact_tz_shift);
+
+                (
+                    fn_match,
+                    delta_seconds,
+                    is_fn_mismatch,
+                    is_suspicious,
+                    is_missing_exif,
+                    is_video_tz,
+                )
+            };
+
+            for (index, d) in snapshot.rows.iter().enumerate() {
+                let row = &d.row;
+                let (
+                    fn_match,
+                    delta_seconds,
+                    is_fn_mismatch,
+                    is_suspicious,
+                    is_missing_exif,
+                    is_video_tz,
+                ) = classify(d);
 
                 if is_fn_mismatch {
                     summary.filename_mismatch += 1;
@@ -1965,8 +2086,9 @@ impl SyncEngine {
                     continue;
                 }
 
+                // Rule counts are category-scoped, before the remaining filters.
                 if let Some(m) = fn_match {
-                    *rule_count_map.entry(m.rule.to_string()).or_insert(0) += 1;
+                    *rule_count_map.entry(m.rule).or_insert(0) += 1;
                 }
 
                 if let Some(rf) = rule_filter
@@ -1989,16 +2111,16 @@ impl SyncEngine {
                 {
                     continue;
                 }
-                if let Some(ref q) = search_q {
-                    let fn_low = row.original_filename.to_ascii_lowercase();
-                    let alb_low = row
+                if let Some(ref q) = search_q
+                    && !row.original_filename.to_ascii_lowercase().contains(q)
+                    && !row
                         .album_name
                         .as_deref()
                         .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if !fn_low.contains(q) && !alb_low.contains(q) {
-                        continue;
-                    }
+                        .to_ascii_lowercase()
+                        .contains(q)
+                {
+                    continue;
                 }
                 if let Some(df) = query.date_from
                     && row.canonical_taken_at < df
@@ -2011,51 +2133,24 @@ impl SyncEngine {
                     continue;
                 }
 
-                let mut reasons = Vec::new();
-                if is_fn_mismatch {
-                    reasons.push("filename_mismatch".to_string());
-                }
-                if is_suspicious {
-                    reasons.push("suspicious".to_string());
-                }
-                if is_missing_exif {
-                    reasons.push("missing_exif".to_string());
-                }
-                if is_video_tz {
-                    reasons.push("video_tz".to_string());
-                }
-
-                matched.push(crate::models::TimeFixCandidate {
-                    immich_asset_id: row.immich_asset_id,
-                    original_filename: row.original_filename,
-                    media_type: row.media_type,
-                    album_name: row.album_name,
-                    is_live_photo: row.live_photo_video_id.is_some(),
-                    live_photo_video_id: row.live_photo_video_id,
-                    exif_status: row.exif_status,
-                    current_taken_at: row.canonical_taken_at,
-                    current_tz_offset: row.tz_offset_seconds,
-                    target_tz_offset: fn_tz,
-                    suggested_taken_at: fn_match.map(|m| m.timestamp),
-                    suggested_rule: fn_match.map(|m| m.rule.to_string()),
-                    delta_seconds,
-                    reasons,
-                });
+                matched.push((
+                    index,
+                    delta_seconds.unwrap_or(0).abs(),
+                    row.canonical_taken_at,
+                ));
             }
 
-            // Sort filename_mismatch by largest discrepancy first for immediate visibility
+            // Stable sorting preserves the original row order for equal keys.
             if category == "filename_mismatch" {
-                matched.sort_by(|a, b| {
-                    let da = a.delta_seconds.unwrap_or(0).abs();
-                    let db = b.delta_seconds.unwrap_or(0).abs();
-                    db.cmp(&da)
-                        .then_with(|| b.current_taken_at.cmp(&a.current_taken_at))
-                });
+                matched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
             }
 
             let mut rule_counts: Vec<crate::models::TimeFixRuleCount> = rule_count_map
                 .into_iter()
-                .map(|(rule, count)| crate::models::TimeFixRuleCount { rule, count })
+                .map(|(rule, count)| crate::models::TimeFixRuleCount {
+                    rule: rule.to_owned(),
+                    count,
+                })
                 .collect();
             rule_counts.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.rule.cmp(&b.rule)));
 
@@ -2064,11 +2159,55 @@ impl SyncEngine {
                 .into_iter()
                 .skip(offset)
                 .take(limit)
+                .map(|(index, _, _)| {
+                    let d = &snapshot.rows[index];
+                    let row = &d.row;
+                    let (
+                        fn_match,
+                        delta_seconds,
+                        is_fn_mismatch,
+                        is_suspicious,
+                        is_missing_exif,
+                        is_video_tz,
+                    ) = classify(d);
+                    let fn_tz = TimeFixDerivedRow::filename_tz(row, default_tz);
+
+                    let mut reasons = Vec::new();
+                    if is_fn_mismatch {
+                        reasons.push("filename_mismatch".to_string());
+                    }
+                    if is_suspicious {
+                        reasons.push("suspicious".to_string());
+                    }
+                    if is_missing_exif {
+                        reasons.push("missing_exif".to_string());
+                    }
+                    if is_video_tz {
+                        reasons.push("video_tz".to_string());
+                    }
+
+                    crate::models::TimeFixCandidate {
+                        immich_asset_id: row.immich_asset_id.clone(),
+                        original_filename: row.original_filename.clone(),
+                        media_type: row.media_type,
+                        album_name: row.album_name.clone(),
+                        is_live_photo: row.live_photo_video_id.is_some(),
+                        live_photo_video_id: row.live_photo_video_id.clone(),
+                        exif_status: row.exif_status,
+                        current_taken_at: row.canonical_taken_at,
+                        current_tz_offset: row.tz_offset_seconds,
+                        target_tz_offset: fn_tz,
+                        suggested_taken_at: fn_match.map(|m| m.timestamp),
+                        suggested_rule: fn_match.map(|m| m.rule.to_string()),
+                        delta_seconds,
+                        reasons,
+                    }
+                })
                 .collect();
 
             Ok(crate::models::TimeFixScanResponse {
                 summary,
-                albums: album_set.into_iter().collect(),
+                albums: snapshot.albums.clone(),
                 rule_counts,
                 total_matched,
                 items: page,
