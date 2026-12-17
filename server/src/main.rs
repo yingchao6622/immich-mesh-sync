@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tracing::info;
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
 
-use coordinator::api::{build_router, AppState};
+use coordinator::api::{AppState, build_router};
 use coordinator::config::Config;
 use coordinator::immich::ImmichClient;
 use coordinator::logbuf::{LogBuffer, LogBufferLayer};
@@ -78,6 +78,16 @@ async fn async_main() {
 
     std::fs::create_dir_all(&cfg.data_dir).expect("failed to create DATA_DIR");
     std::fs::create_dir_all(cfg.temp_dir()).expect("failed to create temp dir");
+    let (swept_files, swept_bytes) = coordinator::config::sweep_abandoned_temp_files(
+        &cfg.temp_dir(),
+        Duration::from_secs(3600),
+    );
+    if swept_files > 0 {
+        info!(
+            "swept {} abandoned temp files ({} bytes)",
+            swept_files, swept_bytes
+        );
+    }
 
     let store = Arc::new(Store::open(&cfg.db_path()).expect("failed to open SQLite store"));
     let immich = Arc::new(
@@ -99,6 +109,7 @@ async fn async_main() {
         true,
     ));
     engine.spawn_auto_bootstrap_loop();
+    engine.spawn_retention_reconcile_loop();
 
     let app = build_router(AppState {
         engine: engine.clone(),

@@ -402,6 +402,7 @@ fn build_test_app(
         delete_circuit_breaker_ratio: 0.05,
         default_tz_offset_seconds: 28800,
         auto_bootstrap_interval_mins: 0,
+        max_upload_bytes: 32 * 1024 * 1024 * 1024,
     };
     let store = Arc::new(Store::open(&cfg.db_path()).unwrap());
     let immich = Arc::new(
@@ -3954,4 +3955,469 @@ async fn bulk_time_fix_multi_chunk_reuses_single_batch_and_undoes_all() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(undo_val["reverted_count"].as_u64().unwrap() as usize, total);
     assert_eq!(undo_val["failed_count"].as_u64().unwrap(), 0);
+}
+
+#[test]
+fn startup_temp_sweep_removes_only_stale_owned_regular_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let stale_owned = dir.join("mesh-upload-stale.tmp");
+    let fresh_owned = dir.join("mesh-live-fresh.tmp");
+    let unrelated = dir.join("important-user-file.txt");
+    let subdir = dir.join("mesh-upload-dir");
+    std::fs::write(&stale_owned, b"12345678").unwrap();
+    std::fs::write(&fresh_owned, b"fresh").unwrap();
+    std::fs::write(&unrelated, b"keep").unwrap();
+    std::fs::create_dir(&subdir).unwrap();
+    #[cfg(unix)]
+    {
+        let sym = dir.join("mesh-upload-symlink");
+        std::os::unix::fs::symlink(&unrelated, &sym).unwrap();
+    }
+
+    // Backdate stale_owned & unrelated by 2 hours using File::set_modified
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    std::fs::File::options()
+        .write(true)
+        .open(&stale_owned)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&unrelated)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+
+    let (count, bytes) = coordinator::config::sweep_abandoned_temp_files(
+        dir,
+        std::time::Duration::from_secs(3600),
+    );
+    assert_eq!(count, 1);
+    assert_eq!(bytes, 8);
+    assert!(!stale_owned.exists());
+    assert!(fresh_owned.exists());
+    assert!(unrelated.exists());
+    assert!(subdir.exists());
+}
+
+#[tokio::test]
+async fn upload_enforces_metadata_and_file_size_caps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, engine) = build_test_app("http://127.0.0.1:1".into(), &tmp);
+    let mut cfg = engine.config.clone();
+    cfg.max_upload_bytes = 32; // 32-byte primary file limit for test
+    let app = build_router(AppState {
+        engine: Arc::new(SyncEngine::new(
+            cfg,
+            engine.store.clone(),
+            engine.immich.clone(),
+        )),
+    });
+
+    let auth_hdr = format!("Bearer {}", engine.config.sync_token);
+    let post_mp = |body: String| {
+        let app = app.clone();
+        let auth = auth_hdr.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/upload")
+                .header(header::AUTHORIZATION, auth)
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=BOUND")
+                .body(Body::from(body))
+                .unwrap();
+            app.oneshot(req).await.unwrap().status()
+        }
+    };
+
+    // 1) Oversized device_id (>1 KiB) -> 413 Payload Too Large
+    let big_dev = "d".repeat(1500);
+    let st = post_mp(format!(
+        "--BOUND\r\nContent-Disposition: form-data; name=\"device_id\"\r\n\r\n{big_dev}\r\n--BOUND--\r\n"
+    ))
+    .await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 2) Oversized primary file (>32 bytes) -> 413 Payload Too Large
+    let big_file = "x".repeat(64);
+    let st = post_mp(format!(
+        "--BOUND\r\nContent-Disposition: form-data; name=\"device_id\"\r\n\r\nd1\r\n\
+         --BOUND\r\nContent-Disposition: form-data; name=\"local_id\"\r\n\r\nl1\r\n\
+         --BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n{big_file}\r\n--BOUND--\r\n"
+    ))
+    .await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 3) Empty primary file (0 bytes) -> 400 Bad Request
+    let st = post_mp(
+        "--BOUND\r\nContent-Disposition: form-data; name=\"device_id\"\r\n\r\nd1\r\n\
+         --BOUND\r\nContent-Disposition: form-data; name=\"local_id\"\r\n\r\nl1\r\n\
+         --BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n\r\n--BOUND--\r\n"
+            .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4) Duplicate primary file -> 400 Bad Request
+    let st = post_mp(
+        "--BOUND\r\nContent-Disposition: form-data; name=\"device_id\"\r\n\r\nd1\r\n\
+         --BOUND\r\nContent-Disposition: form-data; name=\"local_id\"\r\n\r\nl1\r\n\
+         --BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.jpg\"\r\n\r\nabc\r\n\
+         --BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.jpg\"\r\n\r\ndef\r\n--BOUND--\r\n"
+            .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn dedup_preserves_snapshot_across_ignore_and_single_group_execute_with_targeted_albums() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AlbumQuery {
+        asset_id: Option<String>,
+    }
+
+    let full_detail_fetches = Arc::new(AtomicUsize::new(0));
+    let targeted_fetches = Arc::new(AtomicUsize::new(0));
+    let migrated = Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let trashed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let fd_c = full_detail_fetches.clone();
+    let tf_c = targeted_fetches.clone();
+    let mig_c = migrated.clone();
+    let tr_c = trashed.clone();
+
+    let mock = Router::new()
+        .route(
+            "/api/albums",
+            get(move |axum::extract::Query(q): axum::extract::Query<AlbumQuery>| {
+                let tf = tf_c.clone();
+                async move {
+                    if let Some(aid) = q.asset_id {
+                        if aid == "00000000-0000-0000-0000-000000000000" {
+                            return Json(json!([]));
+                        }
+                        tf.fetch_add(1, Ordering::SeqCst);
+                        if aid == "g2-copy" {
+                            return Json(json!([{ "id": "alb-family", "albumName": "Family", "assetCount": 1 }]));
+                        }
+                        return Json(json!([]));
+                    }
+                    Json(json!([
+                        { "id": "alb-family", "albumName": "Family", "assetCount": 1 },
+                        { "id": "alb-other", "albumName": "Other", "assetCount": 1 }
+                    ]))
+                }
+            }),
+        )
+        .route(
+            "/api/albums/{id}",
+            get(move |axum::extract::Path(id): axum::extract::Path<String>| {
+                let fd = fd_c.clone();
+                async move {
+                    fd.fetch_add(1, Ordering::SeqCst);
+                    let assets = match id.as_str() {
+                        "alb-family" => json!([{ "id": "g2-copy" }]),
+                        "alb-other" => json!([{ "id": "unrelated-asset" }]),
+                        _ => json!([]),
+                    };
+                    Json(json!({ "id": id, "albumName": id, "assets": assets }))
+                }
+            }),
+        )
+        .route(
+            "/api/albums/{id}/assets",
+            put(
+                move |axum::extract::Path(id): axum::extract::Path<String>,
+                      Json(body): Json<serde_json::Value>| {
+                    let mig = mig_c.clone();
+                    async move {
+                        let ids: Vec<String> = body["ids"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.as_str().unwrap().to_string())
+                            .collect();
+                        mig.lock().unwrap().push((id, ids.clone()));
+                        let out: Vec<_> = ids
+                            .into_iter()
+                            .map(|aid| json!({ "id": aid, "success": true }))
+                            .collect();
+                        Json(json!(out))
+                    }
+                },
+            ),
+        )
+        .route("/api/duplicates", get(|| async { Json(json!([])) }))
+        .route(
+            "/api/assets/{id}",
+            get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+                Json(json!({
+                    "id": id,
+                    "type": "IMAGE",
+                    "originalFileName": format!("{id}.jpg"),
+                    "visibility": "timeline",
+                    "isArchived": false,
+                    "isTrashed": false
+                }))
+            }),
+        )
+        .route(
+            "/api/assets",
+            axum::routing::delete(move |Json(body): Json<serde_json::Value>| {
+                let tr = tr_c.clone();
+                async move {
+                    for v in body["ids"].as_array().unwrap() {
+                        tr.lock().unwrap().push(v.as_str().unwrap().to_string());
+                    }
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(url, &tmp);
+    let now = chrono::Utc::now().timestamp();
+
+    // Seed 3 distinct T2 duplicate pairs (same filename + close size, distinct raw_sha1)
+    for (idx, (a, b, fname)) in [
+        ("g1-keep", "g1-copy", "family_trip_20240101.jpg"),
+        ("g2-keep", "g2-copy", "family_trip_20240102.jpg"),
+        ("g3-keep", "g3-copy", "family_trip_20240103.jpg"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (sub, id) in [a, b].into_iter().enumerate() {
+            engine
+                .store
+                .upsert_asset(&AssetRecord {
+                    immich_asset_id: id.into(),
+                    raw_sha1: format!("{idx:020}{sub:020}"),
+                    media_type: MediaType::Image,
+                    mime_type: "image/jpeg".into(),
+                    original_filename: fname.into(),
+                    file_size: 200_000 + (idx as i64) * 10_000,
+                    canonical_taken_at: now - 10_000 + (sub as i64) * 10,
+                    tz_offset_seconds: Some(28800),
+                    exif_status: if sub == 0 {
+                        ExifStatus::Ok
+                    } else {
+                        ExifStatus::MissingExif
+                    },
+                    global_status: GlobalStatus::Active,
+                    album_name: None,
+                    live_photo_video_id: None,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+    }
+
+    // 1. Initial scan creates snapshot (1 full album map scan = 2 album detail calls)
+    let (st, scan1) = send_json(&app, "GET", "/api/v1/admin/dedup/scan", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let scan_id = scan1["scan_id"].as_str().unwrap().to_string();
+    let items1 = scan1["items"].as_array().unwrap();
+    assert_eq!(items1.len(), 3);
+    assert_eq!(full_detail_fetches.load(Ordering::SeqCst), 2);
+
+    let mut gid_by_keep = HashMap::new();
+    for g in items1 {
+        let gid = g["group_id"].as_str().unwrap().to_string();
+        let has_g1 = g["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["immich_asset_id"] == "g1-keep");
+        let has_g2 = g["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["immich_asset_id"] == "g2-keep");
+        let has_g3 = g["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["immich_asset_id"] == "g3-keep");
+        if has_g1 {
+            gid_by_keep.insert("g1", gid);
+        } else if has_g2 {
+            gid_by_keep.insert("g2", gid);
+        } else if has_g3 {
+            gid_by_keep.insert("g3", gid);
+        }
+    }
+
+    // 2. Ignore g1 -> snapshot MUST be preserved (same scan_id, 0 new full album detail fetches!)
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/dedup/ignored",
+        json!({ "scan_id": scan_id, "group_id": gid_by_keep["g1"], "ignored": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, scan2) = send_json(&app, "GET", "/api/v1/admin/dedup/scan", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(scan2["scan_id"].as_str().unwrap(), scan_id);
+    assert_eq!(scan2["items"].as_array().unwrap().len(), 2);
+    assert_eq!(full_detail_fetches.load(Ordering::SeqCst), 2);
+
+    // 3. Execute single-group T2 cleanup on g2 (picking g2-keep, migrating alb-family from g2-copy)
+    //    Must use targeted `?assetId=` lookups (0 new full `/api/albums/{id}` detail fetches!)
+    //    AND preserve `scan_id` so g3 remains immediately actionable!
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/dedup/execute",
+        json!({
+            "scan_id": scan_id,
+            "group_ids": [gid_by_keep["g2"]],
+            "apply_all_filtered": false,
+            "keep_asset_id": "g2-keep",
+            "migrate_albums": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for _ in 0..80 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (_, job) = send_json(&app, "GET", "/api/v1/admin/dedup/job-status", json!({})).await;
+        if !job["running"].as_bool().unwrap() && job["finished_at"].is_i64() {
+            assert_eq!(job["trashed_count"], 1);
+            assert_eq!(job["albums_migrated_count"], 1);
+            break;
+        }
+    }
+
+    // Targeted assetId lookups ran for g2-keep & g2-copy; ZERO full album detail refetches!
+    assert_eq!(targeted_fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(full_detail_fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *migrated.lock().unwrap(),
+        vec![("alb-family".to_string(), vec!["g2-keep".to_string()])]
+    );
+    assert_eq!(*trashed.lock().unwrap(), vec!["g2-copy".to_string()]);
+
+    // Remaining group g3 is STILL in the exact same snapshot without rescanning!
+    let (st, scan3) = send_json(&app, "GET", "/api/v1/admin/dedup/scan", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(scan3["scan_id"].as_str().unwrap(), scan_id);
+    let items3 = scan3["items"].as_array().unwrap();
+    assert_eq!(items3.len(), 1);
+    assert_eq!(items3[0]["group_id"].as_str().unwrap(), gid_by_keep["g3"]);
+    assert_eq!(full_detail_fetches.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn bulk_time_fix_supports_pause_resume_and_cancel() {
+    let mock_immich = Router::new().route(
+        "/api/assets/{id}",
+        axum::routing::get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+            Json(json!({
+                "id": id,
+                "type": "IMAGE",
+                "originalFileName": format!("IMG_20240512_021303_{id}.jpg"),
+                "fileCreatedAt": "2026-01-01T00:00:00Z",
+                "exifInfo": { "dateTimeOriginal": "2026-01-01T00:00:00Z" },
+                "isArchived": false,
+                "isTrashed": false
+            }))
+        })
+        .put(|| async {
+            tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+            StatusCode::OK
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock_immich).await.unwrap() });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(format!("http://{addr}"), &tmp);
+    let now = chrono::Utc::now().timestamp();
+    let total = 300usize; // 3 chunks of 100
+
+    for i in 0..total {
+        engine
+            .store
+            .upsert_asset(&AssetRecord {
+                immich_asset_id: format!("tfc-{i:04}"),
+                raw_sha1: format!("sha-tfc-{i:04}"),
+                media_type: MediaType::Image,
+                mime_type: "image/jpeg".into(),
+                original_filename: format!("IMG_20240512_021303_{i:04}.jpg"),
+                file_size: 512,
+                canonical_taken_at: 1_767_225_600,
+                tz_offset_seconds: Some(28800),
+                exif_status: ExifStatus::Ok,
+                global_status: GlobalStatus::Active,
+                album_name: None,
+                live_photo_video_id: None,
+                updated_at: now,
+            })
+            .unwrap();
+    }
+
+    let (st, start_val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/apply-filtered",
+        json!({ "category": "filename_mismatch", "min_delta_secs": 3600, "direction": "earlier" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let batch_id = start_val["batch_id"].as_str().unwrap().to_string();
+
+    // Wait briefly so the spawned task enters chunk 1 (~200ms runtime), then pause -> cancel
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let (st, paused_st) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/control",
+        json!({ "batch_id": batch_id, "action": "pause" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(paused_st["paused"], true);
+
+    let (st, cancel_st) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/control",
+        json!({ "batch_id": batch_id, "action": "cancel" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cancel_st["cancelled"], true);
+
+    let mut final_tf = coordinator::models::TimeFixBulkJobStatus::default();
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let (_, v) = send_json(&app, "GET", "/api/v1/admin/time-fix/job-status", json!({})).await;
+        final_tf = serde_json::from_value(v).unwrap();
+        if !final_tf.running && final_tf.finished_at.is_some() {
+            break;
+        }
+    }
+    assert!(!final_tf.running);
+    assert!(final_tf.cancelled);
+    // Must stop after chunk 1 (100 items), never running chunks 2 and 3!
+    assert_eq!(final_tf.processed_items, 100);
+    assert_eq!(final_tf.updated_count, 100);
 }

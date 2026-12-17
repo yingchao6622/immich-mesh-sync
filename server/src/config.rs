@@ -15,6 +15,7 @@ pub struct Config {
     pub delete_circuit_breaker_ratio: f64,
     pub default_tz_offset_seconds: i32,
     pub auto_bootstrap_interval_mins: u64,
+    pub max_upload_bytes: u64,
 }
 
 impl Config {
@@ -59,6 +60,19 @@ impl Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
+        let max_upload_bytes = match env::var("MAX_UPLOAD_BYTES") {
+            Ok(value) => value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "MAX_UPLOAD_BYTES must be a positive integer".to_string())?,
+            Err(env::VarError::NotPresent) => 32 * 1024 * 1024 * 1024,
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err("MAX_UPLOAD_BYTES must be valid Unicode".into());
+            }
+        };
+        if max_upload_bytes == 0 {
+            return Err("MAX_UPLOAD_BYTES must be greater than zero".into());
+        }
 
         let admin_token = env::var("ADMIN_TOKEN")
             .ok()
@@ -80,6 +94,7 @@ impl Config {
             delete_circuit_breaker_ratio,
             default_tz_offset_seconds,
             auto_bootstrap_interval_mins,
+            max_upload_bytes,
         })
     }
 
@@ -90,4 +105,53 @@ impl Config {
     pub fn temp_dir(&self) -> PathBuf {
         self.data_dir.join("tmp")
     }
+}
+
+pub fn sweep_abandoned_temp_files(
+    temp_dir: &std::path::Path,
+    max_age: std::time::Duration,
+) -> (usize, u64) {
+    const PREFIXES: [&str; 3] = ["mesh-upload-", "mesh-live-", "mesh-backup-"];
+
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(max_age) else {
+        return (0, 0);
+    };
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
+        return (0, 0);
+    };
+
+    let mut removed_count = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let filename = entry.file_name();
+        let Some(name) = filename.to_str() else {
+            continue;
+        };
+        if !PREFIXES.iter().any(|prefix| name.starts_with(*prefix)) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if modified >= cutoff {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed_count = removed_count.saturating_add(1);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(metadata.len());
+        }
+    }
+    (removed_count, reclaimed_bytes)
 }

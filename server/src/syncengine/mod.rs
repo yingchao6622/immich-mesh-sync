@@ -80,6 +80,7 @@ pub struct SyncEngine {
     log_mirrored_via_tracing: bool,
     heic_transcode_sem: Arc<tokio::sync::Semaphore>,
     dedup_control: tokio::sync::watch::Sender<dedup::Control>,
+    time_fix_control: tokio::sync::watch::Sender<dedup::Control>,
     pub(crate) dedup_cache: Arc<RwLock<Option<Arc<dedup::DedupScanCache>>>>,
     pub(crate) dedup_job_status: Arc<RwLock<crate::models::DedupJobStatus>>,
     pub(crate) time_fix_bulk_status: Arc<RwLock<crate::models::TimeFixBulkJobStatus>>,
@@ -137,6 +138,7 @@ impl SyncEngine {
             log_mirrored_via_tracing,
             heic_transcode_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             dedup_control: tokio::sync::watch::channel(dedup::Control::Run).0,
+            time_fix_control: tokio::sync::watch::channel(dedup::Control::Run).0,
             dedup_cache: Arc::new(RwLock::new(None)),
             dedup_job_status: Arc::new(RwLock::new(crate::models::DedupJobStatus::default())),
             time_fix_bulk_status: Arc::new(RwLock::new(
@@ -359,6 +361,10 @@ impl SyncEngine {
     /// transitions to SQLite so concurrent updates are never clobbered.
     pub async fn reconcile_retention_status(&self) -> AppResult<usize> {
         let transitions = self.probe_retention_page().await?;
+        if transitions.is_empty() {
+            return Ok(0);
+        }
+        let _guard = self.deletion_lock.lock().await;
         self.commit_retention_probe(transitions).await
     }
 
@@ -1273,6 +1279,37 @@ impl SyncEngine {
             "定时自动对账已关闭".to_string()
         });
         Ok(updated)
+    }
+
+    /// Spawns a low-priority background loop that reconciles up to 32 retention/trashed assets
+    /// every 5 minutes even when no mobile devices are actively submitting manifests.
+    /// Automatically yields whenever a maintenance job holds `maintenance_lock`.
+    pub fn spawn_retention_reconcile_loop(self: &Arc<Self>) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            // Consume immediate first tick so startup stays quiet
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                // Peek maintenance_lock and drop immediately: yields politely during active
+                // admin jobs without holding maintenance_lock (so Web UI clicks never hit 409).
+                if engine.maintenance_lock.try_lock().is_err() {
+                    continue;
+                }
+                match engine.reconcile_retention_status().await {
+                    Ok(restored) if restored > 0 => {
+                        engine.record_info(format!(
+                            "后台留存巡检：检测到 {restored} 项资产已在 Immich 恢复为正常状态"
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!("background retention reconcile tick failed: {e}");
+                    }
+                }
+            }
+        });
     }
 
     /// Spawns a background scheduler that periodically calls [`SyncEngine::bootstrap_from_immich`]

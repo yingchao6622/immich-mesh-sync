@@ -756,6 +756,10 @@ pub struct TimeFixBulkApplyRequest {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct TimeFixBulkJobStatus {
     pub running: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub cancelled: bool,
     pub batch_id: Option<String>,
     pub total_items: usize,
     pub processed_items: usize,
