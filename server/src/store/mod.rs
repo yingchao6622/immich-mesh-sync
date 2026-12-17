@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -24,7 +25,10 @@ pub struct PresentDeviceAssetRow {
 }
 
 pub struct Store {
-    conn: Mutex<Connection>,
+    writer: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    reader_rr: AtomicUsize,
+    assets_generation: AtomicU64,
 }
 
 impl Store {
@@ -32,26 +36,46 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        Self::ensure_migrations(&conn)?;
+        let writer = Connection::open(path)?;
+        writer.busy_timeout(std::time::Duration::from_secs(5))?;
+        writer.execute_batch(SCHEMA_SQL)?;
+        Self::ensure_migrations(&writer)?;
         // The coordinator owns this database. Never replay an interrupted remote delete.
-        conn.execute(
+        writer.execute(
             "UPDATE dedup_history SET state='needs_review' WHERE state='running'",
             [],
         )?;
+
+        // Open readers only after WAL initialization and migrations have committed.
+        let mut readers = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let reader = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            reader.busy_timeout(std::time::Duration::from_secs(5))?;
+            reader.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA query_only = ON;")?;
+            readers.push(Mutex::new(reader));
+        }
+
         Ok(Self {
-            conn: Mutex::new(conn),
+            writer: Mutex::new(writer),
+            readers,
+            reader_rr: AtomicUsize::new(0),
+            assets_generation: AtomicU64::new(1),
         })
     }
 
     pub fn open_in_memory() -> AppResult<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        Self::ensure_migrations(&conn)?;
+        let writer = Connection::open_in_memory()?;
+        writer.execute_batch(SCHEMA_SQL)?;
+        Self::ensure_migrations(&writer)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            writer: Mutex::new(writer),
+            readers: Vec::new(),
+            reader_rr: AtomicUsize::new(0),
+            assets_generation: AtomicU64::new(1),
         })
     }
 
@@ -72,6 +96,8 @@ impl Store {
         )?;
         conn.execute_batch(
             r#"
+            CREATE INDEX IF NOT EXISTS idx_hash_aliases_asset_kind_sha1
+                ON hash_aliases(immich_asset_id, kind, sha1);
             CREATE TABLE IF NOT EXISTS time_fix_history (
                 id                INTEGER PRIMARY KEY AUTOINCREMENT,
                 batch_id          TEXT NOT NULL,
@@ -94,14 +120,39 @@ impl Store {
         Ok(())
     }
 
-    fn lock(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
-        self.conn
+    fn lock_write(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
+        self.writer
             .lock()
-            .map_err(|_| AppError::Internal("sqlite mutex poisoned".to_string()))
+            .map_err(|_| AppError::Internal("sqlite writer mutex poisoned".to_string()))
+    }
+
+    fn lock_read(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
+        if self.readers.is_empty() {
+            return self.lock_write();
+        }
+        let count = self.readers.len();
+        let start = self.reader_rr.fetch_add(1, Ordering::Relaxed) % count;
+        for offset in 0..count {
+            let index = (start + offset) % count;
+            if let Ok(guard) = self.readers[index].try_lock() {
+                return Ok(guard);
+            }
+        }
+        self.readers[start]
+            .lock()
+            .map_err(|_| AppError::Internal("sqlite reader mutex poisoned".to_string()))
+    }
+
+    pub fn assets_generation(&self) -> u64 {
+        self.assets_generation.load(Ordering::Acquire)
+    }
+
+    fn bump_assets_generation(&self) {
+        self.assets_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn count_assets(&self) -> AppResult<i64> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))?;
         Ok(count)
     }
@@ -112,7 +163,7 @@ impl Store {
         platform: Platform,
         device_name: &str,
     ) -> AppResult<DeviceRecord> {
-        let conn = self.lock()?;
+        let conn = self.lock_write()?;
         let now = Utc::now().timestamp();
         conn.execute(
             r#"
@@ -129,7 +180,7 @@ impl Store {
     }
 
     pub fn get_device(&self, device_id: &str) -> AppResult<Option<DeviceRecord>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         Self::get_device_locked(&conn, device_id)
     }
 
@@ -158,7 +209,7 @@ impl Store {
     }
 
     pub fn touch_device_sync(&self, device_id: &str) -> AppResult<()> {
-        let conn = self.lock()?;
+        let conn = self.lock_write()?;
         let now = Utc::now().timestamp();
         conn.execute(
             "UPDATE devices SET last_sync_at = ?1 WHERE device_id = ?2",
@@ -170,7 +221,7 @@ impl Store {
     /// Removes a device record and all its per-device local mappings without touching `assets`
     /// or Immich. Returns `(removed_device_rows, removed_device_asset_rows)`.
     pub fn delete_device(&self, device_id: &str) -> AppResult<(usize, usize)> {
-        let mut conn = self.lock()?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction()?;
         let removed_links = tx.execute(
             "DELETE FROM device_assets WHERE device_id = ?1",
@@ -185,7 +236,7 @@ impl Store {
     }
 
     pub fn get_meta(&self, key: &str) -> AppResult<Option<String>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let val = conn
             .query_row(
                 "SELECT value FROM coordinator_meta WHERE key = ?1",
@@ -197,7 +248,7 @@ impl Store {
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> AppResult<()> {
-        let conn = self.lock()?;
+        let conn = self.lock_write()?;
         conn.execute(
             r#"
             INSERT INTO coordinator_meta (key, value) VALUES (?1, ?2)
@@ -238,7 +289,7 @@ impl Store {
     ) -> AppResult<Vec<String>> {
         let incoming: std::collections::HashSet<_> =
             records.iter().map(|r| r.immich_asset_id.as_str()).collect();
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             "SELECT immich_asset_id FROM assets WHERE updated_at < ?1
              AND global_status IN ('ACTIVE','ARCHIVED_RETENTION')",
@@ -271,7 +322,7 @@ impl Store {
         if assets.is_empty() {
             return Ok((0, 0));
         }
-        let mut conn = self.lock()?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction()?;
         {
             let album_update_expr = if overwrite_album {
@@ -366,11 +417,12 @@ impl Store {
         };
 
         tx.commit()?;
+        self.bump_assets_generation();
         Ok((assets.len(), pruned))
     }
 
     pub fn get_asset(&self, immich_asset_id: &str) -> AppResult<Option<AssetRecord>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let row = conn
             .query_row(
                 r#"
@@ -406,7 +458,7 @@ impl Store {
     }
 
     pub fn lookup_asset_by_sha1(&self, sha1: &str) -> AppResult<Option<(String, GlobalStatus)>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let norm = sha1.trim().to_lowercase();
         let row = conn
             .query_row(
@@ -435,7 +487,7 @@ impl Store {
         &self,
         payload_sha1: &str,
     ) -> AppResult<Option<(String, GlobalStatus)>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let clean = payload_sha1.trim().to_lowercase();
         if clean.is_empty() {
             return Ok(None);
@@ -473,7 +525,7 @@ impl Store {
         kind: HashAliasKind,
         now: i64,
     ) -> AppResult<()> {
-        let conn = self.lock()?;
+        let conn = self.lock_write()?;
         let norm = sha1.trim().to_lowercase();
         if norm.is_empty() {
             return Ok(());
@@ -526,7 +578,7 @@ impl Store {
     /// Marks an asset whose filename/MIME looked like JPEG/PNG but whose bytes could not yield
     /// a payload hash (e.g. a HEIC disguised with `.jpg`) so incremental index runs skip it.
     pub fn mark_payload_skipped(&self, immich_asset_id: &str, now: i64) -> AppResult<()> {
-        let conn = self.lock()?;
+        let conn = self.lock_write()?;
         let key = format!("payload_skip:{immich_asset_id}");
         conn.execute(
             r#"
@@ -539,7 +591,7 @@ impl Store {
     }
 
     pub fn upsert_device_asset(&self, rec: &DeviceAssetRecord) -> AppResult<()> {
-        let conn = self.lock()?;
+        let conn = self.lock_write()?;
         conn.execute(
             r#"
             INSERT INTO device_assets (
@@ -575,7 +627,7 @@ impl Store {
         &self,
         device_id: &str,
     ) -> AppResult<Vec<PresentDeviceAssetRow>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT da.local_id, da.immich_asset_id, da.file_size, da.modified_at,
@@ -607,7 +659,7 @@ impl Store {
         device_id: &str,
         local_ids: &[String],
     ) -> AppResult<Vec<(String, String)>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut out = Vec::with_capacity(local_ids.len());
         let mut stmt = conn.prepare(
             r#"
@@ -634,7 +686,7 @@ impl Store {
         device_id: &str,
         pairs: &[(String, String)],
     ) -> AppResult<usize> {
-        let mut conn = self.lock()?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction()?;
         let now = Utc::now().timestamp();
         for (local_id, immich_asset_id) in pairs {
@@ -659,6 +711,9 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        if !pairs.is_empty() {
+            self.bump_assets_generation();
+        }
         Ok(pairs.len())
     }
 
@@ -667,7 +722,7 @@ impl Store {
         device_id: &str,
         local_ids: &[String],
     ) -> AppResult<usize> {
-        let mut conn = self.lock()?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction()?;
         let now = Utc::now().timestamp();
         let mut changed = 0usize;
@@ -686,14 +741,14 @@ impl Store {
     }
 
     pub fn ignored_dedup_groups(&self) -> AppResult<std::collections::HashSet<String>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare("SELECT group_id FROM ignored_dedup_groups")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn set_dedup_ignored(&self, id: &str, ignored: bool) -> AppResult<()> {
-        let conn = self.lock()?;
+        let conn = self.lock_write()?;
         if ignored {
             conn.execute(
                 "INSERT OR IGNORE INTO ignored_dedup_groups VALUES (?1, ?2)",
@@ -708,7 +763,7 @@ impl Store {
     pub fn begin_dedup(&self, scan: &str, group: &crate::models::DedupGroup) -> AppResult<i64> {
         let targets = serde_json::to_string(&group.trash_asset_ids)
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        let conn = self.lock()?;
+        let conn = self.lock_write()?;
         conn.execute(
             "INSERT INTO dedup_history(scan_id, group_id, keep_id, targets, state, created_at)
              VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
@@ -729,7 +784,7 @@ impl Store {
         } else {
             "needs_review"
         };
-        if self.lock()?.execute(
+        if self.lock_write()?.execute(
             "UPDATE dedup_history SET state=?2, trashed_count=?3 WHERE id=?1 AND state='running'",
             params![id, state, count as i64],
         )? != 1
@@ -740,7 +795,7 @@ impl Store {
     }
 
     pub fn dedup_history(&self, before: i64) -> AppResult<Vec<serde_json::Value>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             "SELECT id,scan_id,group_id,keep_id,targets,state,trashed_count,created_at
              FROM dedup_history WHERE id < ?1 ORDER BY id DESC LIMIT 50",
@@ -762,7 +817,7 @@ impl Store {
         &self,
         after: &str,
     ) -> AppResult<Vec<(String, GlobalStatus, i64)>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             "SELECT immich_asset_id, global_status, updated_at FROM assets WHERE global_status IN ('ARCHIVED_RETENTION','TRASHED')
              AND immich_asset_id > ?1 ORDER BY immich_asset_id LIMIT 32",
@@ -784,7 +839,7 @@ impl Store {
         if items.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.lock()?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction()?;
         let now = Utc::now().timestamp();
         let mut updated = 0usize;
@@ -802,6 +857,9 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        if updated > 0 {
+            self.bump_assets_generation();
+        }
         Ok(updated)
     }
 
@@ -813,7 +871,7 @@ impl Store {
         if asset_ids.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.lock()?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction()?;
         let now = Utc::now().timestamp();
         let mut updated = 0usize;
@@ -824,11 +882,14 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        if updated > 0 {
+            self.bump_assets_generation();
+        }
         Ok(updated)
     }
 
     pub fn compute_missing_pull_summary(&self, device_id: &str) -> AppResult<(i64, i64)> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let (count, total_bytes): (i64, i64) = conn.query_row(
             r#"
             SELECT COUNT(*), COALESCE(SUM(a.file_size), 0)
@@ -854,7 +915,7 @@ impl Store {
     }
 
     pub fn compute_missing_pull_albums(&self, device_id: &str) -> AppResult<Vec<PullAlbumSummary>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             r#"
             WITH missing AS (
@@ -915,7 +976,7 @@ impl Store {
             return Ok((Vec::new(), false));
         }
 
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let fetch_limit = (limit as i64) + 1;
         let row_mapper = |r: &rusqlite::Row<'_>| {
             let media_type: String = r.get(2)?;
@@ -1027,7 +1088,7 @@ impl Store {
         cursor_taken_at: Option<i64>,
         cursor_asset_id: Option<&str>,
     ) -> AppResult<(usize, i64, String)> {
-        let mut conn = self.lock()?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction()?;
         let now = Utc::now().timestamp();
 
@@ -1116,7 +1177,7 @@ impl Store {
         &self,
         device_id: &str,
     ) -> AppResult<Vec<crate::models::DeviceTimestampItem>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT da.local_id, da.immich_asset_id, da.local_sha1, da.file_size,
@@ -1150,7 +1211,7 @@ impl Store {
     }
 
     pub fn list_unindexed_payload_image_ids(&self) -> AppResult<Vec<(String, String)>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT a.immich_asset_id, a.original_filename
@@ -1178,23 +1239,24 @@ impl Store {
     }
 
     pub fn get_admin_asset_stats(&self) -> AppResult<crate::models::AdminAssetStats> {
-        let conn = self.lock()?;
-        let active_count: i64 = conn.query_row(
+        let conn = self.lock_read()?;
+        let tx = conn.unchecked_transaction()?;
+        let active_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM assets WHERE global_status = 'ACTIVE'",
             [],
             |r| r.get(0),
         )?;
-        let archived_retention_count: i64 = conn.query_row(
+        let archived_retention_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM assets WHERE global_status = 'ARCHIVED_RETENTION'",
             [],
             |r| r.get(0),
         )?;
-        let deleted_permanent_count: i64 = conn.query_row(
+        let deleted_permanent_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM assets WHERE global_status = 'DELETED_PERMANENT'",
             [],
             |r| r.get(0),
         )?;
-        let indexable_image_count: i64 = conn.query_row(
+        let indexable_image_count: i64 = tx.query_row(
             r#"
             SELECT COUNT(*) FROM assets
             WHERE global_status = 'ACTIVE'
@@ -1209,7 +1271,7 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        let payload_indexed_count: i64 = conn.query_row(
+        let payload_indexed_count: i64 = tx.query_row(
             r#"
             SELECT COUNT(DISTINCT ha.immich_asset_id)
             FROM hash_aliases ha
@@ -1227,23 +1289,23 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        let live_photo_pair_count: i64 = conn.query_row(
+        let live_photo_pair_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM assets WHERE global_status = 'ACTIVE' AND live_photo_video_id IS NOT NULL",
             [],
             |r| r.get(0),
         )?;
-        let (trashed_count, active_bytes, missing_checksums) = conn.query_row(
+        let (trashed_count, active_bytes, missing_checksums) = tx.query_row(
             "SELECT COUNT(*) FILTER (WHERE global_status='TRASHED'),
                 COALESCE(SUM(MAX(file_size,0)) FILTER (WHERE global_status='ACTIVE'),0),
                 COUNT(*) FILTER (WHERE global_status='ACTIVE' AND raw_sha1='') FROM assets",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let untracked_companions = conn.query_row(
+        let untracked_companions = tx.query_row(
             "SELECT COUNT(*) FROM assets a WHERE a.global_status='ACTIVE' AND a.live_photo_video_id IS NOT NULL
              AND NOT EXISTS (SELECT 1 FROM assets v WHERE v.immich_asset_id=a.live_photo_video_id AND v.global_status='ACTIVE')",
             [], |r| r.get(0))?;
-        let skipped_images = conn.query_row(
+        let skipped_images = tx.query_row(
             "SELECT COUNT(DISTINCT h.immich_asset_id) FROM hash_aliases h JOIN assets a USING (immich_asset_id)
              WHERE h.kind='IMAGE_PAYLOAD_SKIP' AND a.global_status='ACTIVE'", [], |r| r.get(0))?;
         Ok(crate::models::AdminAssetStats {
@@ -1262,7 +1324,7 @@ impl Store {
     }
 
     pub fn list_admin_devices(&self) -> AppResult<Vec<crate::models::AdminDeviceSummary>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT d.device_id, d.platform, d.device_name,
@@ -1292,7 +1354,7 @@ impl Store {
     }
 
     pub fn ping(&self) -> AppResult<()> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
         Ok(())
     }
@@ -1302,13 +1364,14 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> AppResult<(i64, Vec<crate::models::RetentionAssetItem>)> {
-        let conn = self.lock()?;
-        let total: i64 = conn.query_row(
+        let conn = self.lock_read()?;
+        let tx = conn.unchecked_transaction()?;
+        let total: i64 = tx.query_row(
             "SELECT COUNT(*) FROM assets WHERE global_status = 'ARCHIVED_RETENTION'",
             [],
             |r| r.get(0),
         )?;
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             r#"
             SELECT immich_asset_id, original_filename, media_type, mime_type,
                    file_size, canonical_taken_at, album_name, updated_at,
@@ -1348,13 +1411,13 @@ impl Store {
         let dest_str = dest
             .to_str()
             .ok_or_else(|| AppError::Internal("invalid backup destination path".to_string()))?;
-        let conn = self.lock()?;
+        let conn = self.lock_write()?;
         conn.execute("VACUUM INTO ?1", params![dest_str])?;
         Ok(())
     }
 
     pub fn list_active_assets_for_time_scan(&self) -> AppResult<Vec<TimeScanAssetRow>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT immich_asset_id, original_filename, media_type, album_name,
@@ -1389,7 +1452,7 @@ impl Store {
     }
 
     pub fn get_asset_for_time_fix(&self, asset_id: &str) -> AppResult<Option<TimeScanAssetRow>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let row = conn
             .query_row(
                 r#"
@@ -1428,9 +1491,9 @@ impl Store {
         new_tz_explicit: Option<i32>,
         new_exif_status: ExifStatus,
     ) -> AppResult<()> {
-        let conn = self.lock()?;
+        let conn = self.lock_write()?;
         let now = Utc::now().timestamp();
-        conn.execute(
+        let changed = conn.execute(
             r#"
             UPDATE assets
             SET canonical_taken_at = ?2,
@@ -1449,6 +1512,9 @@ impl Store {
                 now
             ],
         )?;
+        if changed > 0 {
+            self.bump_assets_generation();
+        }
         Ok(())
     }
 
@@ -1467,7 +1533,7 @@ impl Store {
         new_exif_status: ExifStatus,
         rule_note: &str,
     ) -> AppResult<()> {
-        let mut conn = self.lock()?;
+        let mut conn = self.lock_write()?;
         let now = Utc::now().timestamp();
         let tx = conn.transaction()?;
         tx.execute(
@@ -1512,6 +1578,7 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        self.bump_assets_generation();
         Ok(())
     }
 
@@ -1524,7 +1591,7 @@ impl Store {
         old_tz_explicit: Option<i32>,
         old_exif_status: ExifStatus,
     ) -> AppResult<()> {
-        let mut conn = self.lock()?;
+        let mut conn = self.lock_write()?;
         let now = Utc::now().timestamp();
         let tx = conn.transaction()?;
         tx.execute(
@@ -1551,11 +1618,12 @@ impl Store {
             params![history_row_id, now],
         )?;
         tx.commit()?;
+        self.bump_assets_generation();
         Ok(())
     }
 
     pub fn can_undo(&self, row: &TimeFixHistoryRow) -> AppResult<bool> {
-        Ok(self.lock()?.query_row(
+        Ok(self.lock_read()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM assets a WHERE a.immich_asset_id=?1
              AND canonical_taken_at=?2 AND tz_offset_seconds=?3 AND global_status='ACTIVE'
              AND NOT EXISTS(SELECT 1 FROM time_fix_history h WHERE h.immich_asset_id=?1
@@ -1575,7 +1643,7 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> AppResult<Vec<crate::models::TimeFixBatchSummary>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT batch_id,
@@ -1606,7 +1674,7 @@ impl Store {
     }
 
     pub fn get_time_fix_batch_items(&self, batch_id: &str) -> AppResult<Vec<TimeFixHistoryRow>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT id, immich_asset_id, original_filename,
@@ -1640,14 +1708,14 @@ impl Store {
     /// List all active non-companion assets with file_size & payload_sha1 (from `hash_aliases`)
     /// for Safe Deduplication.
     pub fn list_active_assets_for_dedup(&self) -> AppResult<Vec<DedupAssetRow>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT a.immich_asset_id, a.original_filename, a.media_type, a.file_size,
                    (
                        SELECT h.sha1 FROM hash_aliases h
                        WHERE h.immich_asset_id = a.immich_asset_id
-                         AND h.sha1 LIKE 'payload:%'
+                         AND h.kind = 'IMAGE_PAYLOAD'
                        LIMIT 1
                    ) AS payload_key,
                    a.canonical_taken_at, a.tz_offset_seconds,
@@ -1693,6 +1761,21 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Test-only helper that acquires the serialized writer mutex and opens an uncommitted write
+    /// transaction while `f` executes, allowing integration tests to assert concurrent WAL reads.
+    #[doc(hidden)]
+    pub fn with_writer_tx_for_test<R>(&self, f: impl FnOnce() -> R) -> AppResult<R> {
+        let mut conn = self.lock_write()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO coordinator_meta (key, value) VALUES ('__wal_test__', '1')",
+            [],
+        )?;
+        let out = f();
+        tx.rollback()?;
+        Ok(out)
     }
 }
 

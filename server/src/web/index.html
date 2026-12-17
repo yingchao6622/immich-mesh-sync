@@ -757,11 +757,30 @@
     let retentionOffset = 0;
     const RETENTION_PAGE = 48;
     const selectedIds = new Set();
-    const retBlobUrls = [];
-    const tfBlobUrls = [];
-    const dedupBlobUrls = [];
     let lightboxBlobUrl = null;
     let currentLightboxItem = null;
+    let lightboxController = null;
+    let lightboxSeq = 0;
+
+    const THUMB_MAX_CONCURRENT = 6;
+    const thumbQueue = [];
+    let thumbActive = 0;
+
+    function createThumbScope() {
+      return {
+        controller: new AbortController(),
+        urls: new Set(),
+        disposed: false,
+        observer: null,
+        pending: new Map()
+      };
+    }
+
+    const thumbScopes = {
+      ret: createThumbScope(),
+      tf: createThumbScope(),
+      dedup: createThumbScope()
+    };
 
     const $ = (id) => document.getElementById(id);
 
@@ -791,7 +810,10 @@
 
     async function apiFetch(path, opts = {}) {
       const headers = Object.assign({ "Authorization": `Bearer ${authToken}` }, opts.headers || {});
-      const resp = await fetch(path, Object.assign({}, opts, { headers }));
+      const resp = await fetch(path, { ...opts, headers, signal: opts.signal });
+      if (opts.signal?.aborted) {
+        throw new DOMException("Request cancelled", "AbortError");
+      }
       if (resp.status === 401) {
         logout("管理令牌无效或已失效，请重新登录");
         throw new Error("未授权 (401)");
@@ -803,41 +825,173 @@
       return resp;
     }
 
+    function drainThumbQueue() {
+      while (thumbActive < THUMB_MAX_CONCURRENT && thumbQueue.length) {
+        const job = thumbQueue.shift();
+        if (job.signal.aborted) {
+          job.resolve(null);
+          continue;
+        }
+        thumbActive++;
+        Promise.resolve()
+          .then(() => job.signal.aborted ? null : job.run())
+          .then(job.resolve, job.reject)
+          .finally(() => {
+            thumbActive--;
+            drainThumbQueue();
+          });
+      }
+    }
+
+    function enqueueThumb(run, signal, priority = "normal") {
+      if (signal.aborted) return Promise.resolve(null);
+      return new Promise((resolve, reject) => {
+        const job = { run, signal, resolve, reject };
+        if (priority === "high") thumbQueue.unshift(job);
+        else thumbQueue.push(job);
+        drainThumbQueue();
+      });
+    }
+
+    function discardAbortedThumbs() {
+      for (let i = thumbQueue.length - 1; i >= 0; i--) {
+        if (thumbQueue[i].signal.aborted) {
+          const [job] = thumbQueue.splice(i, 1);
+          job.resolve(null);
+        }
+      }
+    }
+
+    async function fetchThumbBlob(assetId, size, signal) {
+      const resp = await apiFetch(`/api/v1/sync/thumbnail/${encodeURIComponent(assetId)}?size=${size}`, { signal });
+      return await resp.blob();
+    }
+
+    function disposeThumbScope(bucket) {
+      const scope = thumbScopes[bucket];
+      scope.disposed = true;
+      scope.controller.abort();
+      scope.observer?.disconnect();
+      scope.observer = null;
+      scope.pending.clear();
+      discardAbortedThumbs();
+      for (const url of scope.urls) URL.revokeObjectURL(url);
+      scope.urls.clear();
+      thumbScopes[bucket] = createThumbScope();
+    }
+
     function revokeRetBlobs() {
-      while (retBlobUrls.length) URL.revokeObjectURL(retBlobUrls.pop());
+      disposeThumbScope("ret");
     }
 
     function revokeTfBlobs() {
-      while (tfBlobUrls.length) URL.revokeObjectURL(tfBlobUrls.pop());
+      disposeThumbScope("tf");
     }
 
     function revokeDedupBlobs() {
-      while (dedupBlobUrls.length) URL.revokeObjectURL(dedupBlobUrls.pop());
+      disposeThumbScope("dedup");
     }
 
-    function revokeLightboxBlob() {
+    function revokeLightboxBlob(cancelRequest = true) {
+      if (cancelRequest) {
+        lightboxSeq++;
+        lightboxController?.abort();
+        lightboxController = null;
+        discardAbortedThumbs();
+      }
       if (lightboxBlobUrl) {
         URL.revokeObjectURL(lightboxBlobUrl);
         lightboxBlobUrl = null;
       }
     }
 
-    async function fetchThumbBlobUrl(assetId, size = "thumbnail", bucket = "ret") {
-      try {
-        const resp = await apiFetch(`/api/v1/sync/thumbnail/${encodeURIComponent(assetId)}?size=${size}`);
-        const blob = await resp.blob();
-        const url = URL.createObjectURL(blob);
-        if (bucket === "tf") tfBlobUrls.push(url);
-        else if (bucket === "dedup") dedupBlobUrls.push(url);
-        else if (bucket === "lightbox") {
-          revokeLightboxBlob();
-          lightboxBlobUrl = url;
-        } else {
-          retBlobUrls.push(url);
+    function scheduleScopedThumb(bucket, assetId, placeholderEl, altText, emptyLabel = "无") {
+      const scope = thumbScopes[bucket];
+      if (!scope || !placeholderEl || scope.disposed) return;
+      const signal = scope.controller.signal;
+
+      const load = async () => {
+        if (scope.disposed || signal.aborted || !placeholderEl.isConnected) return;
+        try {
+          const blob = await enqueueThumb(() => {
+            if (scope.disposed || signal.aborted || !placeholderEl.isConnected) return null;
+            return fetchThumbBlob(assetId, "thumbnail", signal);
+          }, signal, "normal");
+          if (scope.disposed || scope.controller.signal.aborted || !placeholderEl.isConnected) return;
+          if (!blob) {
+            placeholderEl.textContent = emptyLabel;
+            return;
+          }
+          const img = document.createElement("img");
+          img.alt = altText || "";
+          const url = URL.createObjectURL(blob);
+          scope.urls.add(url);
+          try {
+            img.src = url;
+            placeholderEl.replaceWith(img);
+          } catch (err) {
+            scope.urls.delete(url);
+            URL.revokeObjectURL(url);
+            throw err;
+          }
+        } catch (err) {
+          if (err?.name === "AbortError" || scope.disposed || signal.aborted) return;
+          if (placeholderEl.isConnected) placeholderEl.textContent = emptyLabel;
         }
-        return url;
-      } catch {
+      };
+
+      const observe = () => {
+        if (scope.disposed || signal.aborted || !placeholderEl.isConnected) return;
+        if (typeof IntersectionObserver !== "function") {
+          void load();
+          return;
+        }
+        if (!scope.observer) {
+          scope.observer = new IntersectionObserver((entries, observer) => {
+            if (scope.disposed || signal.aborted) {
+              observer.disconnect();
+              return;
+            }
+            for (const entry of entries) {
+              if (!entry.isIntersecting && entry.target.isConnected) continue;
+              observer.unobserve(entry.target);
+              const start = scope.pending.get(entry.target);
+              scope.pending.delete(entry.target);
+              if (start && entry.target.isConnected) void start();
+            }
+          }, { rootMargin: "400px 0px" });
+        }
+        scope.pending.set(placeholderEl, load);
+        scope.observer.observe(placeholderEl);
+      };
+
+      if (placeholderEl.isConnected) observe();
+      else if (typeof requestAnimationFrame === "function") requestAnimationFrame(observe);
+      else Promise.resolve().then(observe);
+    }
+
+    async function fetchLightboxBlobUrl(assetId) {
+      const seq = ++lightboxSeq;
+      lightboxController?.abort();
+      discardAbortedThumbs();
+      const controller = new AbortController();
+      lightboxController = controller;
+      const signal = controller.signal;
+      try {
+        const blob = await enqueueThumb(
+          () => fetchThumbBlob(assetId, "preview", signal), signal, "high"
+        );
+        if (!blob || signal.aborted || seq !== lightboxSeq) return null;
+        revokeLightboxBlob(false);
+        lightboxBlobUrl = URL.createObjectURL(blob);
+        return lightboxBlobUrl;
+      } catch (err) {
+        if (err?.name === "AbortError" || signal.aborted || seq !== lightboxSeq) return null;
         return null;
+      } finally {
+        if (seq === lightboxSeq && lightboxController === controller) {
+          lightboxController = null;
+        }
       }
     }
 
@@ -1120,19 +1274,13 @@
         });
         card.querySelector(".ret-thumb-box").addEventListener("click", () => openLightbox(item));
         $("retGrid").appendChild(card);
-
-        fetchThumbBlobUrl(item.immich_asset_id, "thumbnail", "ret").then((url) => {
-          const box = card.querySelector(".ret-thumb-box");
-          const ph = box.querySelector(".ret-thumb-placeholder");
-          if (url && ph) {
-            const img = document.createElement("img");
-            img.src = url;
-            img.alt = item.original_filename;
-            ph.replaceWith(img);
-          } else if (ph) {
-            ph.textContent = "无缩略图";
-          }
-        });
+        scheduleScopedThumb(
+          "ret",
+          item.immich_asset_id,
+          card.querySelector(".ret-thumb-placeholder"),
+          item.original_filename,
+          "无缩略图"
+        );
       }
     }
 
@@ -1155,10 +1303,20 @@
       $("lightboxTrashBtn").classList.toggle("hidden", mode === "timefix");
       $("lightboxImg").src = "";
       $("lightboxBackdrop").style.display = "flex";
-      const url = await fetchThumbBlobUrl(item.immich_asset_id, "preview", "lightbox");
-      if (url && currentLightboxItem && currentLightboxItem.immich_asset_id === item.immich_asset_id) {
+      const preview = fetchLightboxBlobUrl(item.immich_asset_id);
+      const seq = lightboxSeq;
+      const url = await preview;
+      if (url && seq === lightboxSeq && url === lightboxBlobUrl &&
+          currentLightboxItem?.immich_asset_id === item.immich_asset_id &&
+          $("lightboxBackdrop").style.display === "flex") {
         $("lightboxImg").src = url;
       }
+    }
+
+    function closeLightbox() {
+      $("lightboxImg").src = "";
+      $("lightboxBackdrop").style.display = "none";
+      revokeLightboxBlob(true);
     }
 
     function stepLightbox(delta) {
@@ -1182,7 +1340,7 @@
         });
         const res = await resp.json();
         showToast(`✅ 已恢复 ${res.restored_count} 项资产至活跃库`);
-        $("lightboxBackdrop").style.display = "none";
+        closeLightbox();
         await Promise.all([loadOverview(), loadRetention(true), loadLogs()]);
       } catch (err) {
         showToast(`恢复失败：${err.message}`, true);
@@ -1200,7 +1358,7 @@
         });
         const res = await resp.json();
         showToast(`🗑️ 已移入 Immich 回收站 ${res.trashed_count} 项资产`);
-        $("lightboxBackdrop").style.display = "none";
+        closeLightbox();
         await Promise.all([loadOverview(), loadRetention(true), loadLogs()]);
       } catch (err) {
         showToast(`移入回收站失败：${err.message}`, true);
@@ -1398,9 +1556,9 @@
     $("retLoadMoreBtn").addEventListener("click", () => loadRetention(false));
     $("lightboxPrevBtn").addEventListener("click", () => stepLightbox(-1));
     $("lightboxNextBtn").addEventListener("click", () => stepLightbox(1));
-    $("lightboxCloseBtn").addEventListener("click", () => { $("lightboxBackdrop").style.display = "none"; });
+    $("lightboxCloseBtn").addEventListener("click", closeLightbox);
     $("lightboxBackdrop").addEventListener("click", (e) => {
-      if (e.target === $("lightboxBackdrop")) $("lightboxBackdrop").style.display = "none";
+      if (e.target === $("lightboxBackdrop")) closeLightbox();
     });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
@@ -1409,7 +1567,7 @@
           return;
         }
         if ($("lightboxBackdrop").style.display === "flex") {
-          $("lightboxBackdrop").style.display = "none";
+          closeLightbox();
           return;
         }
       }
@@ -1703,17 +1861,7 @@
         box.appendChild(row);
 
         renderTfRowDelta(row, item);
-
-        fetchThumbBlobUrl(item.immich_asset_id, "thumbnail", "tf").then((url) => {
-          if (url && ph.isConnected) {
-            const img = document.createElement("img");
-            img.src = url;
-            img.alt = item.original_filename;
-            ph.replaceWith(img);
-          } else if (ph.isConnected) {
-            ph.textContent = "无";
-          }
-        });
+        scheduleScopedThumb("tf", item.immich_asset_id, ph, item.original_filename);
       }
       updateTfBatchBar();
     }
@@ -2223,6 +2371,7 @@
       grid.style.cssText = "display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;";
       dialog.append(close, " 预览缩放 ", zoom, grid);
       const urls = [];
+      const compareCtrl = new AbortController();
       for (const item of [keep, other]) {
         const pane = document.createElement("div");
         const title = document.createElement("p");
@@ -2233,19 +2382,23 @@
         frame.textContent = "加载中…";
         pane.append(title, frame);
         grid.append(pane);
-        apiFetch("/api/v1/sync/thumbnail/" + encodeURIComponent(item.immich_asset_id) + "?size=preview")
-          .then(resp => resp.blob()).then(blob => {
-            if (!dialog.open) return;
+        enqueueThumb(
+          () => fetchThumbBlob(item.immich_asset_id, "preview", compareCtrl.signal),
+          compareCtrl.signal,
+          "high"
+        )
+          .then(blob => {
+            if (!blob || !dialog.open || compareCtrl.signal.aborted) return;
             const img = document.createElement("img");
             img.src = URL.createObjectURL(blob);
             urls.push(img.src);
             img.alt = item.original_filename;
             img.style.width = zoom.value + "%";
             frame.replaceChildren(img);
-          }).catch(() => { frame.textContent = "预览不可用"; });
+          }).catch((err) => { if (err?.name !== "AbortError") frame.textContent = "预览不可用"; });
       }
       zoom.oninput = () => grid.querySelectorAll("img").forEach(img => img.style.width = zoom.value + "%");
-      dialog.onclose = () => { urls.forEach(url => URL.revokeObjectURL(url)); dialog.remove(); };
+      dialog.onclose = () => { compareCtrl.abort(); urls.forEach(url => URL.revokeObjectURL(url)); dialog.remove(); };
       document.body.append(dialog);
       dialog.showModal();
     }
@@ -2413,17 +2566,7 @@
           mEl.appendChild(thumb);
           mEl.appendChild(meta);
           membersGrid.appendChild(mEl);
-
-          fetchThumbBlobUrl(m.immich_asset_id, "thumbnail", "dedup").then((url) => {
-            if (url && ph.isConnected) {
-              const img = document.createElement("img");
-              img.src = url;
-              img.alt = m.original_filename;
-              ph.replaceWith(img);
-            } else if (ph.isConnected) {
-              ph.textContent = "无";
-            }
-          });
+          scheduleScopedThumb("dedup", m.immich_asset_id, ph, m.original_filename);
         }
 
         card.appendChild(membersGrid);

@@ -1109,7 +1109,7 @@ impl SyncEngine {
             q: req.q.clone(),
             date_from: req.date_from,
             date_to: req.date_to,
-            limit: Some(200_000),
+            limit: None,
             offset: Some(0),
         };
         let scan_res = self.scan_time_fix_candidates_unbounded(scan_query).await?;

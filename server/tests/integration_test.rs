@@ -4421,3 +4421,216 @@ async fn bulk_time_fix_supports_pause_resume_and_cancel() {
     assert_eq!(final_tf.processed_items, 100);
     assert_eq!(final_tf.updated_count, 100);
 }
+
+#[tokio::test]
+async fn time_fix_snapshot_caches_across_pages_and_invalidates_on_asset_mutation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let put_calls = Arc::new(AtomicUsize::new(0));
+    let g_c = get_calls.clone();
+    let p_c = put_calls.clone();
+
+    let mock_immich = Router::new().route(
+        "/api/assets/{id}",
+        axum::routing::get(move |axum::extract::Path(id): axum::extract::Path<String>| {
+            let g = g_c.clone();
+            async move {
+                g.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "id": id,
+                    "type": "IMAGE",
+                    "originalFileName": format!("IMG_20240512_021303_{id}.jpg"),
+                    "fileCreatedAt": "2026-01-01T00:00:00Z",
+                    "exifInfo": { "dateTimeOriginal": "2026-01-01T00:00:00Z" },
+                    "isArchived": false,
+                    "isTrashed": false
+                }))
+            }
+        })
+        .put(move || {
+            let p = p_c.clone();
+            async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock_immich).await.unwrap() });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(format!("http://{addr}"), &tmp);
+    let now = chrono::Utc::now().timestamp();
+
+    for i in 0..5 {
+        engine
+            .store
+            .upsert_asset(&AssetRecord {
+                immich_asset_id: format!("snap-{i}"),
+                raw_sha1: format!("sha-snap-{i}"),
+                media_type: MediaType::Image,
+                mime_type: "image/jpeg".into(),
+                original_filename: format!("IMG_20240512_021303_{i}.jpg"),
+                file_size: 1024,
+                canonical_taken_at: 1_767_225_600,
+                tz_offset_seconds: Some(28800),
+                exif_status: ExifStatus::Ok,
+                global_status: GlobalStatus::Active,
+                album_name: Some("AlbumA".into()),
+                live_photo_video_id: None,
+                updated_at: now,
+            })
+            .unwrap();
+    }
+
+    let gen1 = engine.store.assets_generation();
+    assert_eq!(engine.time_fix_snapshot_builds_for_test(), 0);
+
+    // First scan builds the cached snapshot; pagination & filtering reuse the exact same generation
+    let (st, p1) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/time-fix/scan?category=filename_mismatch&limit=2&offset=0",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p1["total_matched"], 5);
+    assert_eq!(p1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(engine.time_fix_snapshot_builds_for_test(), 1);
+
+    let (st, p2) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/time-fix/scan?category=filename_mismatch&limit=2&offset=2",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p2["total_matched"], 5);
+    assert_eq!(p2["items"].as_array().unwrap().len(), 2);
+    assert_eq!(engine.store.assets_generation(), gen1);
+    assert_eq!(engine.time_fix_snapshot_builds_for_test(), 1);
+
+    // Pure device registration must NOT bump assets_generation or invalidate the Time-Fix cache
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/devices/register",
+        json!({ "device_id": "dev-cache", "platform": "android", "device_name": "Pixel" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(engine.store.assets_generation(), gen1);
+    let (st, _) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/time-fix/scan?category=filename_mismatch&limit=2&offset=0",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(engine.time_fix_snapshot_builds_for_test(), 1);
+
+    // Mutating an asset via time-fix apply MUST bump assets_generation and immediately update scan
+    let fixed_id = p1["items"][0]["immich_asset_id"].as_str().unwrap().to_string();
+    let suggested = p1["items"][0]["suggested_taken_at"].as_i64().unwrap();
+    let (st, apply_res) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/time-fix/apply",
+        json!({ "items": [{ "immich_asset_id": fixed_id, "new_taken_at": suggested, "new_tz_offset": 28800 }] }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(apply_res["updated_count"], 1);
+    assert!(engine.store.assets_generation() > gen1);
+
+    let (st, p3) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/time-fix/scan?category=filename_mismatch&limit=10&offset=0",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p3["total_matched"], 4);
+    assert_eq!(engine.time_fix_snapshot_builds_for_test(), 2);
+
+    // Status transition (set_global_status_batch) must also invalidate Time-Fix cache immediately
+    let gen2 = engine.store.assets_generation();
+    engine
+        .store
+        .set_global_status_batch(&["snap-4".to_string()], GlobalStatus::ArchivedRetention)
+        .unwrap();
+    assert!(engine.store.assets_generation() > gen2);
+    let (st, p4) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/time-fix/scan?category=filename_mismatch&limit=10&offset=0",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p4["summary"]["total_active"], 4);
+    assert_eq!(engine.time_fix_snapshot_builds_for_test(), 3);
+}
+
+#[test]
+fn sqlite_reader_connections_serve_reads_concurrently_with_writer_transaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("wal_concurrent.db");
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    let now = chrono::Utc::now().timestamp();
+
+    store
+        .upsert_asset(&AssetRecord {
+            immich_asset_id: "wal-1".into(),
+            raw_sha1: "a".repeat(40),
+            media_type: MediaType::Image,
+            mime_type: "image/jpeg".into(),
+            original_filename: "wal.jpg".into(),
+            file_size: 2048,
+            canonical_taken_at: now - 100,
+            tz_offset_seconds: Some(28800),
+            exif_status: ExifStatus::Ok,
+            global_status: GlobalStatus::Active,
+            album_name: None,
+            live_photo_video_id: None,
+            updated_at: now,
+        })
+        .unwrap();
+    store
+        .upsert_hash_alias(&"b".repeat(40), "wal-1", coordinator::models::HashAliasKind::ImagePayload, now)
+        .unwrap();
+
+    let (tx_hold, rx_hold) = std::sync::mpsc::channel::<()>();
+    let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+    let writer_store = Arc::clone(&store);
+
+    let writer_handle = std::thread::spawn(move || {
+        writer_store
+            .with_writer_tx_for_test(|| {
+                tx_hold.send(()).unwrap();
+                rx_done
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .expect("reader checks must complete while writer mutex & transaction are held");
+            })
+            .unwrap();
+    });
+
+    rx_hold.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+
+    // All read paths MUST execute on the read-only WAL pool without waiting on writer mutex!
+    store.ping().unwrap();
+    assert_eq!(store.count_assets().unwrap(), 1);
+    let dedup_rows = store.list_active_assets_for_dedup().unwrap();
+    assert_eq!(dedup_rows.len(), 1);
+    assert_eq!(dedup_rows[0].payload_sha1.as_deref(), Some(&"b".repeat(40)[..]));
+
+    tx_done.send(()).unwrap();
+    writer_handle.join().unwrap();
+}
