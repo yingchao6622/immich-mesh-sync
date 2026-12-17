@@ -612,29 +612,29 @@
           <div id="ddSubAll" class="tf-stat-desc">点击扫描预览（仅移入回收站）</div>
         </div>
         <div class="tf-stat-card" data-tier="t0">
-          <div class="tf-stat-title">T0 原始 SHA-1 一致</div>
+          <div class="tf-stat-title">完全相同文件</div>
           <div id="ddCntT0" class="tf-stat-num">-</div>
-          <div class="tf-stat-desc">可批量复核，请先检查附属信息</div>
+          <div class="tf-stat-desc">文件字节完全一致，可一键清理</div>
         </div>
         <div class="tf-stat-card" data-tier="t1">
-          <div class="tf-stat-title">T1 图像载荷一致</div>
+          <div class="tf-stat-title">画面完全相同</div>
           <div id="ddCntT1" class="tf-stat-num" style="color:var(--green);">-</div>
-          <div class="tf-stat-desc">元数据可能不同，需逐组复核</div>
+          <div class="tf-stat-desc">画面数据一致，仅 EXIF/方向/色彩等元数据可能不同，可一键清理</div>
         </div>
         <div class="tf-stat-card" data-tier="t2">
-          <div class="tf-stat-title">T2 同名候选（含视频）</div>
+          <div class="tf-stat-title">同名相似文件（含视频）</div>
           <div id="ddCntT2" class="tf-stat-num" style="color:var(--amber);">-</div>
-          <div class="tf-stat-desc">完全同名 + 体积相近 / 重复组内同名</div>
+          <div class="tf-stat-desc">文件名相同且体积相近，或 Immich 重复组内同名，建议抽查后批量清理</div>
         </div>
         <div class="tf-stat-card" data-tier="t3">
-          <div class="tf-stat-title">T3 AI 相似候选</div>
+          <div class="tf-stat-title">AI 相似照片</div>
           <div id="ddCntT3" class="tf-stat-num" style="color:#38bdf8;">-</div>
-          <div class="tf-stat-desc">AI 重复 + 拍摄秒一致 + 分辨率一致</div>
+          <div class="tf-stat-desc">AI 识别重复 + 拍摄秒与分辨率一致，建议抽查后清理</div>
         </div>
         <div class="tf-stat-card" data-tier="info" style="cursor:default;opacity:0.9;">
-          <div class="tf-stat-title">已拦截疑似误判 AI 组</div>
+          <div class="tf-stat-title">已跳过误判（不清理）</div>
           <div id="ddCntSkipped" class="tf-stat-num" style="color:var(--muted);">-</div>
-          <div id="ddSubSkipped" class="tf-stat-desc">相似截图/不同日期地图已安全跳过</div>
+          <div id="ddSubSkipped" class="tf-stat-desc">相似截图/不同日期地图等已安全跳过</div>
         </div>
       </div>
 
@@ -643,7 +643,7 @@
           <div>
             <h2>安全去重工作台（匹配 <span id="ddMatchedTotal">0</span> 组）</h2>
             <p class="muted" style="margin:4px 0 0; font-size:12px;">
-              仅 T0 支持批量处理。T1–T3 逐组确认，实况照片禁止清理。仅迁移相册，收藏、描述等信息请另行核对。恢复期限以 Immich 设置为准。
+              仅移入 Immich 回收站（不会永久删除），删前自动迁移相册，实况照片自动跳过保护。点选上方分类后可本页多选或一键清理全部匹配组；收藏、描述请另行核对。
             </p>
           </div>
           <div class="actions-row">
@@ -662,7 +662,7 @@
 
         <div class="tf-batch-bar">
           <div class="tf-tool-group">
-            <button id="ddSelectAllBtn" class="btn sm">选中本页 T0</button>
+            <button id="ddSelectAllBtn" class="btn sm">选中本页全部</button>
             <button id="ddClearSelBtn" class="btn sm">取消选择</button>
             <span id="ddSelCount" class="pill">已选 0 组</span>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;">
@@ -675,7 +675,7 @@
             <button id="ddIgnored" class="btn sm">已忽略分组</button>
             <button id="ddHistory" class="btn sm">操作记录</button>
             <button id="ddExport" class="btn sm">导出当前页</button>
-            <button id="ddExecAllBtn" class="btn" disabled>按筛选处理全部 T0</button>
+            <button id="ddExecAllBtn" class="btn" disabled>先选上方分类再一键全清</button>
           </div>
         </div>
 
@@ -2306,15 +2306,41 @@
       updateDdBatchBar();
     }
 
+    const DD_TIER_LABELS = {
+      t0: "完全相同文件",
+      t1: "画面完全相同",
+      t2: "同名相似文件",
+      t3: "AI 相似照片",
+    };
+    const DD_BADGE_LABELS = {
+      T0: "完全相同",
+      T1: "画面相同",
+      T2: "同名相似",
+      T3: "AI 相似",
+    };
+    const DD_EXIF_LABELS = {
+      OK: "含相机信息",
+      MISSING_EXIF: "无 EXIF",
+      VIDEO_TZ_SHIFTED: "视频时区偏移",
+    };
+
     function updateDdBatchBar() {
       const cnt = ddSelected.size;
       $("ddSelCount").textContent = `已选 ${cnt} 组`;
       $("ddExecSelBtn").textContent = `移入回收站（${cnt} 组）`;
       const selected = ddItems.filter(g => ddSelected.has(g.group_id));
       $("ddExecSelBtn").disabled = !ddSnapshot || !cnt || selected.some(g => g.protected) ||
-        (cnt > 1 && selected.some(g => g.tier !== "T0" || g.customKeep));
-      $("ddExecAllBtn").disabled = !ddSnapshot || ddTier !== "t0" || !ddTotalMatched ||
-        ddItems.some(g => g.protected || g.customKeep);
+        (cnt > 1 && selected.some(g => g.customKeep));
+      const tierLabel = DD_TIER_LABELS[ddTier];
+      const execAllBtn = $("ddExecAllBtn");
+      if (!tierLabel) {
+        execAllBtn.textContent = "先选上方分类再一键全清";
+        execAllBtn.disabled = true;
+      } else {
+        const allProtectedOnSinglePage = ddItems.length > 0 && ddItems.length === ddTotalMatched && ddItems.every(g => g.protected);
+        execAllBtn.textContent = `一键清理全部「${tierLabel}」（${ddTotalMatched.toLocaleString()} 组）`;
+        execAllBtn.disabled = !ddSnapshot || !ddTotalMatched || allProtectedOnSinglePage || ddItems.some(g => g.customKeep);
+      }
     }
 
     async function ignoreGroup(group_id, ignored) {
@@ -2437,8 +2463,8 @@
           updateDdBatchBar();
         });
         const tierBadge = document.createElement("span");
-        tierBadge.className = "tf-tag " + (g.tier === "T1" ? "ok" : g.tier === "T2" ? "warn" : "info");
-        tierBadge.textContent = g.protected ? "实况保护" : g.tier;
+        tierBadge.className = "tf-tag " + (g.protected ? "warn" : (g.tier === "T0" || g.tier === "T1") ? "ok" : g.tier === "T2" ? "warn" : "info");
+        tierBadge.textContent = g.protected ? "实况保护" : (DD_BADGE_LABELS[g.tier] || g.tier);
         const reasonSpan = document.createElement("span");
         reasonSpan.style.cssText = "font-size:13px;font-weight:700;";
         reasonSpan.textContent = g.match_reason;
@@ -2540,7 +2566,7 @@
           tags.className = "tf-tags";
           const decTag = document.createElement("span");
           decTag.className = "tf-tag";
-          decTag.textContent = m.decision_reason + " · EXIF " + m.exif_status;
+          decTag.textContent = m.decision_reason + " · " + (DD_EXIF_LABELS[m.exif_status] || ("EXIF " + m.exif_status));
           tags.appendChild(decTag);
           if (m.albums && m.albums.length > 0) {
             const albTag = document.createElement("span");
@@ -2697,7 +2723,7 @@
     });
     $("ddSelectAllBtn").addEventListener("click", () => {
       document.querySelectorAll(".dedup-group").forEach((el) => {
-        if (!ddItems.some(g => g.group_id === el.dataset.gid && !g.protected && g.tier === "T0")) return;
+        if (!ddItems.some(g => g.group_id === el.dataset.gid && !g.protected)) return;
         ddSelected.add(el.dataset.gid);
         el.classList.add("selected");
         const cb = el.querySelector('input[type="checkbox"]');
@@ -2754,13 +2780,20 @@
     async function runDedupExecute(applyAllFiltered) {
       if (!ddSnapshot || $(applyAllFiltered ? "ddExecAllBtn" : "ddExecSelBtn").disabled) return;
       const selected = ddItems.filter(g => ddSelected.has(g.group_id));
-      const details = applyAllFiltered ? "仅处理当前筛选的原始 SHA-1 一致资产" :
-        selected.map(g => `保留 ${g.items.find(m => m.keep).original_filename} (${g.keep_asset_id})，移入回收站 ${g.trash_asset_ids.length} 项，迁移 ${g.albums_to_migrate.length} 个相册`).join("\n");
+      const tierLabel = DD_TIER_LABELS[ddTier] || ddTier;
+      const extraNote = (ddTier === "t2" || ddTier === "t3")
+        ? "提示：该分类属于文件名或 AI 相似候选，建议先抽查几组确认无误再全清。"
+        : "实况照片会自动跳过保护。";
       const migrateAlbums = $("ddMigrateAlbumsChk").checked;
+      const migNote = migrateAlbums ? "，并在删前自动迁移相册" : "（未开启相册迁移）";
+      const details = applyAllFiltered
+        ? `即将把「${tierLabel}」下全部 ${ddTotalMatched.toLocaleString()} 组的冗余副本移入 Immich 回收站${migNote}。\n${extraNote}`
+        : selected.slice(0, 5).map(g => `保留 ${g.items.find(m => m.keep).original_filename}，移入回收站 ${g.trash_asset_ids.length} 项，迁移 ${g.albums_to_migrate.length} 个相册`).join("\n")
+          + (selected.length > 5 ? `\n…等共 ${selected.length} 组` : "");
       const countText = applyAllFiltered
-        ? `当前筛选的全部 ${ddTotalMatched.toLocaleString()} 组`
+        ? `「${tierLabel}」全部 ${ddTotalMatched.toLocaleString()} 组`
         : `已勾选的 ${ddSelected.size} 组`;
-      if (!confirm(`确认处理 ${countText}？\n${details}\n恢复能力取决于 Immich 回收站设置。仅迁移相册，不迁移其他元数据。`)) return;
+      if (!confirm(`确认处理 ${countText}？\n${details}\n不会永久删除，恢复期限以 Immich 回收站设置为准。`)) return;
       const payload = {
         ...ddSnapshot,
         group_ids: applyAllFiltered ? [] : [...ddSelected],

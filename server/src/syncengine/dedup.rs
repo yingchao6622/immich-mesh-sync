@@ -478,7 +478,7 @@ impl SyncEngine {
         for bucket in exact.into_values().filter(|b| b.len() > 1) {
             if let Some(g) = build_dedup_group(
                 "T0",
-                "原始文件 SHA-1 一致",
+                "文件字节完全一致",
                 bucket.into_iter().map(&make_meta_from_db).collect(),
             ) {
                 claimed.extend(g.items.iter().map(|it| it.immich_asset_id.clone()));
@@ -507,7 +507,7 @@ impl SyncEngine {
                 continue;
             }
             let members: Vec<CandidateMeta> = bucket.into_iter().map(&make_meta_from_db).collect();
-            if let Some(g) = build_dedup_group("T1", "图像载荷一致，请核对元数据", members)
+            if let Some(g) = build_dedup_group("T1", "画面完全相同（仅 EXIF/文件头不同）", members)
             {
                 for it in &g.items {
                     claimed.insert(it.immich_asset_id.clone());
@@ -545,7 +545,7 @@ impl SyncEngine {
 
             for ((_, _), bucket) in by_name {
                 if bucket.len() >= 2 {
-                    if let Some(g) = build_dedup_group("T2", "Immich 重复组 + 完全同名候选", bucket)
+                    if let Some(g) = build_dedup_group("T2", "同名重复候选", bucket)
                     {
                         for it in &g.items {
                             claimed.insert(it.immich_asset_id.clone());
@@ -576,7 +576,7 @@ impl SyncEngine {
             for ((_, _, _, _), bucket) in by_sec_res {
                 if bucket.len() >= 2
                     && let Some(g) =
-                        build_dedup_group("T3", "AI 重复组 + 拍摄时间精确到秒 + 分辨率一致", bucket)
+                        build_dedup_group("T3", "AI 识别相似（同秒同分辨率）", bucket)
                 {
                     for it in &g.items {
                         claimed.insert(it.immich_asset_id.clone());
@@ -625,7 +625,7 @@ impl SyncEngine {
                         let members: Vec<CandidateMeta> =
                             cluster.iter().map(|r| make_meta_from_db(r)).collect();
                         if let Some(g) =
-                            build_dedup_group("T2", "全库同名 + 近似大小候选（含视频）", members)
+                            build_dedup_group("T2", "同名且大小相近（含视频）", members)
                         {
                             for it in &g.items {
                                 claimed.insert(it.immich_asset_id.clone());
@@ -641,7 +641,7 @@ impl SyncEngine {
                 let members: Vec<CandidateMeta> =
                     cluster.iter().map(|r| make_meta_from_db(r)).collect();
                 if let Some(g) =
-                    build_dedup_group("T2", "全库同名 + 近似大小候选（含视频）", members)
+                    build_dedup_group("T2", "同名且大小相近（含视频）", members)
                 {
                     for it in &g.items {
                         claimed.insert(it.immich_asset_id.clone());
@@ -790,13 +790,24 @@ impl SyncEngine {
             return Err(AppError::Conflict("去重预览已过期，请重新扫描".into()));
         }
         let mut selected_groups: Vec<DedupGroup> = if req.apply_all_filtered {
+            let tier_norm = req
+                .tier
+                .as_deref()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .unwrap_or_default();
+            if !matches!(tier_norm.as_str(), "T0" | "T1" | "T2" | "T3") {
+                return Err(AppError::BadRequest(
+                    "请先选择具体分类再执行一键全部清理".into(),
+                ));
+            }
             filter_dedup_groups(
                 &cache.groups,
-                req.tier.as_deref(),
+                Some(tier_norm.as_str()),
                 req.media_type.as_deref(),
                 req.q.as_deref(),
             )
             .into_iter()
+            .filter(|g| !g.protected)
             .cloned()
             .collect()
         } else {
@@ -818,13 +829,6 @@ impl SyncEngine {
         }
         if selected_groups.iter().any(|g| g.protected) {
             return Err(AppError::Conflict("实况照片需保留，已阻止清理".into()));
-        }
-        if selected_groups.iter().any(|g| g.tier != "T0")
-            && (req.apply_all_filtered || selected_groups.len() != 1)
-        {
-            return Err(AppError::BadRequest(
-                "仅 T0 可批量清理，其他候选请逐组复核".into(),
-            ));
         }
         if let Some(id) = req.keep_asset_id {
             if selected_groups.len() != 1
