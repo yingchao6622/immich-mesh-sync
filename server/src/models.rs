@@ -844,6 +844,8 @@ pub struct DedupScanResponse {
     pub scan_id: String,
     pub summary: DedupScanSummary,
     pub total_matched: usize,
+    #[serde(default)]
+    pub eligible_matched: usize,
     pub items: Vec<DedupGroup>,
 }
 

@@ -284,24 +284,28 @@ impl SyncEngine {
     /// and probes Immich with bounded concurrency (8) without holding `deletion_lock`.
     async fn probe_retention_page(
         &self,
-    ) -> AppResult<Vec<(String, GlobalStatus, i64, GlobalStatus)>> {
-        let archived_rows = {
+    ) -> AppResult<(Vec<(String, GlobalStatus, i64, GlobalStatus)>, bool)> {
+        const RETENTION_PAGE_LIMIT: usize = 256;
+        let (archived_rows, has_more) = {
             let mut cursor = self.retention_cursor.lock().await;
             let after = cursor.clone();
             let store = self.store.clone();
-            let rows = tokio::task::spawn_blocking(move || store.retention_page_with_status(&after))
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))??;
-            *cursor = if rows.len() == 32 {
+            let rows = tokio::task::spawn_blocking(move || {
+                store.retention_page_with_status_limit(&after, RETENTION_PAGE_LIMIT)
+            })
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))??;
+            let has_more = rows.len() == RETENTION_PAGE_LIMIT;
+            *cursor = if has_more {
                 rows.last().map(|(id, _, _)| id.clone()).unwrap_or_default()
             } else {
                 String::new()
             };
-            rows
+            (rows, has_more)
         };
 
         if archived_rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
 
         let sem = Arc::new(tokio::sync::Semaphore::new(8));
@@ -342,7 +346,7 @@ impl SyncEngine {
                 transitions.push(item);
             }
         }
-        Ok(transitions)
+        Ok((transitions, has_more))
     }
 
     /// Phase 2 of retention reconciliation (local SQLite only):
@@ -388,12 +392,16 @@ impl SyncEngine {
     /// Runs remote Immich lookups without holding `deletion_lock`, then commits conditional
     /// transitions to SQLite so concurrent updates are never clobbered.
     pub async fn reconcile_retention_status(&self) -> AppResult<usize> {
-        let transitions = self.probe_retention_page().await?;
+        Ok(self.reconcile_retention_status_with_more().await?.0)
+    }
+
+    async fn reconcile_retention_status_with_more(&self) -> AppResult<(usize, bool)> {
+        let (transitions, has_more) = self.probe_retention_page().await?;
         if transitions.is_empty() {
-            return Ok(0);
+            return Ok((0, has_more));
         }
         let _guard = self.deletion_lock.lock().await;
-        self.commit_retention_probe(transitions).await
+        Ok((self.commit_retention_probe(transitions).await?, has_more))
     }
 
     /// Core 100k-scale manifest diff with deletion circuit breaker.
@@ -434,7 +442,7 @@ impl SyncEngine {
 
         // Phase 1: probe Immich outside `deletion_lock` so remote latency never stalls
         // concurrent delete confirmations or other devices' manifest diffs.
-        let retention_transitions = self.probe_retention_page().await?;
+        let (retention_transitions, _) = self.probe_retention_page().await?;
 
         let _guard = self.deletion_lock.lock().await;
         // Phase 2: commit guarded transitions inside `deletion_lock` before checking generation / diff.
@@ -1315,25 +1323,28 @@ impl SyncEngine {
     pub fn spawn_retention_reconcile_loop(self: &Arc<Self>) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(300));
-            // Consume immediate first tick so startup stays quiet
-            interval.tick().await;
+            let mut sleep_secs = 300u64;
             loop {
-                interval.tick().await;
+                tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
                 // Peek maintenance_lock and drop immediately: yields politely during active
                 // admin jobs without holding maintenance_lock (so Web UI clicks never hit 409).
                 if engine.maintenance_lock.try_lock().is_err() {
+                    sleep_secs = 300;
                     continue;
                 }
-                match engine.reconcile_retention_status().await {
-                    Ok(restored) if restored > 0 => {
-                        engine.record_info(format!(
-                            "后台留存巡检：检测到 {restored} 项资产已在 Immich 恢复为正常状态"
-                        ));
+                match engine.reconcile_retention_status_with_more().await {
+                    Ok((restored, has_more)) => {
+                        if restored > 0 {
+                            engine.record_info(format!(
+                                "后台留存巡检：检测到 {restored} 项资产已在 Immich 恢复为正常状态"
+                            ));
+                        }
+                        // Poll every 60s when draining a large trashed/retention backlog, 300s when idle.
+                        sleep_secs = if has_more { 60 } else { 300 };
                     }
-                    Ok(_) => {}
                     Err(e) => {
                         tracing::warn!("background retention reconcile tick failed: {e}");
+                        sleep_secs = 300;
                     }
                 }
             }

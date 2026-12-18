@@ -4637,7 +4637,10 @@ fn sqlite_reader_connections_serve_reads_concurrently_with_writer_transaction() 
 #[tokio::test]
 async fn t1_batch_apply_all_skips_protected_live_photos_and_multi_group_selection_succeeds() {
     let trashed: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let delete_calls: Arc<std::sync::atomic::AtomicUsize> =
+        Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let trashed_c = trashed.clone();
+    let delete_calls_c = delete_calls.clone();
 
     let mock = Router::new()
         .route("/api/duplicates", get(|| async { Json(json!([])) }))
@@ -4673,7 +4676,9 @@ async fn t1_batch_apply_all_skips_protected_live_photos_and_multi_group_selectio
             "/api/assets",
             axum::routing::delete(move |Json(body): Json<serde_json::Value>| {
                 let trashed_c = trashed_c.clone();
+                let delete_calls_c = delete_calls_c.clone();
                 async move {
+                    delete_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     assert_ne!(
                         body["force"].as_bool(),
                         Some(true),
@@ -4830,6 +4835,8 @@ async fn t1_batch_apply_all_skips_protected_live_photos_and_multi_group_selectio
     .await;
     assert_eq!(st, StatusCode::OK);
     let scan2: coordinator::models::DedupScanResponse = serde_json::from_value(scan2_val).unwrap();
+    assert_eq!(scan2.total_matched, 3);
+    assert_eq!(scan2.eligible_matched, 2);
     let (st, _) = send_json(
         &app,
         "POST",
@@ -4861,4 +4868,6 @@ async fn t1_batch_apply_all_skips_protected_live_photos_and_multi_group_selectio
     let mut got_trashed = trashed.lock().unwrap().clone();
     got_trashed.sort();
     assert_eq!(got_trashed, vec!["t1-1b", "t1-2b", "t2-1b", "t2-2b"]);
+    // 2 T2 groups batched into 1 DELETE + 2 T1 groups batched into 1 DELETE = 2 HTTP calls total!
+    assert_eq!(delete_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

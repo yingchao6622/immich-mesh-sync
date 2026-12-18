@@ -344,6 +344,7 @@ impl SyncEngine {
             query.q.as_deref(),
         );
         let total_matched = filtered.len();
+        let eligible_matched = filtered.iter().filter(|g| !g.protected).count();
         let limit = query.limit.unwrap_or(30).clamp(1, 200);
         let offset = query.offset.unwrap_or(0);
         let items = filtered
@@ -357,6 +358,7 @@ impl SyncEngine {
             scan_id: cache.id.clone(),
             summary,
             total_matched,
+            eligible_matched,
             items,
         })
     }
@@ -709,7 +711,10 @@ impl SyncEngine {
         Ok(())
     }
 
-    fn prune_dedup_cache_group(&self, scan_id: &str, group: &DedupGroup) {
+    fn prune_dedup_cache_groups(&self, scan_id: &str, groups: &[&DedupGroup]) {
+        if groups.is_empty() {
+            return;
+        }
         let Ok(mut guard) = self.dedup_cache.write() else {
             return;
         };
@@ -719,14 +724,14 @@ impl SyncEngine {
         if existing.id != scan_id {
             return;
         }
-        let touched_assets: HashSet<&str> = group
-            .items
+        let removed_gids: HashSet<&str> = groups.iter().map(|g| g.group_id.as_str()).collect();
+        let touched_assets: HashSet<&str> = groups
             .iter()
-            .map(|it| it.immich_asset_id.as_str())
+            .flat_map(|g| g.items.iter().map(|it| it.immich_asset_id.as_str()))
             .collect();
         let mut next = (**existing).clone();
         next.groups.retain(|g| {
-            g.group_id != group.group_id
+            !removed_gids.contains(g.group_id.as_str())
                 && !g
                     .items
                     .iter()
@@ -932,7 +937,87 @@ impl SyncEngine {
         Ok(initial_status)
     }
 
+    async fn verify_dedup_group(
+        &self,
+        g: &DedupGroup,
+        albums: &HashMap<String, Vec<DedupAlbumRef>>,
+    ) -> AppResult<()> {
+        let mut raw = None;
+        for item in &g.items {
+            let id = &item.immich_asset_id;
+            let asset = self
+                .immich
+                .get_asset_info(id)
+                .await?
+                .ok_or_else(|| AppError::Conflict(format!("资产 {id} 不存在")))?;
+            let current: HashSet<_> = albums
+                .get(id)
+                .into_iter()
+                .flatten()
+                .map(|a| &a.id)
+                .collect();
+            if asset.id != *id
+                || asset.global_status != GlobalStatus::Active
+                || asset.live_photo_video_id.is_some()
+                || current != item.albums.iter().map(|a| &a.id).collect()
+            {
+                return Err(AppError::Conflict(format!(
+                    "资产 {id} 或相册已变化，请重新扫描"
+                )));
+            }
+            if g.tier == "T0" {
+                if asset.raw_sha1.len() != 40
+                    || self
+                        .store
+                        .get_asset(id)?
+                        .is_none_or(|current| current.raw_sha1 != asset.raw_sha1)
+                    || raw.as_ref().is_some_and(|r| r != &asset.raw_sha1)
+                {
+                    return Err(AppError::Conflict("原始哈希不匹配".into()));
+                }
+                raw = Some(asset.raw_sha1);
+            }
+        }
+        Ok(())
+    }
+
+    async fn begin_dedup_batch_async(&self, scan: &str, groups: &[&DedupGroup]) -> AppResult<Vec<i64>> {
+        let store = self.store.clone();
+        let scan = scan.to_string();
+        let owned: Vec<DedupGroup> = groups.iter().map(|g| (*g).clone()).collect();
+        tokio::task::spawn_blocking(move || {
+            let refs: Vec<&DedupGroup> = owned.iter().collect();
+            store.begin_dedup_batch(&scan, &refs)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("dedup sqlite join error: {e}")))?
+    }
+
+    async fn finish_dedup_batch_async(&self, outcomes: Vec<(i64, bool, usize)>) -> AppResult<()> {
+        if outcomes.is_empty() {
+            return Ok(());
+        }
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.finish_dedup_batch(&outcomes))
+            .await
+            .map_err(|e| AppError::Internal(format!("dedup sqlite join error: {e}")))?
+    }
+
+    async fn finish_dedup_async(&self, id: i64, complete: bool, count: usize) -> AppResult<()> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.finish_dedup(id, complete, count))
+            .await
+            .map_err(|e| AppError::Internal(format!("dedup sqlite join error: {e}")))?
+    }
+
     async fn run_dedup(&self, scan: &str, groups: Vec<DedupGroup>) -> AppResult<()> {
+        use futures_util::stream::{self, StreamExt};
+
+        const MACRO_BATCH_GROUPS: usize = 250;
+        const VERIFY_CONCURRENCY: usize = 8;
+        const MIGRATE_CONCURRENCY: usize = 4;
+        const TRASH_CHUNK_LIMIT: usize = 500;
+
         let mut control = self.dedup_control.subscribe();
         let collect_ids = |slice: &[DedupGroup]| -> Vec<String> {
             slice
@@ -944,7 +1029,9 @@ impl SyncEngine {
             .immich
             .fetch_albums_for_assets(&collect_ids(&groups))
             .await?;
-        for (idx, g) in groups.iter().enumerate() {
+
+        let mut batch_start = 0usize;
+        while batch_start < groups.len() {
             if *control.borrow() == Control::Pause {
                 let resumed = tokio::time::timeout(std::time::Duration::from_secs(300), async {
                     control.wait_for(|c| *c != Control::Pause).await.map(|c| *c)
@@ -961,102 +1048,424 @@ impl SyncEngine {
                 }
                 albums = self
                     .immich
-                    .fetch_albums_for_assets(&collect_ids(&groups[idx..]))
+                    .fetch_albums_for_assets(&collect_ids(&groups[batch_start..]))
                     .await?;
             }
             if *control.borrow() == Control::Cancel {
                 break;
             }
-            let record_id = self.store.begin_dedup(scan, g)?;
-            let mut migration_error = false;
-            let mut migrated = 0;
-            let mut trashed = 0;
-            let result: AppResult<()> = async {
-                // Recheck the keep item, every target and the album snapshot before any write.
-                let mut raw = None;
-                for item in &g.items {
-                    let id = &item.immich_asset_id;
-                    let asset = self
-                        .immich
-                        .get_asset_info(id)
-                        .await?
-                        .ok_or_else(|| AppError::Conflict(format!("资产 {id} 不存在")))?;
-                    let current: HashSet<_> = albums
-                        .get(id)
-                        .into_iter()
-                        .flatten()
-                        .map(|a| &a.id)
-                        .collect();
-                    if asset.id != *id
-                        || asset.global_status != GlobalStatus::Active
-                        || asset.live_photo_video_id.is_some()
-                        || current != item.albums.iter().map(|a| &a.id).collect()
-                    {
-                        return Err(AppError::Conflict(format!(
-                            "资产 {id} 或相册已变化，请重新扫描"
-                        )));
+
+            let batch_end = (batch_start + MACRO_BATCH_GROUPS).min(groups.len());
+            let slice = &groups[batch_start..batch_end];
+            batch_start = batch_end;
+
+            // Step A: bounded concurrent read-only verification before any write.
+            let verify_futs: Vec<_> = slice
+                .iter()
+                .enumerate()
+                .map(|(local_idx, g)| {
+                    let albums_ref = &albums;
+                    async move { (local_idx, self.verify_dedup_group(g, albums_ref).await) }
+                })
+                .collect();
+            let verify_results: Vec<(usize, AppResult<()>)> = stream::iter(verify_futs)
+                .buffer_unordered(VERIFY_CONCURRENCY)
+                .collect()
+                .await;
+
+            // Re-check Pause/Cancel before starting any mutations for this macro-batch.
+            if *control.borrow() == Control::Pause {
+                let resumed = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+                    control.wait_for(|c| *c != Control::Pause).await.map(|c| *c)
+                })
+                .await;
+                match resumed {
+                    Ok(Ok(Control::Cancel)) => break,
+                    Ok(Ok(_)) => {}
+                    _ => {
+                        return Err(AppError::Conflict(
+                            "暂停超时，已停止剩余清理，请重新扫描".into(),
+                        ));
                     }
-                    if g.tier == "T0" {
-                        if asset.raw_sha1.len() != 40
-                            || self
-                                .store
-                                .get_asset(id)?
-                                .is_none_or(|current| current.raw_sha1 != asset.raw_sha1)
-                            || raw.as_ref().is_some_and(|r| r != &asset.raw_sha1)
+                }
+                albums = self
+                    .immich
+                    .fetch_albums_for_assets(&collect_ids(&groups[batch_start - slice.len()..]))
+                    .await?;
+                batch_start -= slice.len();
+                continue;
+            }
+            if *control.borrow() == Control::Cancel {
+                break;
+            }
+
+            let mut verified_groups: Vec<&DedupGroup> = Vec::new();
+            let mut failed_verify: Vec<(&DedupGroup, AppError)> = Vec::new();
+            for (local_idx, res) in verify_results {
+                match res {
+                    Ok(()) => verified_groups.push(&slice[local_idx]),
+                    Err(e) => failed_verify.push((&slice[local_idx], e)),
+                }
+            }
+
+            if !failed_verify.is_empty() {
+                let fail_refs: Vec<&DedupGroup> = failed_verify.iter().map(|(g, _)| *g).collect();
+                let fail_rids = self.begin_dedup_batch_async(scan, &fail_refs).await?;
+                let fail_outcomes: Vec<(i64, bool, usize)> =
+                    fail_rids.into_iter().map(|id| (id, false, 0)).collect();
+                self.finish_dedup_batch_async(fail_outcomes).await?;
+                let mut fatal_err: Option<AppError> = None;
+                {
+                    let mut st = self
+                        .dedup_job_status
+                        .write()
+                        .map_err(|_| AppError::Internal("job lock".into()))?;
+                    for (g, e) in failed_verify {
+                        st.processed_groups += 1;
+                        st.failed_count += g.trash_asset_ids.len();
+                        st.last_error = Some(e.to_string());
+                        self.record_warn(e.to_string());
+                        if matches!(e, AppError::Internal(_) | AppError::Database(_))
+                            && fatal_err.is_none()
                         {
-                            return Err(AppError::Conflict("原始哈希不匹配".into()));
+                            fatal_err = Some(e);
                         }
-                        raw = Some(asset.raw_sha1);
                     }
                 }
-                let mut seen = HashSet::new();
-                for album in &g.albums_to_migrate {
-                    if !seen.insert(&album.id) {
-                        continue;
-                    }
-                    migration_error = true;
-                    self.immich
-                        .add_assets_to_album(&album.id, std::slice::from_ref(&g.keep_asset_id))
-                        .await?;
-                    migration_error = false;
-                    migrated += 1;
-                }
-                for chunk in g.trash_asset_ids.chunks(500) {
-                    self.immich.trash_assets(chunk).await?;
-                    trashed += chunk.len();
-                    let store = self.store.clone();
-                    let ids = chunk.to_vec();
-                    tokio::task::spawn_blocking(move || {
-                        store.set_global_status_batch(&ids, GlobalStatus::Trashed)
-                    })
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?
-                    .map_err(|e| AppError::Internal(format!("回收站已更新，SQLite 需对账: {e}")))?;
-                }
-                Ok(())
-            }
-            .await;
-            self.store
-                .finish_dedup(record_id, result.is_ok(), trashed)?;
-            if result.is_ok() || migrated > 0 || trashed > 0 {
-                self.prune_dedup_cache_group(scan, g);
-            }
-            let mut st = self
-                .dedup_job_status
-                .write()
-                .map_err(|_| AppError::Internal("job lock".into()))?;
-            st.processed_groups += 1;
-            st.trashed_count += trashed;
-            st.albums_migrated_count += migrated;
-            st.migration_failed_count += usize::from(migration_error);
-            if let Err(e) = result {
-                st.failed_count += g.trash_asset_ids.len() - trashed;
-                st.last_error = Some(e.to_string());
-                self.record_warn(e.to_string());
-                if matches!(e, AppError::Internal(_) | AppError::Database(_)) {
+                if let Some(e) = fatal_err {
                     return Err(e);
                 }
             }
+
+            if verified_groups.is_empty() {
+                continue;
+            }
+
+            // Record every verified group as 'running' in one SQLite transaction before writing to Immich.
+            let record_ids = self.begin_dedup_batch_async(scan, &verified_groups).await?;
+
+            // Step B: cross-group album migration batched per album_id (up to 4 albums concurrently).
+            // Per-ID response confirmation ensures a single failed asset only blocks its own group.
+            let mut album_to_keeps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut album_seen_keeps: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut group_expected_albums: Vec<HashSet<String>> =
+                vec![HashSet::new(); verified_groups.len()];
+            for (vidx, g) in verified_groups.iter().enumerate() {
+                for alb in &g.albums_to_migrate {
+                    if group_expected_albums[vidx].insert(alb.id.clone()) {
+                        let seen_set = album_seen_keeps.entry(alb.id.clone()).or_default();
+                        if seen_set.insert(g.keep_asset_id.clone()) {
+                            album_to_keeps
+                                .entry(alb.id.clone())
+                                .or_default()
+                                .push(g.keep_asset_id.clone());
+                        }
+                    }
+                }
+            }
+
+            let migrate_futs: Vec<_> = album_to_keeps
+                .into_iter()
+                .map(|(album_id, keep_ids)| async move {
+                    let res = self
+                        .immich
+                        .add_assets_to_album_per_item(&album_id, &keep_ids)
+                        .await;
+                    (album_id, res)
+                })
+                .collect();
+            let album_results: Vec<(String, AppResult<HashSet<String>>)> =
+                stream::iter(migrate_futs)
+                    .buffer_unordered(MIGRATE_CONCURRENCY)
+                    .collect()
+                    .await;
+
+            let mut album_confirmed: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut album_errors: HashMap<String, String> = HashMap::new();
+            let mut album_fatal: Option<AppError> = None;
+            for (album_id, res) in album_results {
+                match res {
+                    Ok(set) => {
+                        album_confirmed.insert(album_id, set);
+                    }
+                    Err(e) => {
+                        if matches!(e, AppError::Internal(_) | AppError::Database(_))
+                            && album_fatal.is_none()
+                        {
+                            album_fatal = Some(e);
+                        } else {
+                            album_errors.insert(album_id, e.to_string());
+                        }
+                    }
+                }
+            }
+
+            let mut ready_to_trash: Vec<(&DedupGroup, i64, usize)> = Vec::new();
+            let mut mig_failed: Vec<(&DedupGroup, i64, usize, AppError)> = Vec::new();
+            for (vidx, (&g, rid)) in verified_groups.iter().zip(record_ids).enumerate() {
+                let mut migrated = 0usize;
+                let mut failed_err: Option<AppError> = None;
+                for alb_id in &group_expected_albums[vidx] {
+                    if let Some(confirmed) = album_confirmed.get(alb_id)
+                        && confirmed.contains(&g.keep_asset_id)
+                    {
+                        migrated += 1;
+                    } else if let Some(msg) = album_errors.get(alb_id) {
+                        failed_err = Some(AppError::Immich(msg.clone()));
+                        break;
+                    } else if album_fatal.is_some() {
+                        failed_err = Some(AppError::Internal("相册迁移遇到内部错误".into()));
+                        break;
+                    } else {
+                        failed_err = Some(AppError::Conflict(format!(
+                            "相册 {alb_id} 未确认迁移保留项 {}",
+                            g.keep_asset_id
+                        )));
+                        break;
+                    }
+                }
+                match failed_err {
+                    None => ready_to_trash.push((g, rid, migrated)),
+                    Some(e) => mig_failed.push((g, rid, migrated, e)),
+                }
+            }
+
+            let mut pruned_groups: Vec<&DedupGroup> = Vec::new();
+            if !mig_failed.is_empty() {
+                let outcomes: Vec<(i64, bool, usize)> =
+                    mig_failed.iter().map(|(_, rid, _, _)| (*rid, false, 0)).collect();
+                self.finish_dedup_batch_async(outcomes).await?;
+                let mut fatal_err: Option<AppError> = album_fatal.take();
+                {
+                    let mut st = self
+                        .dedup_job_status
+                        .write()
+                        .map_err(|_| AppError::Internal("job lock".into()))?;
+                    for (g, _, migrated, e) in mig_failed {
+                        if migrated > 0 {
+                            pruned_groups.push(g);
+                        }
+                        st.processed_groups += 1;
+                        st.albums_migrated_count += migrated;
+                        st.migration_failed_count += 1;
+                        st.failed_count += g.trash_asset_ids.len();
+                        st.last_error = Some(e.to_string());
+                        self.record_warn(e.to_string());
+                        if matches!(e, AppError::Internal(_) | AppError::Database(_))
+                            && fatal_err.is_none()
+                        {
+                            fatal_err = Some(e);
+                        }
+                    }
+                }
+                if let Some(e) = fatal_err {
+                    self.prune_dedup_cache_groups(scan, &pruned_groups);
+                    return Err(e);
+                }
+            } else if let Some(e) = album_fatal {
+                let outcomes: Vec<(i64, bool, usize)> = ready_to_trash
+                    .iter()
+                    .map(|(_, rid, _)| (*rid, false, 0))
+                    .collect();
+                let _ = self.finish_dedup_batch_async(outcomes).await;
+                self.prune_dedup_cache_groups(scan, &pruned_groups);
+                return Err(e);
+            }
+
+            // Step C: cross-group batched soft-trash (up to 500 IDs/request, never splitting normal groups).
+            let mut trash_batches: Vec<Vec<(&DedupGroup, i64, usize)>> = Vec::new();
+            let mut current_batch: Vec<(&DedupGroup, i64, usize)> = Vec::new();
+            let mut current_ids = 0usize;
+            for entry in ready_to_trash {
+                let count = entry.0.trash_asset_ids.len();
+                if !current_batch.is_empty() && current_ids + count > TRASH_CHUNK_LIMIT {
+                    trash_batches.push(std::mem::take(&mut current_batch));
+                    current_ids = 0;
+                }
+                current_ids += count;
+                current_batch.push(entry);
+            }
+            if !current_batch.is_empty() {
+                trash_batches.push(current_batch);
+            }
+
+            let mut tbatch_iter = trash_batches.into_iter().peekable();
+            while let Some(tbatch) = tbatch_iter.next() {
+                if *control.borrow() == Control::Cancel {
+                    let remaining: Vec<(i64, bool, usize)> = std::iter::once(tbatch)
+                        .chain(tbatch_iter)
+                        .flatten()
+                        .map(|(_, rid, _)| (rid, false, 0))
+                        .collect();
+                    let _ = self.finish_dedup_batch_async(remaining).await;
+                    self.prune_dedup_cache_groups(scan, &pruned_groups);
+                    return Ok(());
+                }
+                if tbatch.len() == 1 && tbatch[0].0.trash_asset_ids.len() > TRASH_CHUNK_LIMIT {
+                    // Single oversized group: chunk per 500 IDs so partial progress is recorded accurately.
+                    let (g, rid, migrated) = tbatch[0];
+                    let mut trashed = 0usize;
+                    let mut trash_err: Option<AppError> = None;
+                    for chunk in g.trash_asset_ids.chunks(TRASH_CHUNK_LIMIT) {
+                        if *control.borrow() == Control::Cancel {
+                            break;
+                        }
+                        if let Err(e) = self.immich.trash_assets(chunk).await {
+                            trash_err = Some(e);
+                            break;
+                        }
+                        trashed += chunk.len();
+                        let store = self.store.clone();
+                        let ids = chunk.to_vec();
+                        if let Err(e) = tokio::task::spawn_blocking(move || {
+                            store.set_global_status_batch(&ids, GlobalStatus::Trashed)
+                        })
+                        .await
+                        .map_err(|e| AppError::Internal(e.to_string()))
+                        .and_then(|r| {
+                            r.map_err(|e| {
+                                AppError::Internal(format!("回收站已更新，SQLite 需对账: {e}"))
+                            })
+                        }) {
+                            trash_err = Some(e);
+                            break;
+                        }
+                    }
+                    self.finish_dedup_async(rid, trash_err.is_none() && trashed == g.trash_asset_ids.len(), trashed).await?;
+                    if trash_err.is_none() || migrated > 0 || trashed > 0 {
+                        pruned_groups.push(g);
+                    }
+                    let fatal_err = {
+                        let mut st = self
+                            .dedup_job_status
+                            .write()
+                            .map_err(|_| AppError::Internal("job lock".into()))?;
+                        st.processed_groups += 1;
+                        st.trashed_count += trashed;
+                        st.albums_migrated_count += migrated;
+                        if let Some(e) = trash_err {
+                            st.failed_count += g.trash_asset_ids.len() - trashed;
+                            st.last_error = Some(e.to_string());
+                            self.record_warn(e.to_string());
+                            if matches!(e, AppError::Internal(_) | AppError::Database(_)) {
+                                Some(e)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(e) = fatal_err {
+                        let remaining: Vec<(i64, bool, usize)> = tbatch_iter
+                            .flatten()
+                            .map(|(_, rid, _)| (rid, false, 0))
+                            .collect();
+                        let _ = self.finish_dedup_batch_async(remaining).await;
+                        self.prune_dedup_cache_groups(scan, &pruned_groups);
+                        return Err(e);
+                    }
+                    continue;
+                }
+
+                let all_ids: Vec<String> = tbatch
+                    .iter()
+                    .flat_map(|(g, _, _)| g.trash_asset_ids.iter().cloned())
+                    .collect();
+                match self.immich.trash_assets(&all_ids).await {
+                    Ok(()) => {
+                        let store = self.store.clone();
+                        let ids_for_db = all_ids;
+                        let db_res = tokio::task::spawn_blocking(move || {
+                            store.set_global_status_batch(&ids_for_db, GlobalStatus::Trashed)
+                        })
+                        .await
+                        .map_err(|e| AppError::Internal(e.to_string()))
+                        .and_then(|r| {
+                            r.map_err(|e| {
+                                AppError::Internal(format!("回收站已更新，SQLite 需对账: {e}"))
+                            })
+                        });
+                        if let Err(e) = db_res {
+                            let outcomes: Vec<(i64, bool, usize)> = tbatch
+                                .iter()
+                                .map(|(g, rid, _)| (*rid, false, g.trash_asset_ids.len()))
+                                .chain(
+                                    tbatch_iter
+                                        .flatten()
+                                        .map(|(_, rid, _)| (rid, false, 0)),
+                                )
+                                .collect();
+                            let _ = self.finish_dedup_batch_async(outcomes).await;
+                            for (g, _, _) in &tbatch {
+                                pruned_groups.push(*g);
+                            }
+                            self.prune_dedup_cache_groups(scan, &pruned_groups);
+                            let mut st = self
+                                .dedup_job_status
+                                .write()
+                                .map_err(|_| AppError::Internal("job lock".into()))?;
+                            st.processed_groups += tbatch.len();
+                            st.trashed_count +=
+                                tbatch.iter().map(|(g, _, _)| g.trash_asset_ids.len()).sum::<usize>();
+                            st.albums_migrated_count +=
+                                tbatch.iter().map(|(_, _, m)| *m).sum::<usize>();
+                            st.last_error = Some(e.to_string());
+                            self.record_warn(e.to_string());
+                            return Err(e);
+                        }
+                        let outcomes: Vec<(i64, bool, usize)> = tbatch
+                            .iter()
+                            .map(|(g, rid, _)| (*rid, true, g.trash_asset_ids.len()))
+                            .collect();
+                        self.finish_dedup_batch_async(outcomes).await?;
+                        let mut st = self
+                            .dedup_job_status
+                            .write()
+                            .map_err(|_| AppError::Internal("job lock".into()))?;
+                        for (g, _, migrated) in tbatch {
+                            pruned_groups.push(g);
+                            st.processed_groups += 1;
+                            st.trashed_count += g.trash_asset_ids.len();
+                            st.albums_migrated_count += migrated;
+                        }
+                    }
+                    Err(e) => {
+                        let outcomes: Vec<(i64, bool, usize)> =
+                            tbatch.iter().map(|(_, rid, _)| (*rid, false, 0)).collect();
+                        self.finish_dedup_batch_async(outcomes).await?;
+                        let fatal_err = {
+                            let mut st = self
+                                .dedup_job_status
+                                .write()
+                                .map_err(|_| AppError::Internal("job lock".into()))?;
+                            let fatal = matches!(e, AppError::Internal(_) | AppError::Database(_));
+                            st.last_error = Some(e.to_string());
+                            self.record_warn(e.to_string());
+                            for (g, _, migrated) in tbatch {
+                                // Prune uncertain/timeout groups too so manual cache won't blindly replay DELETE.
+                                pruned_groups.push(g);
+                                st.processed_groups += 1;
+                                st.albums_migrated_count += migrated;
+                                st.failed_count += g.trash_asset_ids.len();
+                            }
+                            if fatal { Some(e) } else { None }
+                        };
+                        if let Some(e) = fatal_err {
+                            let remaining: Vec<(i64, bool, usize)> = tbatch_iter
+                                .flatten()
+                                .map(|(_, rid, _)| (rid, false, 0))
+                                .collect();
+                            let _ = self.finish_dedup_batch_async(remaining).await;
+                            self.prune_dedup_cache_groups(scan, &pruned_groups);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+
+            // Step D: prune cache at most once per macro-batch.
+            self.prune_dedup_cache_groups(scan, &pruned_groups);
         }
         Ok(())
     }

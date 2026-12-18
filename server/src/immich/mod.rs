@@ -358,8 +358,25 @@ impl ImmichClient {
         album_id: &str,
         asset_ids: &[String],
     ) -> AppResult<()> {
+        let confirmed = self.add_assets_to_album_per_item(album_id, asset_ids).await?;
+        if asset_ids.iter().any(|id| !confirmed.contains(id)) {
+            return Err(AppError::Conflict(format!(
+                "相册 {album_id} 未确认全部迁移"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Adds assets to an album in 500-ID chunks and returns the exact subset of asset IDs
+    /// confirmed with `success: true` in Immich's response.
+    pub async fn add_assets_to_album_per_item(
+        &self,
+        album_id: &str,
+        asset_ids: &[String],
+    ) -> AppResult<std::collections::HashSet<String>> {
+        let mut confirmed = std::collections::HashSet::with_capacity(asset_ids.len());
         if asset_ids.is_empty() {
-            return Ok(());
+            return Ok(confirmed);
         }
         let url = format!("{}/api/albums/{}/assets", self.base_url, album_id);
         for chunk in asset_ids.chunks(500) {
@@ -369,7 +386,9 @@ impl ImmichClient {
                 .json(&json!({ "ids": chunk }))
                 .send()
                 .await
-                .map_err(|e| AppError::Immich(format!("PUT /api/albums/{album_id}/assets failed: {e}")))?;
+                .map_err(|e| {
+                    AppError::Immich(format!("PUT /api/albums/{album_id}/assets failed: {e}"))
+                })?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
@@ -381,19 +400,16 @@ impl ImmichClient {
                 .json()
                 .await
                 .map_err(|e| AppError::Immich(format!("相册迁移未确认: {e}")))?;
-            if results.len() != chunk.len()
-                || chunk.iter().any(|id| {
-                    !results.iter().any(|r| {
-                        r["id"].as_str() == Some(id) && r["success"].as_bool() == Some(true)
-                    })
-                })
-            {
-                return Err(AppError::Conflict(format!(
-                    "相册 {album_id} 未确认全部迁移"
-                )));
+            for r in &results {
+                if r["success"].as_bool() == Some(true)
+                    && let Some(id) = r["id"].as_str()
+                    && chunk.iter().any(|c| c == id)
+                {
+                    confirmed.insert(id.to_string());
+                }
             }
         }
-        Ok(())
+        Ok(confirmed)
     }
 
     /// Updates an asset's `dateTimeOriginal` in Immich via `PUT /api/assets/{id}` without
