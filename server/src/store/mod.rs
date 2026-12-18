@@ -778,6 +778,40 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
+    pub fn begin_dedup_batch(
+        &self,
+        scan: &str,
+        groups: &[&crate::models::DedupGroup],
+    ) -> AppResult<Vec<i64>> {
+        if groups.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now().timestamp();
+        let mut conn = self.lock_write()?;
+        let tx = conn.transaction()?;
+        let mut ids = Vec::with_capacity(groups.len());
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO dedup_history(scan_id, group_id, keep_id, targets, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
+            )?;
+            for group in groups {
+                let targets = serde_json::to_string(&group.trash_asset_ids)
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                stmt.execute(params![
+                    scan,
+                    group.group_id,
+                    group.keep_asset_id,
+                    targets,
+                    now
+                ])?;
+                ids.push(tx.last_insert_rowid());
+            }
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
     pub fn finish_dedup(&self, id: i64, complete: bool, count: usize) -> AppResult<()> {
         let state = if complete {
             "completed"
@@ -791,6 +825,31 @@ impl Store {
         {
             return Err(AppError::Conflict("去重记录已变化，需核对回收站".into()));
         }
+        Ok(())
+    }
+
+    pub fn finish_dedup_batch(&self, outcomes: &[(i64, bool, usize)]) -> AppResult<()> {
+        if outcomes.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_write()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE dedup_history SET state=?2, trashed_count=?3 WHERE id=?1 AND state='running'",
+            )?;
+            for &(id, complete, count) in outcomes {
+                let state = if complete {
+                    "completed"
+                } else {
+                    "needs_review"
+                };
+                if stmt.execute(params![id, state, count as i64])? != 1 {
+                    return Err(AppError::Conflict("去重记录已变化，需核对回收站".into()));
+                }
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -817,12 +876,20 @@ impl Store {
         &self,
         after: &str,
     ) -> AppResult<Vec<(String, GlobalStatus, i64)>> {
+        self.retention_page_with_status_limit(after, 32)
+    }
+
+    pub fn retention_page_with_status_limit(
+        &self,
+        after: &str,
+        limit: usize,
+    ) -> AppResult<Vec<(String, GlobalStatus, i64)>> {
         let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             "SELECT immich_asset_id, global_status, updated_at FROM assets WHERE global_status IN ('ARCHIVED_RETENTION','TRASHED')
-             AND immich_asset_id > ?1 ORDER BY immich_asset_id LIMIT 32",
+             AND immich_asset_id > ?1 ORDER BY immich_asset_id LIMIT ?2",
         )?;
-        let rows = stmt.query_map([after], |r| {
+        let rows = stmt.query_map(params![after, limit.clamp(1, 500) as i64], |r| {
             let id: String = r.get(0)?;
             let gs_str: String = r.get(1)?;
             let updated_at: i64 = r.get(2)?;

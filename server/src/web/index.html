@@ -688,7 +688,7 @@
           <div class="actions-row hidden" id="ddJobActions">
             <button class="btn sm" id="ddPause">暂停</button>
             <button class="btn sm danger" id="ddCancel">取消剩余组</button>
-            <span class="muted">当前组处理完后生效。暂停超过 5 分钟将停止剩余操作。</span>
+            <span class="muted">当前批次处理完后生效（约 250 组）。暂停超过 5 分钟将停止剩余操作。</span>
           </div>
           <div class="job-banner-bar"><div id="ddJobFill" class="job-banner-fill"></div></div>
         </div>
@@ -2250,7 +2250,12 @@
           tfBulkTimer = null;
           await Promise.all([loadTimeFixScan(true), loadLogs()]);
         }
-      } catch (_) {}
+      } catch (_) {
+        if (tfBulkTimer) {
+          clearTimeout(tfBulkTimer);
+          tfBulkTimer = setTimeout(pollTimeFixBulk, 3000);
+        }
+      }
     }
 
     $("tfApplyAllBtn").addEventListener("click", async () => {
@@ -2293,6 +2298,7 @@
     let ddPageOffset = 0;
     const DD_PAGE_SIZE = 30;
     let ddTotalMatched = 0;
+    let ddEligibleMatched = 0;
     let ddItems = [];
     let ddSelected = new Set();
     let ddSearchTimer = null;
@@ -2337,9 +2343,10 @@
         execAllBtn.textContent = "先选上方分类再一键全清";
         execAllBtn.disabled = true;
       } else {
-        const allProtectedOnSinglePage = ddItems.length > 0 && ddItems.length === ddTotalMatched && ddItems.every(g => g.protected);
-        execAllBtn.textContent = `一键清理全部「${tierLabel}」（${ddTotalMatched.toLocaleString()} 组）`;
-        execAllBtn.disabled = !ddSnapshot || !ddTotalMatched || allProtectedOnSinglePage || ddItems.some(g => g.customKeep);
+        const skippedProtected = Math.max(0, ddTotalMatched - ddEligibleMatched);
+        const suffix = skippedProtected > 0 ? `，自动跳过 ${skippedProtected} 组实况` : "";
+        execAllBtn.textContent = `一键清理全部「${tierLabel}」（${ddEligibleMatched.toLocaleString()} 组${suffix}）`;
+        execAllBtn.disabled = !ddSnapshot || !ddEligibleMatched || ddItems.some(g => g.customKeep);
       }
     }
 
@@ -2629,6 +2636,7 @@
         ddLoadedOnce = true;
         $("ddCntT0").textContent = data.summary.t0_groups.toLocaleString();
         ddTotalMatched = data.total_matched;
+        ddEligibleMatched = typeof data.eligible_matched === "number" ? data.eligible_matched : data.total_matched;
         if (!resetPage && ddPageOffset > 0 && ddPageOffset >= ddTotalMatched) {
           ddPageOffset = Math.max(0, Math.floor((ddTotalMatched - 1) / DD_PAGE_SIZE) * DD_PAGE_SIZE);
           return loadDedupScan(false, false);
@@ -2690,7 +2698,12 @@
           ddJobTimer = null;
           await Promise.all([loadDedupScan(false, false), loadLogs()]);
         }
-      } catch (_) {}
+      } catch (_) {
+        if (ddJobTimer) {
+          clearTimeout(ddJobTimer);
+          ddJobTimer = setTimeout(pollDedupJob, 3000);
+        }
+      }
     }
 
     document.querySelectorAll("#panelDedup .tf-stat-card").forEach((card) => {
@@ -2787,11 +2800,11 @@
       const migrateAlbums = $("ddMigrateAlbumsChk").checked;
       const migNote = migrateAlbums ? "，并在删前自动迁移相册" : "（未开启相册迁移）";
       const details = applyAllFiltered
-        ? `即将把「${tierLabel}」下全部 ${ddTotalMatched.toLocaleString()} 组的冗余副本移入 Immich 回收站${migNote}。\n${extraNote}`
+        ? `即将把「${tierLabel}」下全部 ${ddEligibleMatched.toLocaleString()} 组可清理分组的冗余副本移入 Immich 回收站${migNote}。\n${extraNote}`
         : selected.slice(0, 5).map(g => `保留 ${g.items.find(m => m.keep).original_filename}，移入回收站 ${g.trash_asset_ids.length} 项，迁移 ${g.albums_to_migrate.length} 个相册`).join("\n")
           + (selected.length > 5 ? `\n…等共 ${selected.length} 组` : "");
       const countText = applyAllFiltered
-        ? `「${tierLabel}」全部 ${ddTotalMatched.toLocaleString()} 组`
+        ? `「${tierLabel}」全部 ${ddEligibleMatched.toLocaleString()} 组`
         : `已勾选的 ${ddSelected.size} 组`;
       if (!confirm(`确认处理 ${countText}？\n${details}\n不会永久删除，恢复期限以 Immich 回收站设置为准。`)) return;
       const payload = {
