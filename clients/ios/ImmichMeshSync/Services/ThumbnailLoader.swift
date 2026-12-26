@@ -44,10 +44,11 @@ final class ThumbnailLoader {
         let targetBytes = trimTargetDiskBytes
         trimQueue.async { [weak self] in
             defer {
-                guard let self else { return }
-                self.trimLock.lock()
-                self.isTrimming = false
-                self.trimLock.unlock()
+                if let self {
+                    self.trimLock.lock()
+                    self.isTrimming = false
+                    self.trimLock.unlock()
+                }
             }
             let fm = FileManager.default
             let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]

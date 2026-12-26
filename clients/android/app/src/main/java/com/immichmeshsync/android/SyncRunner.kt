@@ -37,6 +37,15 @@ enum class SyncRunState(val label: String) {
     FAILED("出错"),
 }
 
+data class HashCheckSummary(
+    val totalLocal: Int,
+    val checkedCount: Int,
+    val linkedCount: Int,
+    val needUploadCount: Int,
+    val needPullCount: Int,
+    val failedCount: Int,
+)
+
 data class SyncOptions(
     val enableUpload: Boolean = true,
     val enablePull: Boolean = true,
@@ -342,6 +351,184 @@ class SyncRunner(
                 it.copy(
                     runState = SyncRunState.FAILED,
                     phase = "扫描失败：${t.message}",
+                )
+            }
+            throw t
+        } finally {
+            controller.activeApi = null
+        }
+    }
+
+    /**
+     * Immich-backup-style pre-check: computes local raw + payload SHA-1 for unlinked items and calls
+     * `POST /api/v1/assets/check-hashes` to link everything already in the cloud WITHOUT uploading
+     * or downloading any media, then refreshes the manifest diff so remaining upload/pull counts are exact.
+     */
+    suspend fun checkLocalDuplicatesOnly(
+        settings: SyncSettings,
+        existingPlan: SyncPlan?,
+        onLog: (String) -> Unit,
+    ): Pair<SyncPlan, HashCheckSummary> = withContext(Dispatchers.IO) {
+        val basePlan = existingPlan ?: scanAndPreview(settings, onLog)
+        controller.reset()
+        _progress.value = SyncProgress(
+            runState = SyncRunState.SCANNING,
+            phase = "正在本地计算哈希并与云端查重...",
+        )
+
+        val api = CoordinatorApi(
+            baseUrl = settings.serverUrl.trim(),
+            token = settings.syncToken.trim(),
+            maxConcurrency = settings.maxNetworkConcurrency,
+        ).also { controller.activeApi = it }
+
+        try {
+            val needHash = basePlan.uploadCandidates
+            val hashTotal = needHash.size
+            val linkedCounter = AtomicInteger(0)
+            val missingCounter = AtomicInteger(0)
+            val failedCounter = AtomicInteger(0)
+
+            if (hashTotal > 0) {
+                val hashedDone = AtomicInteger(0)
+                val budget = (Runtime.getRuntime().maxMemory() / (192L * 1024 * 1024)).toInt().coerceIn(1, 12)
+                val effectiveThreads = settings.hashConcurrency.coerceIn(1, budget)
+                val hashSem = Semaphore(effectiveThreads)
+                onLog("🔎 开始本地查重对账：${hashTotal} 项（${effectiveThreads} 线程流式 SHA-1，不上传不下载）...")
+                _progress.update {
+                    it.copy(
+                        runState = SyncRunState.RUNNING,
+                        phase = "本地查重中（不上传/不下载）",
+                        current = 0,
+                        total = hashTotal,
+                    )
+                }
+
+                for (chunk in needHash.chunked(200)) {
+                    controller.checkPauseOrCancel()
+                    val hashResults = coroutineScope {
+                        chunk.map { item ->
+                            async(Dispatchers.IO) {
+                                hashSem.withPermit {
+                                    controller.checkPauseOrCancel()
+                                    try {
+                                        val (sha1, payloadSha1) = gallery.computeRawAndPayloadSha1(item)
+                                        val done = hashedDone.incrementAndGet()
+                                        if (done % 10 == 0 || done == hashTotal) {
+                                            _progress.update {
+                                                it.copy(
+                                                    phase = "本地查重中（已匹配 ${linkedCounter.get()} 项）",
+                                                    current = done,
+                                                    total = hashTotal,
+                                                )
+                                            }
+                                        }
+                                        HashCheckItemDto(
+                                            localId = item.localId,
+                                            sha1 = sha1,
+                                            payloadSha1 = payloadSha1,
+                                            fileSize = item.fileSize,
+                                            modifiedAt = item.modifiedAtSeconds,
+                                        )
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (t: Throwable) {
+                                        failedCounter.incrementAndGet()
+                                        hashedDone.incrementAndGet()
+                                        onLog("⚠️ 哈希读取失败（${item.displayName}）：${t.message}")
+                                        null
+                                    }
+                                }
+                            }
+                        }.awaitAll().filterNotNull()
+                    }
+
+                    if (hashResults.isNotEmpty()) {
+                        val chk = withRetry(settings.maxRetries, "批量哈希查重", onLog) {
+                            api.checkHashes(settings.deviceId, hashResults)
+                        }
+                        val missingCount = chk.missingLocalIds.size
+                        missingCounter.addAndGet(missingCount)
+                        linkedCounter.addAndGet(hashResults.size - missingCount)
+                    }
+                }
+            } else {
+                onLog("✅ 所有本机照片均已与云端建立映射，无需重复查重")
+            }
+
+            // Re-submit lightweight manifest so pullSummary reflects the newly linked items immediately.
+            val complete = gallery.scanComplete && gallery.hasFullAccess() && basePlan.localItems.isNotEmpty()
+            val refreshedManifest = api.submitManifestGzip(
+                ManifestRequest(
+                    scanComplete = complete,
+                    deviceId = settings.deviceId,
+                    availableStorageBytes = basePlan.availableStorageBytes,
+                    items = basePlan.localItems.map {
+                        ManifestItemDto(
+                            localId = it.localId,
+                            fileSize = it.fileSize,
+                            modifiedAt = it.modifiedAtSeconds,
+                            takenAt = it.takenAtSeconds,
+                        )
+                    },
+                )
+            )
+
+            val remainUploads = refreshedManifest.needHashLocalIds.mapNotNull { basePlan.localById[it] }
+            val remainBytes = remainUploads.sumOf { it.fileSize }
+            val remainAlbums = remainUploads
+                .groupBy { it.bucketName?.trim()?.ifEmpty { null } }
+                .map { (name, list) ->
+                    val sortedNewest = list.sortedByDescending { it.takenAtSeconds }
+                    LocalAlbumSummary(
+                        albumName = name,
+                        count = sortedNewest.size,
+                        totalBytes = sortedNewest.sumOf { it.fileSize },
+                        coverUri = sortedNewest.firstOrNull()?.contentUri,
+                        items = sortedNewest,
+                    )
+                }
+                .sortedByDescending { it.count }
+
+            val pullPreview = if (refreshedManifest.pullSummary.missingCount > 0) {
+                api.pullBatch(settings.deviceId, limit = 30).items
+            } else {
+                emptyList()
+            }
+
+            val updatedPlan = basePlan.copy(
+                manifest = refreshedManifest,
+                uploadCandidates = remainUploads,
+                uploadCandidateBytes = remainBytes,
+                uploadAlbums = remainAlbums,
+                pullPreviewItems = pullPreview,
+            )
+
+            val summary = HashCheckSummary(
+                totalLocal = basePlan.localItems.size,
+                checkedCount = hashTotal,
+                linkedCount = linkedCounter.get(),
+                needUploadCount = remainUploads.size,
+                needPullCount = refreshedManifest.pullSummary.missingCount,
+                failedCount = failedCounter.get(),
+            )
+            onLog(
+                "✅ 查重完成：云端新匹配 ${summary.linkedCount} 项（免传免拉）· " +
+                    "真正待上传 ${summary.needUploadCount} 项 · 真正待拉取 ${summary.needPullCount} 项" +
+                    if (summary.failedCount > 0) " · 读取失败 ${summary.failedCount} 项" else ""
+            )
+            _progress.value = SyncProgress(
+                runState = SyncRunState.COMPLETED,
+                phase = "查重完成：已匹配 ${summary.linkedCount} 项，待传 ${summary.needUploadCount} / 待拉 ${summary.needPullCount}",
+                current = hashTotal,
+                total = hashTotal,
+            )
+            updatedPlan to summary
+        } catch (t: Throwable) {
+            _progress.update {
+                it.copy(
+                    runState = SyncRunState.FAILED,
+                    phase = "查重失败：${t.message}",
                 )
             }
             throw t

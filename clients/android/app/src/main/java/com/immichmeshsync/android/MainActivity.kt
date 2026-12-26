@@ -201,6 +201,7 @@ private fun ImmichMeshSyncApp(
 ) {
     var currentTab by remember { mutableStateOf(AppTab.SYNC) }
     var syncPlan by remember { mutableStateOf<SyncPlan?>(null) }
+    var lastHashSummary by remember { mutableStateOf<HashCheckSummary?>(null) }
     var syncOptions by remember { mutableStateOf(SyncOptions()) }
     var healthInfo by remember { mutableStateOf<HealthResponse?>(null) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
@@ -289,6 +290,33 @@ private fun ImmichMeshSyncApp(
                 }
             } catch (t: Throwable) {
                 appendLog("❌ 扫描预览失败：${t.message}")
+            } finally {
+                isScanning = false
+                activeJob = null
+                onKeepScreenOn(false)
+            }
+        }
+    }
+
+    fun triggerPreCheckDuplicates() {
+        if (isBusy) return
+        isScanning = true
+        activeJob = scope.launch {
+            if (settings.keepScreenOn) onKeepScreenOn(true)
+            try {
+                val (updatedPlan, summary) = runner.checkLocalDuplicatesOnly(
+                    settings = settings,
+                    existingPlan = syncPlan,
+                    onLog = ::appendLog,
+                )
+                syncPlan = updatedPlan
+                lastHashSummary = summary
+                syncOptions = syncOptions.copy(
+                    selectedPullAlbums = null,
+                    selectedUploadAlbums = null,
+                )
+            } catch (t: Throwable) {
+                appendLog("❌ 查重对账失败：${t.message}")
             } finally {
                 isScanning = false
                 activeJob = null
@@ -615,12 +643,14 @@ private fun ImmichMeshSyncApp(
                     progress = progress,
                     healthInfo = healthInfo,
                     syncPlan = syncPlan,
+                    lastHashSummary = lastHashSummary,
                     isSyncActive = isSyncActive,
                     isPausedRequested = isPausedRequested,
                     isBusy = isBusy,
                     hasAllFilesAccess = hasAllFilesAccess,
                     recentLogs = logs.takeLast(6),
                     onScanPreview = { triggerScanPreview(jumpToPreview = true) },
+                    onCheckDuplicates = ::triggerPreCheckDuplicates,
                     onQuickSync = { triggerExecuteSync(useExistingPlan = syncPlan, options = syncOptions) },
                     onPause = {
                         runner.controller.pause()
@@ -734,12 +764,14 @@ private fun SyncDashboardTab(
     progress: SyncProgress,
     healthInfo: HealthResponse?,
     syncPlan: SyncPlan?,
+    lastHashSummary: HashCheckSummary?,
     isSyncActive: Boolean,
     isPausedRequested: Boolean,
     isBusy: Boolean,
     hasAllFilesAccess: Boolean,
     recentLogs: List<String>,
     onScanPreview: () -> Unit,
+    onCheckDuplicates: () -> Unit,
     onQuickSync: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
@@ -881,6 +913,82 @@ private fun SyncDashboardTab(
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(if (syncPlan != null) "按预览同步" else "一键同步")
+                }
+            }
+            OutlinedButton(
+                onClick = onCheckDuplicates,
+                enabled = !isBusy,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(vertical = 12.dp),
+            ) {
+                Icon(Icons.Rounded.CloudDone, contentDescription = null, modifier = Modifier.size(19.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("先查重对账（只算哈希绑定，不传不拉）")
+            }
+            lastHashSummary?.let { hs ->
+                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "云端查重结果",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                "本机共 ${hs.totalLocal} 项",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "${hs.linkedCount}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Text("云端已匹配", style = MaterialTheme.typography.labelSmall)
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "${hs.needUploadCount}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text("真正待上传", style = MaterialTheme.typography.labelSmall)
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "${hs.needPullCount}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text("真正待拉取", style = MaterialTheme.typography.labelSmall)
+                            }
+                            if (hs.failedCount > 0) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "${hs.failedCount}",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                    Text("读取失败", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         } else {
