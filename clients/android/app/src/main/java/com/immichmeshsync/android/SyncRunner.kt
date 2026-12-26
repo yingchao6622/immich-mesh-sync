@@ -42,7 +42,7 @@ data class HashCheckSummary(
     val checkedCount: Int,
     val linkedCount: Int,
     val needUploadCount: Int,
-    val needPullCount: Int,
+    val needPullCount: Long,
     val failedCount: Int,
 )
 
