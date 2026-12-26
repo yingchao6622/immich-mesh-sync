@@ -767,6 +767,8 @@ pub struct TimeFixBulkJobStatus {
     pub companion_updated_count: usize,
     pub failed_count: usize,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
 }
 
@@ -822,6 +824,9 @@ pub struct DedupAssetItem {
     pub has_time_anomaly: bool,
     pub keep: bool,
     pub decision_reason: String,
+    /// Scan-time raw SHA-1 (40-char hex when indexed) used to guard T1–T3 against mid-scan replacement.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_sha1: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -846,6 +851,12 @@ pub struct DedupScanResponse {
     pub total_matched: usize,
     #[serde(default)]
     pub eligible_matched: usize,
+    #[serde(default)]
+    pub eligible_trash_assets: usize,
+    #[serde(default)]
+    pub eligible_reclaimable_bytes: i64,
+    #[serde(default)]
+    pub eligible_album_migrations: usize,
     pub items: Vec<DedupGroup>,
 }
 
@@ -859,6 +870,9 @@ pub struct DedupExecuteRequest {
     /// If true, execute all currently cached groups matching `tier`/`media_type`/`q`
     #[serde(default)]
     pub apply_all_filtered: bool,
+    /// Optional cap for trial runs when `apply_all_filtered` is true (e.g. first 10 groups).
+    #[serde(default)]
+    pub max_groups: Option<usize>,
     pub tier: Option<String>,
     pub media_type: Option<String>,
     pub q: Option<String>,
@@ -886,6 +900,8 @@ pub struct DedupJobStatus {
     pub albums_migrated_count: usize,
     pub failed_count: usize,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
 }
 

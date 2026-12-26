@@ -675,6 +675,7 @@
             <button id="ddIgnored" class="btn sm">已忽略分组</button>
             <button id="ddHistory" class="btn sm">操作记录</button>
             <button id="ddExport" class="btn sm">导出当前页</button>
+            <button id="ddTrialBtn" class="btn sm" disabled>先试跑 10 组</button>
             <button id="ddExecAllBtn" class="btn" disabled>先选上方分类再一键全清</button>
           </div>
         </div>
@@ -2299,6 +2300,9 @@
     const DD_PAGE_SIZE = 30;
     let ddTotalMatched = 0;
     let ddEligibleMatched = 0;
+    let ddEligibleTrashAssets = 0;
+    let ddEligibleBytes = 0;
+    let ddEligibleMigrations = 0;
     let ddItems = [];
     let ddSelected = new Set();
     let ddSearchTimer = null;
@@ -2339,14 +2343,20 @@
         (cnt > 1 && selected.some(g => g.customKeep));
       const tierLabel = DD_TIER_LABELS[ddTier];
       const execAllBtn = $("ddExecAllBtn");
+      const trialBtn = $("ddTrialBtn");
       if (!tierLabel) {
         execAllBtn.textContent = "先选上方分类再一键全清";
         execAllBtn.disabled = true;
+        trialBtn.disabled = true;
+        trialBtn.textContent = "先试跑 10 组";
       } else {
         const skippedProtected = Math.max(0, ddTotalMatched - ddEligibleMatched);
         const suffix = skippedProtected > 0 ? `，自动跳过 ${skippedProtected} 组实况` : "";
         execAllBtn.textContent = `一键清理全部「${tierLabel}」（${ddEligibleMatched.toLocaleString()} 组${suffix}）`;
-        execAllBtn.disabled = !ddSnapshot || !ddEligibleMatched || ddItems.some(g => g.customKeep);
+        const disabled = !ddSnapshot || !ddEligibleMatched || ddItems.some(g => g.customKeep);
+        execAllBtn.disabled = disabled;
+        trialBtn.disabled = disabled;
+        trialBtn.textContent = `先试跑 ${Math.min(10, ddEligibleMatched)} 组`;
       }
     }
 
@@ -2637,6 +2647,9 @@
         $("ddCntT0").textContent = data.summary.t0_groups.toLocaleString();
         ddTotalMatched = data.total_matched;
         ddEligibleMatched = typeof data.eligible_matched === "number" ? data.eligible_matched : data.total_matched;
+        ddEligibleTrashAssets = typeof data.eligible_trash_assets === "number" ? data.eligible_trash_assets : 0;
+        ddEligibleBytes = typeof data.eligible_reclaimable_bytes === "number" ? data.eligible_reclaimable_bytes : 0;
+        ddEligibleMigrations = typeof data.eligible_album_migrations === "number" ? data.eligible_album_migrations : 0;
         if (!resetPage && ddPageOffset > 0 && ddPageOffset >= ddTotalMatched) {
           ddPageOffset = Math.max(0, Math.floor((ddTotalMatched - 1) / DD_PAGE_SIZE) * DD_PAGE_SIZE);
           return loadDedupScan(false, false);
@@ -2682,9 +2695,18 @@
         };
         if (st.running || (st.total_groups > 0 && st.finished_at)) {
           banner.classList.remove("hidden");
-          const pct = st.total_trash_assets > 0 ? Math.min(100, Math.round(((st.trashed_count + st.failed_count) / st.total_trash_assets) * 100)) : 0;
+          const doneAssets = st.trashed_count + st.failed_count;
+          const pct = st.total_trash_assets > 0 ? Math.min(100, Math.round((doneAssets / st.total_trash_assets) * 100)) : 0;
           $("ddJobFill").style.width = `${pct}%`;
-          $("ddJobStats").textContent = `已清理 ${st.trashed_count} / ${st.total_trash_assets} 项（迁移相册 ${st.albums_migrated_count} 次，失败 ${st.failed_count}）`;
+          let etaSuffix = "";
+          if (st.running && !st.paused && st.started_at && st.processed_groups > 0 && st.total_groups > st.processed_groups) {
+            const elapsedSec = Math.max(1, Math.floor(Date.now() / 1000) - st.started_at);
+            const ratePerMin = (st.processed_groups / elapsedSec) * 60;
+            const remainSec = Math.round(((st.total_groups - st.processed_groups) * elapsedSec) / st.processed_groups);
+            const etaText = remainSec >= 60 ? `约 ${Math.ceil(remainSec / 60)} 分钟` : `约 ${remainSec} 秒`;
+            etaSuffix = ` · ${ratePerMin.toFixed(1)} 组/分 · 预计剩余 ${etaText}`;
+          }
+          $("ddJobStats").textContent = `已处理 ${st.processed_groups} / ${st.total_groups} 组 · 清理 ${st.trashed_count} / ${st.total_trash_assets} 项（迁相册 ${st.albums_migrated_count}，失败 ${st.failed_count}）${etaSuffix}`;
           $("ddJobText").textContent = st.cancelled ? (st.running ? "正在停止" : "已停止剩余清理") :
             st.paused ? "已请求暂停，将在组间等待" : st.last_error ? "⚠️ " + st.last_error : st.running
             ? "安全去重清理后台执行中（500 条/批移入 Immich 回收站）..."
@@ -2790,8 +2812,8 @@
     $("ddExport").onclick = () => {
       if (ddSnapshot) downloadJson("dedup-page.json", { ...ddSnapshot, groups: ddItems });
     };
-    async function runDedupExecute(applyAllFiltered) {
-      if (!ddSnapshot || $(applyAllFiltered ? "ddExecAllBtn" : "ddExecSelBtn").disabled) return;
+    async function runDedupExecute(applyAllFiltered, maxGroups = null) {
+      if (!ddSnapshot || $(applyAllFiltered ? (maxGroups ? "ddTrialBtn" : "ddExecAllBtn") : "ddExecSelBtn").disabled) return;
       const selected = ddItems.filter(g => ddSelected.has(g.group_id));
       const tierLabel = DD_TIER_LABELS[ddTier] || ddTier;
       const extraNote = (ddTier === "t2" || ddTier === "t3")
@@ -2799,18 +2821,27 @@
         : "实况照片会自动跳过保护。";
       const migrateAlbums = $("ddMigrateAlbumsChk").checked;
       const migNote = migrateAlbums ? "，并在删前自动迁移相册" : "（未开启相册迁移）";
+      const trialCount = maxGroups ? Math.min(maxGroups, ddEligibleMatched) : ddEligibleMatched;
+      const summaryLine = (!maxGroups && ddEligibleTrashAssets > 0)
+        ? `（共 ${ddEligibleTrashAssets.toLocaleString()} 张冗余副本，预计释放 ${fmtBytes(ddEligibleBytes)}，需迁移相册 ${ddEligibleMigrations.toLocaleString()} 次）`
+        : "";
       const details = applyAllFiltered
-        ? `即将把「${tierLabel}」下全部 ${ddEligibleMatched.toLocaleString()} 组可清理分组的冗余副本移入 Immich 回收站${migNote}。\n${extraNote}`
+        ? maxGroups
+          ? `即将先试跑「${tierLabel}」的前 ${trialCount} 组可清理分组${migNote}，跑完可先到 Immich 抽查效果。\n${extraNote}`
+          : `即将把「${tierLabel}」下全部 ${ddEligibleMatched.toLocaleString()} 组可清理分组的冗余副本移入 Immich 回收站${summaryLine}${migNote}。\n${extraNote}`
         : selected.slice(0, 5).map(g => `保留 ${g.items.find(m => m.keep).original_filename}，移入回收站 ${g.trash_asset_ids.length} 项，迁移 ${g.albums_to_migrate.length} 个相册`).join("\n")
           + (selected.length > 5 ? `\n…等共 ${selected.length} 组` : "");
       const countText = applyAllFiltered
-        ? `「${tierLabel}」全部 ${ddEligibleMatched.toLocaleString()} 组`
+        ? maxGroups
+          ? `「${tierLabel}」试跑前 ${trialCount} 组`
+          : `「${tierLabel}」全部 ${ddEligibleMatched.toLocaleString()} 组`
         : `已勾选的 ${ddSelected.size} 组`;
       if (!confirm(`确认处理 ${countText}？\n${details}\n不会永久删除，恢复期限以 Immich 回收站设置为准。`)) return;
       const payload = {
         ...ddSnapshot,
         group_ids: applyAllFiltered ? [] : [...ddSelected],
         apply_all_filtered: applyAllFiltered,
+        max_groups: applyAllFiltered && maxGroups ? maxGroups : null,
         keep_asset_id: !applyAllFiltered && selected.length === 1 ? selected[0].customKeep : null,
         migrate_albums: migrateAlbums,
       };
@@ -2830,6 +2861,7 @@
     }
 
     $("ddExecSelBtn").addEventListener("click", () => runDedupExecute(false));
+    $("ddTrialBtn").addEventListener("click", () => runDedupExecute(true, 10));
     $("ddExecAllBtn").addEventListener("click", () => runDedupExecute(true));
 
     if (authToken) {

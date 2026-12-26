@@ -4837,6 +4837,9 @@ async fn t1_batch_apply_all_skips_protected_live_photos_and_multi_group_selectio
     let scan2: coordinator::models::DedupScanResponse = serde_json::from_value(scan2_val).unwrap();
     assert_eq!(scan2.total_matched, 3);
     assert_eq!(scan2.eligible_matched, 2);
+    assert_eq!(scan2.eligible_trash_assets, 2);
+    assert_eq!(scan2.eligible_reclaimable_bytes, 1_000_000);
+    assert_eq!(scan2.eligible_album_migrations, 0);
     let (st, _) = send_json(
         &app,
         "POST",
@@ -4870,4 +4873,176 @@ async fn t1_batch_apply_all_skips_protected_live_photos_and_multi_group_selectio
     assert_eq!(got_trashed, vec!["t1-1b", "t1-2b", "t2-1b", "t2-2b"]);
     // 2 T2 groups batched into 1 DELETE + 2 T1 groups batched into 1 DELETE = 2 HTTP calls total!
     assert_eq!(delete_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn t1_trial_run_caps_groups_and_blocks_mutated_raw_sha1() {
+    let mutate_g2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mutate_g2_c = mutate_g2.clone();
+    let trashed: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let trashed_c = trashed.clone();
+
+    let mock = Router::new()
+        .route("/api/duplicates", get(|| async { Json(json!([])) }))
+        .route("/api/albums", get(|| async { Json(json!([])) }))
+        .route(
+            "/api/assets/{id}",
+            get(move |axum::extract::Path(id): axum::extract::Path<String>| {
+                let mutate_g2_c = mutate_g2_c.clone();
+                async move {
+                    let checksum = match id.as_str() {
+                        "tr-1a" => "1".repeat(40),
+                        "tr-1b" => "2".repeat(40),
+                        "tr-2a" => {
+                            if mutate_g2_c.load(std::sync::atomic::Ordering::SeqCst) {
+                                "f".repeat(40)
+                            } else {
+                                "3".repeat(40)
+                            }
+                        }
+                        "tr-2b" => "4".repeat(40),
+                        _ => "0".repeat(40),
+                    };
+                    Json(json!({
+                        "id": id,
+                        "originalFileName": format!("{id}.jpg"),
+                        "type": "IMAGE",
+                        "checksum": checksum,
+                        "fileCreatedAt": "2025-05-01T04:00:00Z",
+                        "localDateTime": "2025-05-01T12:00:00+08:00",
+                        "isTrashed": false,
+                        "isArchived": false,
+                        "exifInfo": { "fileSizeInByte": 500000, "exifImageWidth": 4000, "exifImageHeight": 3000 }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/assets",
+            axum::routing::delete(move |Json(body): Json<serde_json::Value>| {
+                let trashed_c = trashed_c.clone();
+                async move {
+                    assert_ne!(body["force"].as_bool(), Some(true));
+                    if let Some(ids) = body["ids"].as_array() {
+                        let mut g = trashed_c.lock().unwrap();
+                        for id in ids {
+                            if let Some(s) = id.as_str() {
+                                g.push(s.to_string());
+                            }
+                        }
+                    }
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(base_url, &tmp);
+    let store = engine.store.clone();
+    let now = chrono::Utc::now().timestamp();
+
+    for (id, raw_char, payload_char) in [
+        ("tr-1a", '1', 'a'),
+        ("tr-1b", '2', 'a'),
+        ("tr-2a", '3', 'b'),
+        ("tr-2b", '4', 'b'),
+    ] {
+        store
+            .upsert_asset(&AssetRecord {
+                immich_asset_id: id.into(),
+                raw_sha1: std::iter::repeat_n(raw_char, 40).collect(),
+                media_type: MediaType::Image,
+                mime_type: "image/jpeg".into(),
+                original_filename: format!("{id}.jpg"),
+                file_size: 500_000,
+                canonical_taken_at: now - 1000,
+                tz_offset_seconds: Some(28800),
+                exif_status: ExifStatus::Ok,
+                global_status: GlobalStatus::Active,
+                album_name: None,
+                live_photo_video_id: None,
+                updated_at: now,
+            })
+            .unwrap();
+        let psha: String = std::iter::repeat_n(payload_char, 40).collect();
+        store
+            .upsert_hash_alias(
+                &psha,
+                id,
+                coordinator::models::HashAliasKind::ImagePayload,
+                now,
+            )
+            .unwrap();
+    }
+
+    let (st, scan_val) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/dedup/scan?refresh=true&tier=t1",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let scan: coordinator::models::DedupScanResponse = serde_json::from_value(scan_val).unwrap();
+    assert_eq!(scan.eligible_matched, 2);
+
+    // 1. Trial run with max_groups=1 executes only 1 group and keeps cache for the remaining group
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/dedup/execute",
+        json!({"apply_all_filtered": true, "tier": "t1", "max_groups": 1, "scan_id": scan.scan_id}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while engine.dedup_job_status().running {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(engine.dedup_job_status().total_groups, 1);
+    assert_eq!(engine.dedup_job_status().trashed_count, 1);
+    assert!(engine.dedup_job_status().started_at.is_some());
+
+    // 2. Simulate tr-2a raw file replacement on Immich after scan -> must be blocked!
+    mutate_g2.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (st, scan2_val) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/dedup/scan?tier=t1",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let scan2: coordinator::models::DedupScanResponse = serde_json::from_value(scan2_val).unwrap();
+    assert_eq!(scan2.eligible_matched, 1);
+
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/dedup/execute",
+        json!({"apply_all_filtered": true, "tier": "t1", "scan_id": scan2.scan_id}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while engine.dedup_job_status().running {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let final_st = engine.dedup_job_status();
+    assert_eq!(final_st.trashed_count, 0);
+    assert_eq!(final_st.failed_count, 1);
+    assert_eq!(
+        store.get_asset("tr-2b").unwrap().unwrap().global_status,
+        GlobalStatus::Active
+    );
+    assert_eq!(trashed.lock().unwrap().len(), 1);
 }
