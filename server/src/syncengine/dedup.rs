@@ -43,6 +43,7 @@ struct CandidateMeta {
     exif_status: ExifStatus,
     albums: Vec<DedupAlbumRef>,
     has_time_anomaly: bool,
+    raw_sha1: String,
 }
 
 fn is_generic_short_counter_filename(lower: &str) -> bool {
@@ -200,6 +201,7 @@ fn build_dedup_group(
                 has_time_anomaly: m.has_time_anomaly,
                 keep,
                 decision_reason,
+                raw_sha1: m.raw_sha1,
             }
         })
         .collect();
@@ -344,7 +346,18 @@ impl SyncEngine {
             query.q.as_deref(),
         );
         let total_matched = filtered.len();
-        let eligible_matched = filtered.iter().filter(|g| !g.protected).count();
+        let mut eligible_matched = 0usize;
+        let mut eligible_trash_assets = 0usize;
+        let mut eligible_reclaimable_bytes = 0i64;
+        let mut eligible_album_migrations = 0usize;
+        for g in &filtered {
+            if !g.protected {
+                eligible_matched += 1;
+                eligible_trash_assets += g.trash_asset_ids.len();
+                eligible_reclaimable_bytes += g.reclaimable_bytes;
+                eligible_album_migrations += g.albums_to_migrate.len();
+            }
+        }
         let limit = query.limit.unwrap_or(30).clamp(1, 200);
         let offset = query.offset.unwrap_or(0);
         let items = filtered
@@ -359,6 +372,9 @@ impl SyncEngine {
             summary,
             total_matched,
             eligible_matched,
+            eligible_trash_assets,
+            eligible_reclaimable_bytes,
+            eligible_album_migrations,
             items,
         })
     }
@@ -422,6 +438,7 @@ impl SyncEngine {
                 exif_status: row.exif_status,
                 albums,
                 has_time_anomaly,
+                raw_sha1: row.raw_sha1.clone(),
             }
         };
 
@@ -463,6 +480,7 @@ impl SyncEngine {
                     exif_status,
                     albums,
                     has_time_anomaly,
+                    raw_sha1: db_row.map(|r| r.raw_sha1.clone()).unwrap_or_default(),
                 }
             };
 
@@ -805,7 +823,7 @@ impl SyncEngine {
                     "请先选择具体分类再执行一键全部清理".into(),
                 ));
             }
-            filter_dedup_groups(
+            let mut matched: Vec<DedupGroup> = filter_dedup_groups(
                 &cache.groups,
                 Some(tier_norm.as_str()),
                 req.media_type.as_deref(),
@@ -814,7 +832,11 @@ impl SyncEngine {
             .into_iter()
             .filter(|g| !g.protected)
             .cloned()
-            .collect()
+            .collect();
+            if let Some(limit) = req.max_groups {
+                matched.truncate(limit.max(1));
+            }
+            matched
         } else {
             let id_set: HashSet<&str> = req.group_ids.iter().map(String::as_str).collect();
             cache
@@ -888,6 +910,7 @@ impl SyncEngine {
             migration_failed_count: 0,
             failed_count: 0,
             last_error: None,
+            started_at: Some(Utc::now().timestamp()),
             finished_at: None,
         };
         if let Ok(mut guard) = self.dedup_job_status.write() {
@@ -896,7 +919,7 @@ impl SyncEngine {
 
         let engine = Arc::clone(self);
         let scan = cache.id.clone();
-        if req.apply_all_filtered {
+        if req.apply_all_filtered && req.max_groups.is_none() {
             self.dedup_cache
                 .write()
                 .map_err(|_| AppError::Internal("cache lock".into()))?
@@ -976,6 +999,15 @@ impl SyncEngine {
                     return Err(AppError::Conflict("原始哈希不匹配".into()));
                 }
                 raw = Some(asset.raw_sha1);
+            } else if item.raw_sha1.len() == 40
+                && item.raw_sha1.bytes().all(|b| b.is_ascii_hexdigit())
+                && asset.raw_sha1.len() == 40
+                && asset.raw_sha1.bytes().all(|b| b.is_ascii_hexdigit())
+                && !asset.raw_sha1.eq_ignore_ascii_case(&item.raw_sha1)
+            {
+                return Err(AppError::Conflict(format!(
+                    "资产 {id} 原文件在扫描后已变化，请重新扫描"
+                )));
             }
         }
         Ok(())
@@ -1563,6 +1595,7 @@ impl SyncEngine {
             companion_updated_count: 0,
             failed_count: 0,
             last_error: None,
+            started_at: Some(Utc::now().timestamp()),
             finished_at: None,
         };
         if let Ok(mut st) = self.time_fix_bulk_status.write() {
