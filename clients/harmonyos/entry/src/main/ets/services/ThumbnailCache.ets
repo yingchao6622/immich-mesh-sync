@@ -6,6 +6,22 @@ import { CoordinatorApi } from './CoordinatorApi';
 const MAX_MEMORY_ENTRIES: number = 120;
 const MAX_CONCURRENT_LOADS: number = 6;
 
+const MAX_DISK_CACHE_BYTES: number = 512 * 1024 * 1024;
+const TRIM_TARGET_DISK_BYTES: number = 400 * 1024 * 1024;
+const TRIM_CHECK_INTERVAL: number = 25;
+
+class DiskThumbEntry {
+  path: string;
+  size: number;
+  mtime: number;
+
+  constructor(path: string, size: number, mtime: number) {
+    this.path = path;
+    this.size = size;
+    this.mtime = mtime;
+  }
+}
+
 export class ThumbnailCache {
   private context: common.UIAbilityContext;
   private api: CoordinatorApi;
@@ -14,6 +30,8 @@ export class ThumbnailCache {
   private thumbDir: string;
   private activeLoads: number = 0;
   private waitQueue: (() => void)[] = [];
+  private writesSinceTrim: number = 0;
+  private isTrimming: boolean = false;
 
   constructor(context: common.UIAbilityContext, api: CoordinatorApi) {
     this.context = context;
@@ -44,6 +62,51 @@ export class ThumbnailCache {
     const next: (() => void) | undefined = this.waitQueue.shift();
     if (next !== undefined) {
       next();
+    }
+  }
+
+  private maybeTrimDiskCache(): void {
+    this.writesSinceTrim++;
+    if (this.writesSinceTrim < TRIM_CHECK_INTERVAL || this.isTrimming) {
+      return;
+    }
+    this.writesSinceTrim = 0;
+    this.isTrimming = true;
+    try {
+      const names: string[] = fileIo.listFileSync(this.thumbDir);
+      const entries: DiskThumbEntry[] = [];
+      let totalBytes: number = 0;
+      for (let i: number = 0; i < names.length; i++) {
+        const fullPath: string = `${this.thumbDir}/${names[i]}`;
+        try {
+          const st: fileIo.Stat = fileIo.statSync(fullPath);
+          if (st.isFile()) {
+            totalBytes += st.size;
+            entries.push(new DiskThumbEntry(fullPath, st.size, st.mtime));
+          }
+        } catch (_) {
+          // ignore entry racing with delete
+        }
+      }
+      if (totalBytes <= MAX_DISK_CACHE_BYTES) {
+        return;
+      }
+      entries.sort((a: DiskThumbEntry, b: DiskThumbEntry) => a.mtime - b.mtime);
+      for (let i: number = 0; i < entries.length; i++) {
+        if (totalBytes <= TRIM_TARGET_DISK_BYTES) {
+          break;
+        }
+        try {
+          fileIo.unlinkSync(entries[i].path);
+          totalBytes -= entries[i].size;
+        } catch (_) {
+          // ignore unlink error
+        }
+      }
+    } catch (_) {
+      // ignore trim failure
+    } finally {
+      this.isTrimming = false;
     }
   }
 
@@ -162,6 +225,7 @@ export class ThumbnailCache {
       } finally {
         fileIo.closeSync(f);
       }
+      this.maybeTrimDiskCache();
     } catch (_) {
       // ignore disk cache write failure
     }

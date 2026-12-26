@@ -9,6 +9,12 @@ final class ThumbnailLoader {
     private let memoryCache = NSCache<NSString, UIImage>()
     private let diskCacheDir: URL
     private let imageManager = PHCachingImageManager()
+    private let trimQueue = DispatchQueue(label: "ims.thumb.trim", qos: .utility)
+    private let trimLock = NSLock()
+    private var writesSinceTrim = 0
+    private var isTrimming = false
+    private let maxDiskCacheBytes: Int64 = 512 * 1024 * 1024
+    private let trimTargetDiskBytes: Int64 = 400 * 1024 * 1024
 
     init(api: CoordinatorApi) {
         self.api = api
@@ -19,6 +25,54 @@ final class ThumbnailLoader {
             ?? FileManager.default.temporaryDirectory
         self.diskCacheDir = caches.appendingPathComponent("ims_thumb_cache", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
+    }
+
+    private func scheduleTrimIfNeeded() {
+        var shouldTrim = false
+        trimLock.lock()
+        writesSinceTrim += 1
+        if writesSinceTrim >= 25 && !isTrimming {
+            writesSinceTrim = 0
+            isTrimming = true
+            shouldTrim = true
+        }
+        trimLock.unlock()
+        guard shouldTrim else { return }
+
+        let dir = diskCacheDir
+        let maxBytes = maxDiskCacheBytes
+        let targetBytes = trimTargetDiskBytes
+        trimQueue.async { [weak self] in
+            defer {
+                guard let self else { return }
+                self.trimLock.lock()
+                self.isTrimming = false
+                self.trimLock.unlock()
+            }
+            let fm = FileManager.default
+            let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+            guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else {
+                return
+            }
+            var entries: [(url: URL, size: Int64, mtime: Date)] = []
+            var total: Int64 = 0
+            for url in urls {
+                guard let vals = try? url.resourceValues(forKeys: Set(keys)),
+                      vals.isRegularFile == true else { continue }
+                let size = Int64(vals.fileSize ?? 0)
+                let mtime = vals.contentModificationDate ?? .distantPast
+                total += size
+                entries.append((url, size, mtime))
+            }
+            guard total > maxBytes else { return }
+            entries.sort { $0.mtime < $1.mtime }
+            for entry in entries {
+                if total <= targetBytes { break }
+                if (try? fm.removeItem(at: entry.url)) != nil {
+                    total -= entry.size
+                }
+            }
+        }
     }
 
     func cachedRemote(assetId: String, size: String) -> UIImage? {
@@ -36,9 +90,15 @@ final class ThumbnailLoader {
 
         let data: Data?
         if let diskData = try? Data(contentsOf: diskURL), !diskData.isEmpty {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: diskURL.path),
+               let mtime = attrs[.modificationDate] as? Date,
+               Date().timeIntervalSince(mtime) > 60 {
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: diskURL.path)
+            }
             data = diskData
         } else if let fetched = await api.fetchThumbnailBytes(assetId: assetId, size: size) {
             try? fetched.write(to: diskURL, options: .atomic)
+            scheduleTrimIfNeeded()
             data = fetched
         } else {
             data = nil

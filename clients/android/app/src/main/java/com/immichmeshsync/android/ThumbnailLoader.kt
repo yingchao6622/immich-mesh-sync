@@ -44,6 +44,8 @@ class ThumbnailLoader(
     private val cacheDir: File = File(context.cacheDir, "thumb_cache").apply { mkdirs() }
     private val netSemaphore = Semaphore(10)
     private val localSemaphore = Semaphore(6)
+    private val writesSinceTrim = java.util.concurrent.atomic.AtomicInteger(0)
+    private val isTrimming = java.util.concurrent.atomic.AtomicBoolean(false)
 
     // 48 MiB memory budget measured in KiB
     private val memoryCache = object : LruCache<String, ImageBitmap>(48 * 1024) {
@@ -51,6 +53,30 @@ class ThumbnailLoader(
             return ((value.width.toLong() * value.height.toLong() * 4L) / 1024L)
                 .toInt()
                 .coerceAtLeast(1)
+        }
+    }
+
+    private fun maybeTrimDiskCache() {
+        if (writesSinceTrim.incrementAndGet() < 25) return
+        if (!isTrimming.compareAndSet(false, true)) return
+        writesSinceTrim.set(0)
+        try {
+            val files = cacheDir.listFiles() ?: return
+            var totalBytes = 0L
+            for (f in files) {
+                if (f.isFile) totalBytes += f.length()
+            }
+            if (totalBytes <= MAX_DISK_CACHE_BYTES) return
+            val sorted = files.filter { it.isFile }.sortedBy { it.lastModified() }
+            for (f in sorted) {
+                if (totalBytes <= TRIM_TARGET_DISK_BYTES) break
+                val len = f.length()
+                if (runCatching { f.delete() }.getOrDefault(false)) {
+                    totalBytes -= len
+                }
+            }
+        } finally {
+            isTrimming.set(false)
         }
     }
 
@@ -65,13 +91,20 @@ class ThumbnailLoader(
             val diskFile = File(cacheDir, safeName)
 
             val bytes: ByteArray = if (diskFile.exists() && diskFile.length() > 0L) {
+                val now = System.currentTimeMillis()
+                if (now - diskFile.lastModified() > 60_000L) {
+                    runCatching { diskFile.setLastModified(now) }
+                }
                 runCatching { diskFile.readBytes() }.getOrNull()
             } else {
                 null
             } ?: netSemaphore.withPermit {
                 val fetched = runCatching { api.fetchThumbnailBytes(assetId, size) }.getOrNull()
                 if (fetched != null && fetched.isNotEmpty()) {
-                    runCatching { diskFile.writeBytes(fetched) }
+                    runCatching {
+                        diskFile.writeBytes(fetched)
+                        maybeTrimDiskCache()
+                    }
                 }
                 fetched
             } ?: return@withContext null
@@ -82,6 +115,11 @@ class ThumbnailLoader(
             memoryCache.put(cacheKey, img)
             img
         }
+    }
+
+    companion object {
+        private const val MAX_DISK_CACHE_BYTES: Long = 512L * 1024L * 1024L
+        private const val TRIM_TARGET_DISK_BYTES: Long = 400L * 1024L * 1024L
     }
 
     suspend fun loadLocal(uri: Uri, targetPx: Int = 360): ImageBitmap? {

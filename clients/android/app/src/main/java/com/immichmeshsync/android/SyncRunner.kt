@@ -204,6 +204,11 @@ class SyncRunner(
         }
     }
 
+    private fun isNonRetryableError(t: Throwable): Boolean {
+        val msg = t.message ?: return false
+        return NON_RETRYABLE_HTTP_REGEX.containsMatchIn(msg)
+    }
+
     private suspend fun <T> withRetry(
         maxRetries: Int,
         label: String,
@@ -218,18 +223,18 @@ class SyncRunner(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                if (attempt >= maxRetries) throw t
+                if (isNonRetryableError(t) || attempt >= maxRetries) throw t
                 attempt++
-                val backoffMs = when (attempt) {
-                    1 -> 1000L
-                    2 -> 3000L
-                    else -> 6000L
-                }
-                onLog("⚠️ $label 失败（第 $attempt/$maxRetries 次重试，${backoffMs / 1000}s 后）：${t.message}")
+                val expMs = minOf(15_000L, 1000L shl (attempt - 1).coerceAtMost(4))
+                val jitterMs = kotlin.random.Random.nextLong(0L, 400L)
+                val backoffMs = expMs + jitterMs
+                onLog("⚠️ $label 失败（第 $attempt/$maxRetries 次重试，${String.format("%.1f", backoffMs / 1000.0)}s 后）：${t.message}")
                 delay(backoffMs)
             }
         }
     }
+
+    private val NON_RETRYABLE_HTTP_REGEX = Regex("""\bHTTP\s+(400|401|403|404|405|409|413|422)\b|\((400|401|403|404|405|409|413|422)\)""")
 
     /**
      * Preview registers the device, recovers verified pending receipts and computes a manifest diff,
