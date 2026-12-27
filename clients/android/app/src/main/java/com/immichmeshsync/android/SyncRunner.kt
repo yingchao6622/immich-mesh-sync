@@ -391,8 +391,9 @@ class SyncRunner(
 
             if (hashTotal > 0) {
                 val hashedDone = AtomicInteger(0)
-                val budget = (Runtime.getRuntime().maxMemory() / (192L * 1024 * 1024)).toInt().coerceIn(1, 12)
-                val effectiveThreads = settings.hashConcurrency.coerceIn(1, budget)
+                // ImageHashes uses a fixed 64 KiB streaming buffer (256 KiB for raw SHA-1), so
+                // threads don't need a 192 MiB heap reservation each.
+                val effectiveThreads = settings.hashConcurrency.coerceIn(1, 12)
                 val hashSem = Semaphore(effectiveThreads)
                 onLog("🔎 开始本地查重对账：${hashTotal} 项（${effectiveThreads} 线程流式 SHA-1，不上传不下载）...")
                 _progress.update {
@@ -452,6 +453,8 @@ class SyncRunner(
                         linkedCounter.addAndGet(hashResults.size - missingCount)
                     }
                 }
+            } else if (basePlan.localItems.isEmpty()) {
+                onLog("⚠️ 未读取到任何本机照片，请先到「设置」授予完整照片与视频权限后再查重")
             } else {
                 onLog("✅ 所有本机照片均已与云端建立映射，无需重复查重")
             }
@@ -653,10 +656,10 @@ class SyncRunner(
                 } else {
                 val hashTotal = needHash.size
                 val hashedDone = AtomicInteger(0)
-                val budget = (Runtime.getRuntime().maxMemory() / (192L * 1024 * 1024)).toInt().coerceIn(1, 12)
-                val hashSem = Semaphore(settings.hashConcurrency.coerceIn(1, budget))
-                onLog("⚡ 使用 ${settings.hashConcurrency.coerceIn(1, budget)} 线程计算 ${hashTotal} 项流式 SHA-1（含去 EXIF 图像流指纹）并查重...")
-                updateProgress("多线程计算 SHA-1（${settings.hashConcurrency}线程）", 0, hashTotal)
+                val effectiveHashThreads = settings.hashConcurrency.coerceIn(1, 12)
+                val hashSem = Semaphore(effectiveHashThreads)
+                onLog("⚡ 使用 ${effectiveHashThreads} 线程计算 ${hashTotal} 项流式 SHA-1（含去 EXIF 图像流指纹）并查重...")
+                updateProgress("多线程计算 SHA-1（${effectiveHashThreads}线程）", 0, hashTotal)
 
                 val toUpload = mutableListOf<LocalMediaItem>()
                 for (chunk in needHash.chunked(200)) {
