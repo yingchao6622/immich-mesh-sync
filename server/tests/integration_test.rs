@@ -5046,3 +5046,154 @@ async fn t1_trial_run_caps_groups_and_blocks_mutated_raw_sha1() {
     );
     assert_eq!(trashed.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn dedup_batch_history_and_one_click_trash_restore_roundtrip() {
+    let restored_ids: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let restored_c = restored_ids.clone();
+
+    let mock = Router::new()
+        .route("/api/duplicates", get(|| async { Json(json!([])) }))
+        .route("/api/albums", get(|| async { Json(json!([])) }))
+        .route(
+            "/api/assets/{id}",
+            get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+                let checksum = match id.as_str() {
+                    "rb-1a" => "1".repeat(40),
+                    "rb-1b" => "2".repeat(40),
+                    "rb-2a" => "3".repeat(40),
+                    "rb-2b" => "4".repeat(40),
+                    _ => "0".repeat(40),
+                };
+                Json(json!({
+                    "id": id,
+                    "originalFileName": format!("{id}.jpg"),
+                    "type": "IMAGE",
+                    "checksum": checksum,
+                    "fileCreatedAt": "2025-05-01T04:00:00Z",
+                    "localDateTime": "2025-05-01T12:00:00+08:00",
+                    "isTrashed": false,
+                    "isArchived": false,
+                    "exifInfo": { "fileSizeInByte": 500000, "exifImageWidth": 4000, "exifImageHeight": 3000 }
+                }))
+            }),
+        )
+        .route("/api/assets", axum::routing::delete(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/api/trash/restore/assets",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let restored_c = restored_c.clone();
+                async move {
+                    if let Some(ids) = body["ids"].as_array() {
+                        let mut g = restored_c.lock().unwrap();
+                        for id in ids {
+                            if let Some(s) = id.as_str() {
+                                g.push(s.to_string());
+                            }
+                        }
+                    }
+                    StatusCode::OK
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, engine) = build_test_app(base_url, &tmp);
+    let store = engine.store.clone();
+    let now = chrono::Utc::now().timestamp();
+
+    for (id, raw_char, payload_char) in [
+        ("rb-1a", '1', 'a'),
+        ("rb-1b", '2', 'a'),
+        ("rb-2a", '3', 'b'),
+        ("rb-2b", '4', 'b'),
+    ] {
+        store
+            .upsert_asset(&AssetRecord {
+                immich_asset_id: id.into(),
+                raw_sha1: std::iter::repeat_n(raw_char, 40).collect(),
+                media_type: MediaType::Image,
+                mime_type: "image/jpeg".into(),
+                original_filename: format!("{id}.jpg"),
+                file_size: 500_000,
+                canonical_taken_at: now - 1000,
+                tz_offset_seconds: Some(28800),
+                exif_status: ExifStatus::Ok,
+                global_status: GlobalStatus::Active,
+                album_name: None,
+                live_photo_video_id: None,
+                updated_at: now,
+            })
+            .unwrap();
+        let psha: String = std::iter::repeat_n(payload_char, 40).collect();
+        store
+            .upsert_hash_alias(
+                &psha,
+                id,
+                coordinator::models::HashAliasKind::ImagePayload,
+                now,
+            )
+            .unwrap();
+    }
+
+    let (st, scan_val) = send_json(
+        &app,
+        "GET",
+        "/api/v1/admin/dedup/scan?refresh=true&tier=t1",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let scan: coordinator::models::DedupScanResponse = serde_json::from_value(scan_val).unwrap();
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/dedup/execute",
+        json!({"apply_all_filtered": true, "tier": "t1", "scan_id": scan.scan_id}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while engine.dedup_job_status().running {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(engine.dedup_job_status().trashed_count, 2);
+
+    // Verify batch history summary
+    let (st, batches) = send_json(&app, "GET", "/api/v1/admin/dedup/batches", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = batches.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["scan_id"], scan.scan_id);
+    assert_eq!(arr[0]["group_count"], 2);
+    assert_eq!(arr[0]["trashed_count"], 2);
+
+    // One-click restore batch from Immich Trash
+    let (st, res) = send_json(
+        &app,
+        "POST",
+        "/api/v1/admin/dedup/restore",
+        json!({"scan_id": scan.scan_id}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["restored_count"], 2);
+
+    let mut got = restored_ids.lock().unwrap().clone();
+    got.sort();
+    assert_eq!(got, vec!["rb-1b", "rb-2b"]);
+    assert_eq!(
+        store.get_asset("rb-1b").unwrap().unwrap().global_status,
+        GlobalStatus::Active
+    );
+    assert_eq!(
+        store.get_asset("rb-2b").unwrap().unwrap().global_status,
+        GlobalStatus::Active
+    );
+}

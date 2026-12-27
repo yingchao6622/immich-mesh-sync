@@ -2776,15 +2776,60 @@
       updateDdBatchBar();
     });
 
+    async function restoreDedupBatch(scanId, trashedCount) {
+      if (!confirm(`确认从 Immich 回收站一键恢复批次 ${scanId} 的 ${trashedCount} 项资产？`)) return;
+      try {
+        const resp = await apiFetch("/api/v1/admin/dedup/restore", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ scan_id: scanId }),
+        });
+        const res = await resp.json();
+        showToast(`✅ 已从 Immich 回收站恢复 ${res.restored_count} 项资产`);
+        await Promise.all([loadDedupHistory(), loadDedupScan(true, true), loadLogs()]);
+      } catch (err) {
+        showToast(`恢复失败：${err.message}`, true);
+      }
+    }
+
     async function loadDedupHistory(before = "") {
       const box = $("ddHistoryList");
       try {
-        const resp = await apiFetch("/api/v1/admin/dedup/history" + (before ? "?before=" + before : ""));
-        const rows = await resp.json();
+        const [batchesResp, rowsResp] = await Promise.all([
+          before ? Promise.resolve(null) : apiFetch("/api/v1/admin/dedup/batches"),
+          apiFetch("/api/v1/admin/dedup/history" + (before ? "?before=" + before : "")),
+        ]);
+        const batches = batchesResp ? await batchesResp.json() : [];
+        const rows = await rowsResp.json();
         if (!authToken) return;
         box.replaceChildren();
+        if (batches.length > 0) {
+          const bTitle = document.createElement("p");
+          bTitle.style.fontWeight = "700";
+          bTitle.textContent = "按批次汇总（支持一键从 Immich 回收站恢复）";
+          box.append(bTitle);
+          for (const b of batches) {
+            const row = document.createElement("div");
+            row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--border);";
+            const info = document.createElement("span");
+            info.className = "muted mono";
+            info.style.fontSize = "12px";
+            const reviewPart = b.needs_review_groups > 0 ? ` · 需复核 ${b.needs_review_groups} 组` : "";
+            info.textContent = `${fmtTime(b.created_at)} · 批次 ${b.scan_id} · 共 ${b.group_count} 组（已完成 ${b.completed_groups}${reviewPart}）· 移入回收站 ${b.trashed_count} 项`;
+            row.append(info);
+            if (b.trashed_count > 0) {
+              const btn = document.createElement("button");
+              btn.className = "btn sm";
+              btn.textContent = `恢复本批（${b.trashed_count} 项）`;
+              btn.onclick = () => restoreDedupBatch(b.scan_id, b.trashed_count);
+              row.append(btn);
+            }
+            box.append(row);
+          }
+        }
         const note = document.createElement("p");
-        note.textContent = rows.length ? "记录按组列出。需复核的操作请在 Immich 核对实际状态，恢复请使用 Immich 回收站。" : "暂无记录";
+        note.style.marginTop = "10px";
+        note.textContent = rows.length ? "逐组明细（最近 50 条）：" : "暂无记录";
         box.append(note);
         for (const r of rows) {
           const line = document.createElement("p");

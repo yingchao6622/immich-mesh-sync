@@ -785,6 +785,43 @@ impl SyncEngine {
             .unwrap_or_default()
     }
 
+    /// Restores all assets trashed during a dedup batch (`scan_id`) from Immich Trash and
+    /// marks them ACTIVE in Coordinator SQLite again.
+    pub async fn restore_dedup_batch(&self, scan_id: &str) -> AppResult<usize> {
+        let _lock = self
+            .maintenance_lock
+            .try_lock()
+            .map_err(|_| AppError::Conflict("后台维护任务运行中，请稍后重试".into()))?;
+        let sid = scan_id.trim().to_string();
+        if sid.is_empty() {
+            return Err(AppError::BadRequest("缺少 scan_id".into()));
+        }
+        let store = self.store.clone();
+        let sid_for_read = sid.clone();
+        let ids = tokio::task::spawn_blocking(move || {
+            store.dedup_batch_trashed_asset_ids(&sid_for_read)
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+        if ids.is_empty() {
+            return Err(AppError::BadRequest("该批次没有可从回收站恢复的资产".into()));
+        }
+
+        self.immich.restore_from_trash(&ids).await?;
+        let count = ids.len();
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.set_global_status_batch(&ids, GlobalStatus::Active))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            .map_err(|e| AppError::Internal(format!("Immich 已恢复，SQLite 需对账: {e}")))?;
+
+        if let Ok(mut cache) = self.dedup_cache.write() {
+            cache.take();
+        }
+        self.record_info(format!("去重批次 {sid} 已从 Immich 回收站一键恢复 {count} 项资产"));
+        Ok(count)
+    }
+
     /// Start a background job that:
     /// 1) Migrates all albums from trashed duplicates onto the kept original (if `migrate_albums`),
     /// 2) Soft-deletes duplicate IDs in 500-ID chunks (`DELETE /api/assets`, `force: false`),

@@ -518,6 +518,127 @@ impl Store {
         Ok(row)
     }
 
+    /// Batched read-only lookup for `check_hashes`: checks `(raw_sha1, payload_sha1)` pairs under a
+    /// single read connection + prepared statements so 200-item chunks avoid 200 lock acquisitions.
+    pub fn lookup_assets_by_hashes_batch(
+        &self,
+        queries: &[(String, Option<String>)],
+    ) -> AppResult<Vec<Option<(String, GlobalStatus)>>> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_read()?;
+        let tx = conn.unchecked_transaction()?;
+        let mut raw_stmt = tx.prepare(
+            r#"
+            SELECT * FROM (
+            SELECT a.immich_asset_id, a.global_status
+            FROM hash_aliases h
+            JOIN assets a ON a.immich_asset_id = h.immich_asset_id
+            WHERE h.sha1 = ?1
+            UNION
+            SELECT immich_asset_id, global_status FROM assets WHERE raw_sha1 = ?1 AND ?1 != ''
+            ) ORDER BY CASE global_status WHEN 'ACTIVE' THEN 0 WHEN 'ARCHIVED_RETENTION' THEN 1 ELSE 2 END, immich_asset_id
+            LIMIT 1
+            "#,
+        )?;
+        let mut pay_stmt = tx.prepare(
+            r#"
+            SELECT a.immich_asset_id, a.global_status
+            FROM hash_aliases h
+            JOIN assets a ON a.immich_asset_id = h.immich_asset_id
+            WHERE (h.sha1 = ?1 OR (h.sha1 >= ?2 AND h.sha1 < ?3))
+              AND a.global_status IN ('ACTIVE','ARCHIVED_RETENTION')
+            ORDER BY CASE WHEN a.global_status = 'ACTIVE' THEN 0 ELSE 1 END
+            LIMIT 1
+            "#,
+        )?;
+
+        let mut out = Vec::with_capacity(queries.len());
+        for (sha1, payload_sha1) in queries {
+            let norm = sha1.trim().to_lowercase();
+            let raw_hit = raw_stmt
+                .query_row(params![norm], |r| {
+                    let status_str: String = r.get(1)?;
+                    Ok((r.get::<_, String>(0)?, GlobalStatus::from_db(&status_str)))
+                })
+                .optional()?;
+
+            if let Some((aid, gs)) = raw_hit
+                && matches!(gs, GlobalStatus::Active | GlobalStatus::ArchivedRetention)
+            {
+                out.push(Some((aid, gs)));
+                continue;
+            }
+
+            let mut pay_hit = None;
+            if let Some(psha) = payload_sha1.as_deref() {
+                let clean = psha.trim().to_lowercase();
+                if !clean.is_empty() {
+                    let base_key = format!("payload:{clean}");
+                    let range_lo = format!("{base_key}#");
+                    let range_hi = format!("{base_key}$");
+                    pay_hit = pay_stmt
+                        .query_row(params![base_key, range_lo, range_hi], |r| {
+                            let status_str: String = r.get(1)?;
+                            Ok((r.get::<_, String>(0)?, GlobalStatus::from_db(&status_str)))
+                        })
+                        .optional()?;
+                }
+            }
+            out.push(pay_hit);
+        }
+        Ok(out)
+    }
+
+    pub fn get_assets_batch(
+        &self,
+        ids: &[String],
+    ) -> AppResult<std::collections::HashMap<String, AssetRecord>> {
+        let mut map = std::collections::HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(map);
+        }
+        let conn = self.lock_read()?;
+        let mut stmt = conn.prepare(
+            "SELECT immich_asset_id, raw_sha1, media_type, mime_type, original_filename,
+                    file_size, canonical_taken_at, tz_offset_seconds, exif_status,
+                    global_status, live_photo_video_id, album_name, updated_at
+             FROM assets WHERE immich_asset_id = ?1",
+        )?;
+        for id in ids {
+            if map.contains_key(id) {
+                continue;
+            }
+            if let Some(rec) = stmt
+                .query_row(params![id], |r| {
+                    let mt: String = r.get(2)?;
+                    let es: String = r.get(8)?;
+                    let gs: String = r.get(9)?;
+                    Ok(AssetRecord {
+                        immich_asset_id: r.get(0)?,
+                        raw_sha1: r.get(1)?,
+                        media_type: MediaType::from_db(&mt),
+                        mime_type: r.get(3)?,
+                        original_filename: r.get(4)?,
+                        file_size: r.get(5)?,
+                        canonical_taken_at: r.get(6)?,
+                        tz_offset_seconds: r.get(7)?,
+                        exif_status: ExifStatus::from_db(&es),
+                        global_status: GlobalStatus::from_db(&gs),
+                        live_photo_video_id: r.get(10)?,
+                        album_name: r.get(11)?,
+                        updated_at: r.get(12)?,
+                    })
+                })
+                .optional()?
+            {
+                map.insert(id.clone(), rec);
+            }
+        }
+        Ok(map)
+    }
+
     pub fn upsert_hash_alias(
         &self,
         sha1: &str,
@@ -620,6 +741,48 @@ impl Store {
                 rec.last_seen_at,
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn upsert_device_assets_batch(&self, recs: &[DeviceAssetRecord]) -> AppResult<()> {
+        if recs.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_write()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                r#"
+                INSERT INTO device_assets (
+                    device_id, local_id, immich_asset_id, local_sha1,
+                    file_size, modified_at, origin, state, last_seen_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(device_id, local_id) DO UPDATE SET
+                    immich_asset_id = excluded.immich_asset_id,
+                    local_sha1 = excluded.local_sha1,
+                    file_size = excluded.file_size,
+                    modified_at = excluded.modified_at,
+                    origin = excluded.origin,
+                    state = excluded.state,
+                    last_seen_at = excluded.last_seen_at
+                "#,
+            )?;
+            for rec in recs {
+                stmt.execute(params![
+                    rec.device_id,
+                    rec.local_id,
+                    rec.immich_asset_id,
+                    rec.local_sha1.to_lowercase(),
+                    rec.file_size,
+                    rec.modified_at,
+                    rec.origin.as_str(),
+                    rec.state.as_str(),
+                    rec.last_seen_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -870,6 +1033,56 @@ impl Store {
             }))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn dedup_batches(&self, limit: usize) -> AppResult<Vec<serde_json::Value>> {
+        let conn = self.lock_read()?;
+        let mut stmt = conn.prepare(
+            "SELECT scan_id,
+                    MAX(created_at) AS latest_at,
+                    COUNT(*) AS group_count,
+                    SUM(CASE WHEN state = 'completed' THEN 1 ELSE 0 END) AS completed_groups,
+                    SUM(CASE WHEN state = 'needs_review' THEN 1 ELSE 0 END) AS needs_review_groups,
+                    SUM(CASE WHEN state = 'running' THEN 1 ELSE 0 END) AS running_groups,
+                    SUM(trashed_count) AS trashed_count
+             FROM dedup_history
+             GROUP BY scan_id
+             ORDER BY latest_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit.clamp(1, 100) as i64], |r| {
+            Ok(serde_json::json!({
+                "scan_id": r.get::<_, String>(0)?,
+                "created_at": r.get::<_, i64>(1)?,
+                "group_count": r.get::<_, i64>(2)?,
+                "completed_groups": r.get::<_, i64>(3)?,
+                "needs_review_groups": r.get::<_, i64>(4)?,
+                "running_groups": r.get::<_, i64>(5)?,
+                "trashed_count": r.get::<_, i64>(6)?,
+            }))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn dedup_batch_trashed_asset_ids(&self, scan_id: &str) -> AppResult<Vec<String>> {
+        let conn = self.lock_read()?;
+        let mut stmt = conn.prepare(
+            "SELECT targets FROM dedup_history WHERE scan_id = ?1 AND trashed_count > 0",
+        )?;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let rows = stmt.query_map([scan_id], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let raw = row?;
+            if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
+                for id in ids {
+                    if seen.insert(id.clone()) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn retention_page_with_status(

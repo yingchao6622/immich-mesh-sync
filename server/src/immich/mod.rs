@@ -352,6 +352,31 @@ impl ImmichClient {
         Ok(())
     }
 
+    /// Restores soft-deleted assets from Immich Trash (`POST /api/trash/restore/assets`) in 500-ID chunks.
+    pub async fn restore_from_trash(&self, asset_ids: &[String]) -> AppResult<()> {
+        if asset_ids.is_empty() {
+            return Ok(());
+        }
+        let url = format!("{}/api/trash/restore/assets", self.base_url);
+        for chunk in asset_ids.chunks(500) {
+            let resp = self
+                .http
+                .post(&url)
+                .json(&json!({ "ids": chunk }))
+                .send()
+                .await
+                .map_err(|e| AppError::Immich(format!("POST /api/trash/restore/assets failed: {e}")))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(AppError::Immich(format!(
+                    "POST /api/trash/restore/assets returned {status}: {body}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Adds assets to a specific Immich album in 500-ID chunks (`PUT /api/albums/{album_id}/assets`).
     /// Used before soft-deleting duplicate copies so kept originals inherit all album memberships.
     pub async fn add_assets_to_album(

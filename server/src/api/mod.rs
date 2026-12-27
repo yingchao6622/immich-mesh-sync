@@ -89,6 +89,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/admin/dedup/ignored", get(handle_ignored_groups).post(handle_set_ignored))
         .route("/api/v1/admin/dedup/control", post(handle_dedup_control))
         .route("/api/v1/admin/dedup/history", get(handle_dedup_history))
+        .route("/api/v1/admin/dedup/batches", get(handle_dedup_batches))
+        .route("/api/v1/admin/dedup/restore", post(handle_dedup_restore))
         .route("/api/v1/admin/dedup/scan", get(handle_dedup_scan))
         .route("/api/v1/admin/dedup/execute", post(handle_dedup_execute))
         .route("/api/v1/admin/dedup/job-status", get(handle_dedup_job_status))
@@ -416,6 +418,29 @@ async fn handle_dedup_history(
             .await
             .map_err(|e| AppError::Internal(e.to_string()))??;
     Ok(Json(rows))
+}
+
+async fn handle_dedup_batches(
+    State(state): State<AppState>,
+) -> AppResult<Json<Vec<serde_json::Value>>> {
+    let store = state.engine.store.clone();
+    let rows = tokio::task::spawn_blocking(move || store.dedup_batches(30))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+struct DedupRestoreRequest {
+    scan_id: String,
+}
+
+async fn handle_dedup_restore(
+    State(state): State<AppState>,
+    Json(req): Json<DedupRestoreRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let restored_count = state.engine.restore_dedup_batch(&req.scan_id).await?;
+    Ok(Json(serde_json::json!({ "restored_count": restored_count })))
 }
 
 async fn handle_dedup_scan(
