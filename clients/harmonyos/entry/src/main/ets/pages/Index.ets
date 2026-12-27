@@ -512,7 +512,7 @@ struct Index {
             .fontSize(19)
             .fontWeight(FontWeight.Bold)
             .fontColor('#0F172A')
-          Text('HarmonyOS 原生图库双向同步 · v0.11.1')
+          Text('HarmonyOS 原生图库双向同步 · v0.12.0')
             .fontSize(11)
             .fontColor('#64748B')
         }
