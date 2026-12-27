@@ -245,6 +245,10 @@ export class SyncRunner {
     this.gallery = gallery;
   }
 
+  private isNonRetryableError(msg: string): boolean {
+    return /\bHTTP\s+(400|401|403|404|405|409|413|422)\b|\((400|401|403|404|405|409|413|422)\)/.test(msg);
+  }
+
   private async withRetry<T>(
     maxRetries: number,
     label: string,
@@ -260,12 +264,15 @@ export class SyncRunner {
         if (err instanceof SyncCancelledError) {
           throw err;
         }
-        if (attempt >= maxRetries) {
-          throw new Error(toErrorMessage(err as Object));
+        const msg: string = toErrorMessage(err as Object);
+        if (this.isNonRetryableError(msg) || attempt >= maxRetries) {
+          throw new Error(msg);
         }
         attempt++;
-        const backoffMs: number = attempt === 1 ? 1000 : (attempt === 2 ? 3000 : 6000);
-        onLog(`⚠️ ${label} 失败（第 ${attempt}/${maxRetries} 次重试，${backoffMs / 1000}s 后）：${toErrorMessage(err as Object)}`);
+        const expMs: number = Math.min(15000, 1000 * Math.pow(2, Math.min(attempt - 1, 4)));
+        const jitterMs: number = Math.floor(Math.random() * 400);
+        const backoffMs: number = expMs + jitterMs;
+        onLog(`⚠️ ${label} 失败（第 ${attempt}/${maxRetries} 次重试，${(backoffMs / 1000).toFixed(1)}s 后）：${msg}`);
         await sleepMs(backoffMs);
       }
     }

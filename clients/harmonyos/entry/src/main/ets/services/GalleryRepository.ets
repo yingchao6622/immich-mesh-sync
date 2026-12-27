@@ -89,161 +89,220 @@ function computeRawAndPayloadSha1Worker(uri: string, includePayload: boolean): s
     const mdRaw: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
     const hexChars: string = '0123456789abcdef';
 
-    const wantPayload: boolean = includePayload && fileSize >= 4 && fileSize <= 40 * 1024 * 1024;
-    let payloadHex: string = '';
+    // Fixed 256 KiB streaming buffer (no full-file ArrayBuffer allocation!)
+    const BUF_SIZE: number = 256 * 1024;
+    const chunkBuf: ArrayBuffer = new ArrayBuffer(BUF_SIZE);
+    const chunkView: Uint8Array = new Uint8Array(chunkBuf);
+    let bufPos: number = 0;
+    let bufLen: number = 0;
+    let eof: boolean = false;
+    const fd: number = file.fd;
 
-    if (wantPayload) {
-      const fullBuf: ArrayBuffer = new ArrayBuffer(fileSize);
-      const bytes: Uint8Array = new Uint8Array(fullBuf);
-      let off: number = 0;
-      const chunkBuf: ArrayBuffer = new ArrayBuffer(512 * 1024);
-      const chunkView: Uint8Array = new Uint8Array(chunkBuf);
-      while (off < fileSize) {
-        const n: number = fileIo.readSync(file.fd, chunkBuf);
-        if (n <= 0) {
-          break;
+    const refill = (): boolean => {
+      if (eof) {
+        return false;
+      }
+      const n: number = fileIo.readSync(fd, chunkBuf);
+      if (n <= 0) {
+        eof = true;
+        bufPos = 0;
+        bufLen = 0;
+        return false;
+      }
+      const slice: Uint8Array = n === BUF_SIZE ? chunkView : new Uint8Array(chunkBuf, 0, n);
+      mdRaw.updateSync({ data: slice });
+      bufPos = 0;
+      bufLen = n;
+      return true;
+    };
+
+    const readByte = (): number => {
+      if (bufPos >= bufLen && !refill()) {
+        return -1;
+      }
+      return chunkView[bufPos++];
+    };
+
+    const readU16 = (): number => {
+      const hi: number = readByte();
+      if (hi < 0) {
+        return -1;
+      }
+      const lo: number = readByte();
+      if (lo < 0) {
+        return -1;
+      }
+      return (hi << 8) | lo;
+    };
+
+    const readI32 = (): number => {
+      const b0: number = readByte();
+      if (b0 < 0) {
+        return -1;
+      }
+      const b1: number = readByte();
+      if (b1 < 0) {
+        return -1;
+      }
+      const b2: number = readByte();
+      if (b2 < 0) {
+        return -1;
+      }
+      const b3: number = readByte();
+      if (b3 < 0) {
+        return -1;
+      }
+      return (((b0 << 24) >>> 0) + (b1 << 16) + (b2 << 8) + b3) >>> 0;
+    };
+
+    const consume = (mdPay: cryptoFramework.Md, length: number, include: boolean): boolean => {
+      let remaining: number = length;
+      while (remaining > 0) {
+        if (bufPos >= bufLen && !refill()) {
+          return false;
         }
-        const take: number = Math.min(n, fileSize - off);
-        bytes.set(chunkView.subarray(0, take), off);
-        off += take;
+        const take: number = Math.min(remaining, bufLen - bufPos);
+        if (include) {
+          mdPay.updateSync({ data: chunkView.subarray(bufPos, bufPos + take) });
+        }
+        bufPos += take;
+        remaining -= take;
       }
-      const data: Uint8Array = off === fileSize ? bytes : bytes.subarray(0, off);
-      if (data.length > 0) {
-        mdRaw.updateSync({ data: data });
-      }
+      return true;
+    };
 
-      // Metadata-stripped payload SHA-1 (byte-identical to Rust server compute_image_payload_sha1)
-      if (data.length >= 4 && data[0] === 0xff && data[1] === 0xd8) {
-        const mdPay: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
+    let payloadHex: string = '';
+    const wantPayload: boolean = includePayload && fileSize >= 4 && fileSize <= 40 * 1024 * 1024;
+    if (wantPayload) {
+      const h0: number = readU16();
+      let valid: boolean = false;
+      const mdPay: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
+
+      if (h0 === 0xffd8) {
+        // Streaming JPEG payload hash (byte-identical to Rust compute_image_payload_sha1 / Android ImageHashes.kt)
         mdPay.updateSync({ data: new Uint8Array([0x4a, 0x50, 0x45, 0x47, 0x3a]) }); // "JPEG:"
-        let pos: number = 2;
         let hashedAny: boolean = false;
-        let valid: boolean = true;
-        while (pos < data.length) {
-          if (data[pos] !== 0xff) {
+        while (true) {
+          if (readByte() !== 0xff) {
             valid = false;
             break;
           }
-          while (pos < data.length && data[pos] === 0xff) {
-            pos++;
+          let marker: number = readByte();
+          while (marker === 0xff) {
+            marker = readByte();
           }
-          if (pos >= data.length) {
+          if (marker < 0) {
+            valid = false;
             break;
           }
-          const marker: number = data[pos++];
-          if (marker === 0xd9) {
-            mdPay.updateSync({ data: new Uint8Array([0xff, 0xd9]) });
-            hashedAny = true;
-            break;
-          }
-          if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01 || marker === 0x00) {
+          if ((marker >= 0xd0 && marker <= 0xd7) || marker <= 1) {
             continue;
           }
-          if (marker === 0xda) {
-            let end: number = data.length;
-            while (end >= pos + 2 && !(data[end - 2] === 0xff && data[end - 1] === 0xd9)) {
-              end--;
-            }
-            if (end < pos + 2) {
-              end = data.length;
-            }
-            mdPay.updateSync({ data: new Uint8Array([0xff, 0xda]) });
-            if (end > pos) {
-              mdPay.updateSync({ data: data.subarray(pos, end) });
-            }
-            hashedAny = true;
-            break;
-          }
-          if (pos + 2 > data.length) {
-            valid = false;
-            break;
-          }
-          const segLen: number = (data[pos] << 8) | data[pos + 1];
-          if (segLen < 2 || pos + segLen > data.length) {
-            valid = false;
-            break;
-          }
-          const isMeta: boolean = (marker >= 0xe0 && marker <= 0xef) || marker === 0xfe;
-          if (!isMeta) {
+          const include: boolean = !(marker >= 0xe0 && marker <= 0xef) && marker !== 0xfe;
+          if (include) {
             mdPay.updateSync({ data: new Uint8Array([0xff, marker]) });
-            mdPay.updateSync({ data: data.subarray(pos, pos + segLen) });
             hashedAny = true;
           }
-          pos += segLen;
-        }
-        if (valid && hashedAny) {
-          const pd: Uint8Array = mdPay.digestSync().data;
-          let pOut: string = '';
-          for (let i: number = 0; i < pd.length; i++) {
-            pOut += hexChars[(pd[i] >> 4) & 0x0f] + hexChars[pd[i] & 0x0f];
+          if (marker === 0xd9) {
+            valid = hashedAny && readByte() === -1;
+            break;
           }
-          payloadHex = pOut;
-        }
-      } else if (
-        data.length >= 24 &&
-        data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47 &&
-        data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a
-      ) {
-        const mdPay: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
-        mdPay.updateSync({ data: new Uint8Array([0x50, 0x4e, 0x47, 0x3a]) }); // "PNG:"
-        let pos: number = 8;
-        let hashedIhdr: boolean = false;
-        let valid: boolean = true;
-        while (pos + 12 <= data.length) {
-          const len: number = ((data[pos] << 24) >>> 0) + (data[pos + 1] << 16) + (data[pos + 2] << 8) + data[pos + 3];
-          const t0: number = data[pos + 4];
-          const t1: number = data[pos + 5];
-          const t2: number = data[pos + 6];
-          const t3: number = data[pos + 7];
-          const dataStart: number = pos + 8;
-          const dataEnd: number = dataStart + len;
-          const nextPos: number = dataEnd + 4;
-          if (nextPos > data.length) {
+          if (marker === 0xda) {
+            // Trailing data after EOI may be a Motion Photo video trailer; refuse a still-only match.
+            let lastTwo: number = 0;
+            while (true) {
+              if (bufPos >= bufLen && !refill()) {
+                valid = lastTwo === 0xffd9;
+                break;
+              }
+              const take: number = bufLen - bufPos;
+              mdPay.updateSync({ data: chunkView.subarray(bufPos, bufPos + take) });
+              for (let i: number = Math.max(bufPos, bufLen - 2); i < bufLen; i++) {
+                lastTwo = ((lastTwo & 0xff) << 8) | chunkView[i];
+              }
+              bufPos = bufLen;
+            }
+            break;
+          }
+          const segLen: number = readU16();
+          if (segLen < 2) {
             valid = false;
             break;
           }
-          const isSkip: boolean =
-            (t0 === 0x65 && t1 === 0x58 && t2 === 0x49 && t3 === 0x66) || // eXIf
-            (t0 === 0x74 && t1 === 0x45 && t2 === 0x58 && t3 === 0x74) || // tEXt
-            (t0 === 0x69 && t1 === 0x54 && t2 === 0x58 && t3 === 0x74) || // iTXt
-            (t0 === 0x7a && t1 === 0x54 && t2 === 0x58 && t3 === 0x74) || // zTXt
-            (t0 === 0x74 && t1 === 0x49 && t2 === 0x4d && t3 === 0x45) || // tIME
-            (t0 === 0x70 && t1 === 0x48 && t2 === 0x59 && t3 === 0x73);   // pHYs
-          if (!isSkip) {
-            if (t0 === 0x49 && t1 === 0x48 && t2 === 0x44 && t3 === 0x52) { // IHDR
-              hashedIhdr = true;
-            }
-            mdPay.updateSync({ data: data.subarray(pos + 4, pos + 8) });
-            if (len > 0) {
-              mdPay.updateSync({ data: data.subarray(dataStart, dataEnd) });
-            }
+          if (include) {
+            mdPay.updateSync({ data: new Uint8Array([(segLen >> 8) & 0xff, segLen & 0xff]) });
           }
-          pos = nextPos;
-          if (t0 === 0x49 && t1 === 0x45 && t2 === 0x4e && t3 === 0x44) { // IEND
+          if (!consume(mdPay, segLen - 2, include)) {
+            valid = false;
             break;
           }
         }
-        if (valid && hashedIhdr) {
-          const pd: Uint8Array = mdPay.digestSync().data;
-          let pOut: string = '';
-          for (let i: number = 0; i < pd.length; i++) {
-            pOut += hexChars[(pd[i] >> 4) & 0x0f] + hexChars[pd[i] & 0x0f];
+      } else if (h0 === 0x8950) {
+        const sigMid: number = readI32();
+        const sigEnd: number = readU16();
+        if (sigMid === 0x4e470d0a && sigEnd === 0x1a0a) {
+          mdPay.updateSync({ data: new Uint8Array([0x50, 0x4e, 0x47, 0x3a]) }); // "PNG:"
+          let hashedIhdr: boolean = false;
+          while (true) {
+            const len: number = readI32();
+            if (len < 0 || len > 0x7fffffff) {
+              valid = false;
+              break;
+            }
+            const t0: number = readByte();
+            const t1: number = readByte();
+            const t2: number = readByte();
+            const t3: number = readByte();
+            if (t0 < 0 || t1 < 0 || t2 < 0 || t3 < 0) {
+              valid = false;
+              break;
+            }
+            const isSkip: boolean =
+              (t0 === 0x65 && t1 === 0x58 && t2 === 0x49 && t3 === 0x66) || // eXIf
+              (t0 === 0x74 && t1 === 0x45 && t2 === 0x58 && t3 === 0x74) || // tEXt
+              (t0 === 0x69 && t1 === 0x54 && t2 === 0x58 && t3 === 0x74) || // iTXt
+              (t0 === 0x7a && t1 === 0x54 && t2 === 0x58 && t3 === 0x74) || // zTXt
+              (t0 === 0x74 && t1 === 0x49 && t2 === 0x4d && t3 === 0x45) || // tIME
+              (t0 === 0x70 && t1 === 0x48 && t2 === 0x59 && t3 === 0x73);   // pHYs
+            if (!isSkip) {
+              if (t0 === 0x49 && t1 === 0x48 && t2 === 0x44 && t3 === 0x52) { // IHDR
+                hashedIhdr = true;
+              }
+              mdPay.updateSync({ data: new Uint8Array([t0, t1, t2, t3]) });
+            }
+            if (!consume(mdPay, len, !isSkip)) {
+              valid = false;
+              break;
+            }
+            // Skip 4-byte CRC
+            if (!consume(mdPay, 4, false)) {
+              valid = false;
+              break;
+            }
+            if (t0 === 0x49 && t1 === 0x45 && t2 === 0x4e && t3 === 0x44) { // IEND
+              valid = hashedIhdr && readByte() === -1;
+              break;
+            }
           }
-          payloadHex = pOut;
         }
       }
-    } else {
-      const chunkSize: number = 512 * 1024;
-      const buf: ArrayBuffer = new ArrayBuffer(chunkSize);
-      const fullView: Uint8Array = new Uint8Array(buf);
-      while (true) {
-        const readLen: number = fileIo.readSync(file.fd, buf);
-        if (readLen <= 0) {
-          break;
+
+      if (valid) {
+        const pd: Uint8Array = mdPay.digestSync().data;
+        let pOut: string = '';
+        for (let i: number = 0; i < pd.length; i++) {
+          pOut += hexChars[(pd[i] >> 4) & 0x0f] + hexChars[pd[i] & 0x0f];
         }
-        const slice: Uint8Array = readLen === chunkSize ? fullView : new Uint8Array(buf, 0, readLen);
-        mdRaw.updateSync({ data: slice });
+        payloadHex = pOut;
       }
+    }
+
+    // Drain any remaining bytes so raw SHA-1 always covers the entire file.
+    while (!eof) {
+      if (!refill()) {
+        break;
+      }
+      bufPos = bufLen;
     }
 
     const digest: cryptoFramework.DataBlob = mdRaw.digestSync();

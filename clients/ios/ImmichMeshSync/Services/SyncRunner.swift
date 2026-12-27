@@ -526,6 +526,12 @@ final class SyncRunner: ObservableObject {
 
     // MARK: - Core Sync Execution
 
+    private func isNonRetryableError(_ error: Error) -> Bool {
+        let msg = error.localizedDescription
+        let pattern = #"\bHTTP\s+(400|401|403|404|405|409|413|422)\b|\((400|401|403|404|405|409|413|422)\)"#
+        return msg.range(of: pattern, options: .regularExpression) != nil
+    }
+
     private func withRetry<T>(
         maxRetries: Int,
         label: String,
@@ -539,11 +545,14 @@ final class SyncRunner: ObservableObject {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if attempt >= maxRetries { throw error }
+                if isNonRetryableError(error) || attempt >= maxRetries { throw error }
                 attempt += 1
-                let backoffSec: UInt64 = attempt == 1 ? 1 : (attempt == 2 ? 3 : 6)
-                appendLog("⚠️ \(label) 失败（第 \(attempt)/\(maxRetries) 次重试，\(backoffSec)s 后）：\(error.localizedDescription)")
-                try await Task.sleep(nanoseconds: backoffSec * 1_000_000_000)
+                let expMs = min(15_000, 1_000 * (1 << min(attempt - 1, 4)))
+                let jitterMs = Int.random(in: 0..<400)
+                let backoffMs = expMs + jitterMs
+                let backoffLabel = String(format: "%.1f", Double(backoffMs) / 1000.0)
+                appendLog("⚠️ \(label) 失败（第 \(attempt)/\(maxRetries) 次重试，\(backoffLabel)s 后）：\(error.localizedDescription)")
+                try await Task.sleep(nanoseconds: UInt64(backoffMs) * 1_000_000)
             }
         }
     }
