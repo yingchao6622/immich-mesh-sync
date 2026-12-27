@@ -4100,7 +4100,7 @@ async fn dedup_preserves_snapshot_across_ignore_and_single_group_execute_with_ta
                 let tf = tf_c.clone();
                 async move {
                     if let Some(aid) = q.asset_id {
-                        if aid == "00000000-0000-0000-0000-000000000000" {
+                        if aid == "00000000-0000-4000-8000-000000000001" {
                             return Json(json!([]));
                         }
                         tf.fetch_add(1, Ordering::SeqCst);

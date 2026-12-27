@@ -72,6 +72,7 @@ impl ImmichClient {
         let http = Client::builder()
             .default_headers(headers)
             .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| AppError::Internal(format!("failed to build http client: {e}")))?;
 
@@ -747,9 +748,9 @@ impl ImmichClient {
                 return Ok(std::collections::HashMap::new());
             }
 
-            // Nil-UUID sentinel probe: real Immich filters by assetId and returns `[]`,
+            // Valid-UUIDv4 sentinel probe: Immich v4 requires UUIDv4 for `?assetId=` and returns `[]`,
             // whereas naive mocks or gateways ignoring `?assetId=` return non-empty albums.
-            let probe_url = format!("{list_url}?assetId=00000000-0000-0000-0000-000000000000");
+            let probe_url = format!("{list_url}?assetId=00000000-0000-4000-8000-000000000001");
             let probe_resp = self.http.get(&probe_url).send().await;
             let ok_filtered = match probe_resp {
                 Ok(r) if r.status().is_success() => r

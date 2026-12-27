@@ -1081,6 +1081,20 @@ impl SyncEngine {
             );
         }
 
+        let actual_global_status = if outcome.duplicate {
+            // Never blindly assume a duplicate hit is ACTIVE — Immich may have matched a TRASHED asset.
+            let info = self
+                .immich
+                .get_asset_info(&outcome.id)
+                .await?
+                .ok_or_else(|| {
+                    AppError::Conflict(format!("重复命中的 Immich 资产 {} 不存在", outcome.id))
+                })?;
+            info.global_status
+        } else {
+            GlobalStatus::Active
+        };
+
         let asset_rec = AssetRecord {
             immich_asset_id: outcome.id.clone(),
             raw_sha1: norm_sha1.clone(),
@@ -1091,7 +1105,7 @@ impl SyncEngine {
             canonical_taken_at: norm_time.canonical_taken_at,
             tz_offset_seconds: norm_time.tz_offset_seconds,
             exif_status: norm_time.exif_status,
-            global_status: GlobalStatus::Active,
+            global_status: actual_global_status,
             live_photo_video_id: uploaded_live_video_id.clone(),
             album_name: clean_album,
             updated_at: now,
