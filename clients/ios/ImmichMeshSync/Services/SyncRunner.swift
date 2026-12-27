@@ -46,6 +46,7 @@ struct SyncPlan {
     let uploadCandidates: [LocalMediaItem]
     let uploadCandidateBytes: Int64
     let uploadAlbums: [LocalAlbumSummary]
+    let scanComplete: Bool
     let scannedAt: Date
 }
 
@@ -506,6 +507,7 @@ final class SyncRunner: ObservableObject {
                 uploadCandidates: uploadCandidates,
                 uploadCandidateBytes: uploadBytes,
                 uploadAlbums: uploadAlbums,
+                scanComplete: complete,
                 scannedAt: Date()
             )
 
@@ -736,7 +738,7 @@ final class SyncRunner: ObservableObject {
                             takenAt: $0.takenAtSeconds
                         )
                     }
-                    let complete = gallery.scanComplete && !plan.localItems.isEmpty && gallery.authorizationStatus() == .authorized
+                    let complete = plan.scanComplete && !plan.localItems.isEmpty && gallery.authorizationStatus() == .authorized
                     activeManifest = try await api.submitManifestGzip(
                         ManifestRequest(
                             scanComplete: complete,
@@ -884,13 +886,13 @@ final class SyncRunner: ObservableObject {
                         }
                     }
                     appendLog("✅ 上传阶段完成：成功 \(uploadedCount)，秒传 \(linkedCount)")
-                } else {
+                } else if linkedCount > 0 {
                     appendLog("⚡ 全部 \(linkedCount) 个新增文件均已秒传关联到 Immich 现有资产")
+                } else {
+                    appendLog("✓ 无新增文件需要上传")
                 }
-            } else if !options.enableUpload {
-                appendLog("⏭️ 已按选择跳过上传阶段")
             } else {
-                appendLog("✓ 无新增文件需要上传")
+                appendLog("⏭️ 已按选择跳过上传阶段")
             }
 
             // 3. Pipelined Concurrent Download + Strict ASC PhotoKit Insert + Batched Album Sync

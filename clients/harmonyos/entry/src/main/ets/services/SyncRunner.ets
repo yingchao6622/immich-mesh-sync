@@ -729,8 +729,7 @@ export class SyncRunner {
 
       // 3. Dual-lane upload for genuinely missing local files
       if (options.enableUpload && toUpload.length > 0) {
-        if (true) {
-          const threshold: number = settings.largeFileThresholdBytes;
+        const threshold: number = settings.largeFileThresholdBytes;
           const smallFiles: LocalMediaItem[] = [];
           const largeFiles: LocalMediaItem[] = [];
           for (let i: number = 0; i < toUpload.length; i++) {
@@ -856,10 +855,8 @@ export class SyncRunner {
 
           await Promise.all(smallJobs.concat(largeJobs));
           onLog(`✅ 上传阶段完成：成功 ${uploadedCount}，秒传 ${linkedCount}`);
-        } else {
-          onLog(`⚡ 全部 ${linkedCount} 个新增文件均已秒传关联到 Immich 现有资产`);
-        }
-        }
+      } else if (options.enableUpload && linkedCount > 0) {
+        onLog(`⚡ 全部 ${linkedCount} 个新增文件均已秒传关联到 Immich 现有资产`);
       } else if (!options.enableUpload) {
         onLog('⏭️ 已按选择跳过上传阶段');
       } else {

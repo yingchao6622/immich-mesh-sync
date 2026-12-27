@@ -751,8 +751,7 @@ class SyncRunner(
 
             // 3. Two-lane concurrent upload for genuinely missing local files
             if (options.enableUpload && toUpload.isNotEmpty()) {
-                if (true) {
-                    val threshold = settings.largeFileThresholdBytes
+                val threshold = settings.largeFileThresholdBytes
                     val smallFiles = toUpload.filter { it.fileSize < threshold }
                     val largeFiles = toUpload.filter { it.fileSize >= threshold }
                     val uploadTotal = toUpload.size
@@ -829,10 +828,8 @@ class SyncRunner(
                         (smallJobs + largeJobs).awaitAll()
                     }
                     onLog("✅ 上传阶段完成：成功 ${uploadedCounter.get()}，秒传 ${linkedCounter.get()}")
-                } else {
-                    onLog("⚡ 全部 ${linkedCounter.get()} 个新增文件均已秒传关联到 Immich 现有资产")
-                }
-                }
+            } else if (options.enableUpload && linkedCounter.get() > 0) {
+                onLog("⚡ 全部 ${linkedCounter.get()} 个新增文件均已秒传关联到 Immich 现有资产")
             } else if (!options.enableUpload) {
                 onLog("⏭️ 已按选择跳过上传阶段")
             } else {
