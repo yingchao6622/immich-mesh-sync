@@ -610,50 +610,30 @@ class SyncRunner(
                 onLog("♻️ 检测到 ${plan.manifest.restoredFromRetentionCount} 张照片已在 Immich Web 恢复")
             }
 
-            // 1. Archive confirmed local deletions (with deletion circuit breaker)
-            val manifestId = plan.manifest.manifestId
-            if (options.enableArchiveDeletes && manifestId != null && gallery.hasFullAccess() &&
-                plan.manifest.deletedCandidates.isNotEmpty()) {
-                gate("处理删除留存", 0, plan.manifest.deletedCandidates.size)
-                val proceed = if (plan.manifest.requiresDeleteConfirm) {
-                    onLog("⚠️ 触发删除熔断（${plan.manifest.deletedCandidates.size} 张），等待确认...")
-                    onConfirmDeletes(plan.manifest.deletedCandidates, plan.manifest.deleteConfirmReason)
-                } else {
-                    true
-                }
-                if (proceed) {
-                    val res = withRetry(settings.maxRetries, "归档留存", onLog) {
-                        api.confirmDeletes(
-                            settings.deviceId,
-                            plan.manifest.deletedCandidates.map { it.localId },
-                            manifestId,
-                        )
-                    }
-                    archivedCounter.set(res.archivedCount)
-                    onLog("📦 已将 ${res.archivedCount} 张本地删除照片移入 Immich 留存相册")
-                } else {
-                    onLog("⏭️ 已跳过本次删除归档确认")
-                }
-            }
-
             if (plan.manifest.pendingLocalCleanup.isNotEmpty()) {
                 onLog("ℹ️ 提示：有 ${plan.manifest.pendingLocalCleanup.size} 张本机照片已在其他设备移入留存区")
             }
 
-            // 2. Multi-threaded SHA-1 (+ EXIF-stripped payload SHA-1) + dedup link + two-lane upload
-            if (options.enableUpload && plan.uploadCandidates.isNotEmpty()) {
-                val selectedUploadSet = options.selectedUploadAlbums
-                val needHash = if (selectedUploadSet == null) {
-                    plan.uploadCandidates
-                } else {
-                    plan.uploadCandidates.filter { item ->
-                        val key = item.bucketName?.trim()?.ifEmpty { null }
-                        key in selectedUploadSet
-                    }
+            // 1. Multi-threaded SHA-1 (+ EXIF-stripped payload SHA-1) dedup check FIRST.
+            // Must run before confirmDeletes so files moved/re-indexed under a new localId
+            // get linked to their cloud asset and are never falsely archived as deleted!
+            val hasDeleteCandidates = options.enableArchiveDeletes &&
+                plan.manifest.manifestId != null &&
+                gallery.hasFullAccess() &&
+                plan.manifest.deletedCandidates.isNotEmpty()
+            val selectedUploadSet = options.selectedUploadAlbums
+            val needHash = when {
+                hasDeleteCandidates -> plan.uploadCandidates
+                options.enableUpload && selectedUploadSet == null -> plan.uploadCandidates
+                options.enableUpload -> plan.uploadCandidates.filter { item ->
+                    val key = item.bucketName?.trim()?.ifEmpty { null }
+                    key in selectedUploadSet!!
                 }
-                if (needHash.isEmpty()) {
-                    onLog("⏭️ 未勾选任何本机待上传相册，跳过上传阶段")
-                } else {
+                else -> emptyList()
+            }
+
+            val toUpload = mutableListOf<LocalMediaItem>()
+            if (needHash.isNotEmpty()) {
                 val hashTotal = needHash.size
                 val hashedDone = AtomicInteger(0)
                 val effectiveHashThreads = settings.hashConcurrency.coerceIn(1, 12)
@@ -661,7 +641,6 @@ class SyncRunner(
                 onLog("⚡ 使用 ${effectiveHashThreads} 线程计算 ${hashTotal} 项流式 SHA-1（含去 EXIF 图像流指纹）并查重...")
                 updateProgress("多线程计算 SHA-1（${effectiveHashThreads}线程）", 0, hashTotal)
 
-                val toUpload = mutableListOf<LocalMediaItem>()
                 for (chunk in needHash.chunked(200)) {
                     gate("多线程计算 SHA-1", hashedDone.get(), hashTotal)
 
@@ -704,16 +683,75 @@ class SyncRunner(
                         if (linkedInChunk > 0) {
                             linkedCounter.addAndGet(linkedInChunk)
                         }
-                        for ((item, _) in hashResults) {
-                            if (item.localId in missingSet) {
-                                toUpload.add(item)
+                        if (options.enableUpload) {
+                            for ((item, _) in hashResults) {
+                                if (item.localId in missingSet) {
+                                    val key = item.bucketName?.trim()?.ifEmpty { null }
+                                    if (selectedUploadSet == null || key in selectedUploadSet) {
+                                        toUpload.add(item)
+                                    }
+                                }
                             }
                         }
                     }
                 }
+            } else if (options.enableUpload && plan.uploadCandidates.isNotEmpty()) {
+                onLog("⏭️ 未勾选任何本机待上传相册，跳过上传阶段")
+            }
 
-                if (toUpload.isNotEmpty()) {
-                    val threshold = settings.largeFileThresholdBytes
+            // 2. Archive confirmed local deletions AFTER hash linking (refresh manifest if any
+            //    moved/re-indexed files were just linked so they are excluded from deletion!).
+            if (hasDeleteCandidates) {
+                val activeManifest = if (linkedCounter.get() > 0) {
+                    val complete = gallery.scanComplete && gallery.hasFullAccess() && plan.localItems.isNotEmpty()
+                    api.submitManifestGzip(
+                        ManifestRequest(
+                            scanComplete = complete,
+                            deviceId = settings.deviceId,
+                            availableStorageBytes = plan.availableStorageBytes,
+                            items = plan.localItems.map {
+                                ManifestItemDto(
+                                    localId = it.localId,
+                                    fileSize = it.fileSize,
+                                    modifiedAt = it.modifiedAtSeconds,
+                                    takenAt = it.takenAtSeconds,
+                                )
+                            },
+                        )
+                    )
+                } else {
+                    plan.manifest
+                }
+                val activeManifestId = activeManifest.manifestId
+                if (activeManifestId != null && activeManifest.deletedCandidates.isNotEmpty()) {
+                    gate("处理删除留存", 0, activeManifest.deletedCandidates.size)
+                    val proceed = if (activeManifest.requiresDeleteConfirm) {
+                        onLog("⚠️ 触发删除熔断（${activeManifest.deletedCandidates.size} 张），等待确认...")
+                        onConfirmDeletes(activeManifest.deletedCandidates, activeManifest.deleteConfirmReason)
+                    } else {
+                        true
+                    }
+                    if (proceed) {
+                        val res = withRetry(settings.maxRetries, "归档留存", onLog) {
+                            api.confirmDeletes(
+                                settings.deviceId,
+                                activeManifest.deletedCandidates.map { it.localId },
+                                activeManifestId,
+                            )
+                        }
+                        archivedCounter.set(res.archivedCount)
+                        onLog("📦 已将 ${res.archivedCount} 张本地删除照片移入 Immich 留存相册")
+                    } else {
+                        onLog("⏭️ 已跳过本次删除归档确认")
+                    }
+                } else if (linkedCounter.get() > 0) {
+                    onLog("🛡️ 检测到本地移动/重建索引的照片已重新关联，跳过误归档")
+                }
+            }
+
+            // 3. Two-lane concurrent upload for genuinely missing local files
+            if (options.enableUpload && toUpload.isNotEmpty()) {
+                val threshold = settings.largeFileThresholdBytes
                     val smallFiles = toUpload.filter { it.fileSize < threshold }
                     val largeFiles = toUpload.filter { it.fileSize >= threshold }
                     val uploadTotal = toUpload.size
@@ -790,10 +828,8 @@ class SyncRunner(
                         (smallJobs + largeJobs).awaitAll()
                     }
                     onLog("✅ 上传阶段完成：成功 ${uploadedCounter.get()}，秒传 ${linkedCounter.get()}")
-                } else {
-                    onLog("⚡ 全部 ${linkedCounter.get()} 个新增文件均已秒传关联到 Immich 现有资产")
-                }
-                }
+            } else if (options.enableUpload && linkedCounter.get() > 0) {
+                onLog("⚡ 全部 ${linkedCounter.get()} 个新增文件均已秒传关联到 Immich 现有资产")
             } else if (!options.enableUpload) {
                 onLog("⏭️ 已按选择跳过上传阶段")
             } else {

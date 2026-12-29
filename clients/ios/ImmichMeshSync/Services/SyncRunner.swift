@@ -46,6 +46,7 @@ struct SyncPlan {
     let uploadCandidates: [LocalMediaItem]
     let uploadCandidateBytes: Int64
     let uploadAlbums: [LocalAlbumSummary]
+    let scanComplete: Bool
     let scannedAt: Date
 }
 
@@ -506,6 +507,7 @@ final class SyncRunner: ObservableObject {
                 uploadCandidates: uploadCandidates,
                 uploadCandidateBytes: uploadBytes,
                 uploadAlbums: uploadAlbums,
+                scanComplete: complete,
                 scannedAt: Date()
             )
 
@@ -638,50 +640,24 @@ final class SyncRunner: ObservableObject {
                 appendLog("♻️ 检测到 \(plan.manifest.restoredFromRetentionCount) 张照片已在 Immich Web 恢复")
             }
 
-            // 1. Archive confirmed local deletions (with circuit breaker)
-            if options.enableArchiveDeletes, let manifestId = plan.manifest.manifestId, gallery.authorizationStatus() == .authorized, !plan.manifest.deletedCandidates.isEmpty {
-                try await gate(phaseBefore: "处理删除留存", current: 0, total: plan.manifest.deletedCandidates.count)
-                let proceed: Bool
-                if plan.manifest.requiresDeleteConfirm {
-                    appendLog("⚠️ 触发删除熔断（\(plan.manifest.deletedCandidates.sizeString)），等待确认...")
-                    proceed = await requestDeleteConfirmation(
-                        count: plan.manifest.deletedCandidates.count,
-                        reason: plan.manifest.deleteConfirmReason
-                    )
-                } else {
-                    proceed = true
-                }
-
-                if proceed {
-                    let res = try await withRetry(maxRetries: settings.maxRetries, label: "归档留存") {
-                        try await api.confirmDeletes(
-                            manifestId: manifestId,
-                            deviceId: settings.deviceId,
-                            localIds: plan.manifest.deletedCandidates.map(\.localId)
-                        )
-                    }
-                    archivedCount = res.archivedCount
-                    updateProgress(phase: "已归档留存 \(archivedCount) 项", current: archivedCount, total: archivedCount)
-                    appendLog("📦 已将 \(res.archivedCount) 张本地删除照片移入 Immich 留存相册")
-                } else {
-                    appendLog("⏭️ 已跳过本次删除归档确认")
-                }
-            }
-
             if !plan.manifest.pendingLocalCleanup.isEmpty {
                 appendLog("ℹ️ 提示：有 \(plan.manifest.pendingLocalCleanup.count) 张本机照片已在其他设备移入留存区")
             }
 
-            // 2. Concurrent Streaming SHA-1 + Dedup + Two-Lane Streaming Upload
-            if options.enableUpload && !plan.uploadCandidates.isEmpty {
+            // 1. Concurrent Streaming SHA-1 + Dedup FIRST so re-indexed local assets link before confirmDeletes.
+            let hasDeleteCandidates = options.enableArchiveDeletes &&
+                plan.manifest.manifestId != nil &&
+                gallery.authorizationStatus() == .authorized &&
+                !plan.manifest.deletedCandidates.isEmpty
+
+            var toUpload: [LocalMediaItem] = []
+            if (options.enableUpload || hasDeleteCandidates) && !plan.uploadCandidates.isEmpty {
                 let candidates = plan.uploadCandidates
                 let hashTotal = candidates.count
                 var hashedDone = 0
                 let hashSem = AsyncSemaphore(value: settings.hashConcurrency)
                 appendLog("⚡ 使用 \(settings.hashConcurrency) 并发计算 \(hashTotal) 项流式 SHA-1 并查重...")
                 updateProgress(phase: "计算流式 SHA-1", current: 0, total: hashTotal)
-
-                var toUpload: [LocalMediaItem] = []
 
                 for chunkStart in stride(from: 0, to: candidates.count, by: 200) {
                     try await gate(phaseBefore: "计算流式 SHA-1", current: hashedDone, total: hashTotal)
@@ -692,7 +668,9 @@ final class SyncRunner: ObservableObject {
                     try await withThrowingTaskGroup(of: (LocalMediaItem, HashCheckItemDto?, String?).self) { group in
                         for item in chunk {
                             if item.isLive {
-                                toUpload.append(item)
+                                if options.enableUpload {
+                                    toUpload.append(item)
+                                }
                                 hashedDone += 1
                                 continue
                             }
@@ -739,12 +717,74 @@ final class SyncRunner: ObservableObject {
                         if linkedInChunk > 0 {
                             linkedCount += linkedInChunk
                         }
-                        for (item, _) in hashedPairs where missingSet.contains(item.localId) {
-                            toUpload.append(item)
+                        if options.enableUpload {
+                            for (item, _) in hashedPairs where missingSet.contains(item.localId) {
+                                toUpload.append(item)
+                            }
                         }
                     }
                 }
+            }
 
+            // 2. Archive confirmed local deletions AFTER hash linking (refresh manifest if new links were created).
+            if hasDeleteCandidates {
+                let activeManifest: ManifestResponse
+                if linkedCount > 0 {
+                    let manifestItems = plan.localItems.map {
+                        ManifestItemDto(
+                            localId: $0.localId,
+                            fileSize: $0.fileSize,
+                            modifiedAt: $0.modifiedAtSeconds,
+                            takenAt: $0.takenAtSeconds
+                        )
+                    }
+                    let complete = plan.scanComplete && !plan.localItems.isEmpty && gallery.authorizationStatus() == .authorized
+                    activeManifest = try await api.submitManifestGzip(
+                        ManifestRequest(
+                            scanComplete: complete,
+                            deviceId: settings.deviceId,
+                            availableStorageBytes: plan.availableStorageBytes,
+                            items: manifestItems
+                        )
+                    )
+                } else {
+                    activeManifest = plan.manifest
+                }
+
+                if let activeManifestId = activeManifest.manifestId, !activeManifest.deletedCandidates.isEmpty {
+                    try await gate(phaseBefore: "处理删除留存", current: 0, total: activeManifest.deletedCandidates.count)
+                    let proceed: Bool
+                    if activeManifest.requiresDeleteConfirm {
+                        appendLog("⚠️ 触发删除熔断（\(activeManifest.deletedCandidates.sizeString)），等待确认...")
+                        proceed = await requestDeleteConfirmation(
+                            count: activeManifest.deletedCandidates.count,
+                            reason: activeManifest.deleteConfirmReason
+                        )
+                    } else {
+                        proceed = true
+                    }
+
+                    if proceed {
+                        let res = try await withRetry(maxRetries: settings.maxRetries, label: "归档留存") {
+                            try await api.confirmDeletes(
+                                manifestId: activeManifestId,
+                                deviceId: settings.deviceId,
+                                localIds: activeManifest.deletedCandidates.map(\.localId)
+                            )
+                        }
+                        archivedCount = res.archivedCount
+                        updateProgress(phase: "已归档留存 \(archivedCount) 项", current: archivedCount, total: archivedCount)
+                        appendLog("📦 已将 \(res.archivedCount) 张本地删除照片移入 Immich 留存相册")
+                    } else {
+                        appendLog("⏭️ 已跳过本次删除归档确认")
+                    }
+                } else if linkedCount > 0 {
+                    appendLog("🛡️ 检测到本地移动/重建索引的照片已重新关联，跳过误归档")
+                }
+            }
+
+            // 3. Two-Lane Streaming Upload for genuinely missing local files
+            if options.enableUpload {
                 if !toUpload.isEmpty {
                     let threshold = settings.largeFileThresholdBytes
                     let smallFiles = toUpload.filter { $0.fileSize < threshold }
@@ -846,13 +886,13 @@ final class SyncRunner: ObservableObject {
                         }
                     }
                     appendLog("✅ 上传阶段完成：成功 \(uploadedCount)，秒传 \(linkedCount)")
-                } else {
+                } else if linkedCount > 0 {
                     appendLog("⚡ 全部 \(linkedCount) 个新增文件均已秒传关联到 Immich 现有资产")
+                } else {
+                    appendLog("✓ 无新增文件需要上传")
                 }
-            } else if !options.enableUpload {
-                appendLog("⏭️ 已按选择跳过上传阶段")
             } else {
-                appendLog("✓ 无新增文件需要上传")
+                appendLog("⏭️ 已按选择跳过上传阶段")
             }
 
             // 3. Pipelined Concurrent Download + Strict ASC PhotoKit Insert + Batched Album Sync

@@ -675,48 +675,47 @@ impl SyncEngine {
     }
 
     pub async fn check_hashes(&self, req: CheckHashesRequest) -> AppResult<CheckHashesResponse> {
+        use futures_util::stream::{self, StreamExt};
+
         let now = Utc::now().timestamp();
-        let mut linked = Vec::new();
-        let mut unresolved = Vec::new();
+        if req.items.is_empty() {
+            return Ok(CheckHashesResponse {
+                linked: Vec::new(),
+                missing_local_ids: Vec::new(),
+            });
+        }
 
-        // 1. Check coordinator's local hash_aliases (covers RAW, EXIF_PATCHED, and metadata-stripped IMAGE_PAYLOAD!)
-        for item in req.items {
-            let norm_sha1 = item.sha1.trim().to_lowercase();
-            let norm_payload = item
-                .payload_sha1
-                .as_deref()
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty());
-
-            let store = self.store.clone();
-            let sha_clone = norm_sha1.clone();
-            let payload_clone = norm_payload.clone();
-            let found = tokio::task::spawn_blocking(
-                move || -> AppResult<Option<(String, GlobalStatus)>> {
-                    if let Some((aid, gs)) = store.lookup_asset_by_sha1(&sha_clone)? {
-                        if matches!(gs, GlobalStatus::Active | GlobalStatus::ArchivedRetention) {
-                            return Ok(Some((aid, gs)));
-                        }
-                        if let Some(ref psha) = payload_clone
-                            && let Some(live) =
-                                store.lookup_active_or_archived_by_payload_sha1(psha)?
-                        {
-                            return Ok(Some(live));
-                        }
-                        return Ok(None);
-                    }
-                    if let Some(ref psha) = payload_clone
-                        && let Some(live) = store.lookup_active_or_archived_by_payload_sha1(psha)?
-                    {
-                        return Ok(Some(live));
-                    }
-                Ok(None)
+        // 1. Single batched read-only lookup across all items in one SQLite read connection.
+        let normalized: Vec<(crate::models::HashCheckItem, String, Option<String>)> = req
+            .items
+            .into_iter()
+            .map(|item| {
+                let norm_sha1 = item.sha1.trim().to_lowercase();
+                let norm_payload = item
+                    .payload_sha1
+                    .as_deref()
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+                (item, norm_sha1, norm_payload)
             })
+            .collect();
+
+        let queries: Vec<(String, Option<String>)> = normalized
+            .iter()
+            .map(|(_, sha, pay)| (sha.clone(), pay.clone()))
+            .collect();
+        let store = self.store.clone();
+        let local_hits = tokio::task::spawn_blocking(move || store.lookup_assets_by_hashes_batch(&queries))
             .await
             .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
 
-            if let Some((immich_asset_id, global_status)) = found {
-                let rec = DeviceAssetRecord {
+        let mut linked = Vec::new();
+        let mut device_recs_to_upsert = Vec::new();
+        let mut unresolved = Vec::new();
+
+        for ((item, norm_sha1, _), hit) in normalized.into_iter().zip(local_hits) {
+            if let Some((immich_asset_id, global_status)) = hit {
+                device_recs_to_upsert.push(DeviceAssetRecord {
                     device_id: req.device_id.clone(),
                     local_id: item.local_id.clone(),
                     immich_asset_id: immich_asset_id.clone(),
@@ -726,12 +725,7 @@ impl SyncEngine {
                     origin: AssetOrigin::Linked,
                     state: DeviceAssetState::Present,
                     last_seen_at: now,
-                };
-                let store = self.store.clone();
-                tokio::task::spawn_blocking(move || store.upsert_device_asset(&rec))
-                    .await
-                    .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
-
+                });
                 linked.push(LinkedItem {
                     local_id: item.local_id,
                     immich_asset_id,
@@ -742,109 +736,143 @@ impl SyncEngine {
             }
         }
 
-        if unresolved.is_empty() {
-            return Ok(CheckHashesResponse {
-                linked,
-                missing_local_ids: Vec::new(),
-            });
-        }
-
-        // 2. Ask Immich bulk-upload-check for remaining hashes
-        let check_pairs: Vec<(String, String)> = unresolved
-            .iter()
-            .map(|(it, sha)| (it.local_id.clone(), sha.clone()))
-            .collect();
-        let matches = self.immich.bulk_upload_check(&check_pairs).await?;
-        let match_map: HashMap<String, String> = matches
-            .into_iter()
-            .map(|m| (m.local_id, m.immich_asset_id))
-            .collect();
-
         let mut missing_local_ids = Vec::new();
-        for (item, norm_sha1) in unresolved {
-            if let Some(immich_asset_id) = match_map.get(&item.local_id) {
-                // Ensure asset exists in coordinator's assets table before linking
-                let existing = {
-                    let store = self.store.clone();
-                    let aid = immich_asset_id.clone();
-                    tokio::task::spawn_blocking(move || store.get_asset(&aid))
-                        .await
-                        .map_err(|e| AppError::Internal(format!("join error: {e}")))??
-                };
+        let mut assets_to_upsert = Vec::new();
 
-                let needs_enrich = existing
-                    .as_ref()
-                    .map(|a| a.raw_sha1.is_empty() || a.file_size <= 0)
-                    .unwrap_or(true);
+        if !unresolved.is_empty() {
+            // 2. Ask Immich bulk-upload-check for remaining hashes.
+            let check_pairs: Vec<(String, String)> = unresolved
+                .iter()
+                .map(|(it, sha)| (it.local_id.clone(), sha.clone()))
+                .collect();
+            let matches = self.immich.bulk_upload_check(&check_pairs).await?;
+            let match_map: HashMap<String, String> = matches
+                .into_iter()
+                .map(|m| (m.local_id, m.immich_asset_id))
+                .collect();
 
-                let global_status = if !needs_enrich {
-                    existing.unwrap().global_status
-                } else if let Some(info) = self.immich.get_asset_info(immich_asset_id).await? {
-                    let asset_rec = AssetRecord {
-                        immich_asset_id: info.id.clone(),
-                        raw_sha1: if info.raw_sha1.is_empty() {
-                            norm_sha1.clone()
-                        } else {
-                            info.raw_sha1
-                        },
-                        media_type: info.media_type,
-                        mime_type: info.mime_type,
-                        original_filename: info.original_filename,
-                        file_size: if info.file_size > 0 {
-                            info.file_size
-                        } else {
-                            item.file_size
-                        },
-                        canonical_taken_at: info.taken_at,
-                        tz_offset_seconds: info.tz_offset_seconds,
-                        exif_status: info.exif_status,
-                        global_status: info.global_status,
-                        live_photo_video_id: info.live_photo_video_id,
-                        album_name: info.album_name,
-                        updated_at: now,
-                    };
-                    let gs = asset_rec.global_status;
-                    let store = self.store.clone();
-                    tokio::task::spawn_blocking(move || store.upsert_asset(&asset_rec))
-                        .await
-                        .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
-                    gs
-                } else {
-                    missing_local_ids.push(item.local_id);
-                    continue;
-                };
-                if matches!(
-                    global_status,
-                    GlobalStatus::Trashed | GlobalStatus::DeletedPermanent
-                ) {
-                    missing_local_ids.push(item.local_id);
-                    continue;
-                }
-
-                let rec = DeviceAssetRecord {
-                    device_id: req.device_id.clone(),
-                    local_id: item.local_id.clone(),
-                    immich_asset_id: immich_asset_id.clone(),
-                    local_sha1: norm_sha1,
-                    file_size: item.file_size,
-                    modified_at: item.modified_at,
-                    origin: AssetOrigin::Linked,
-                    state: DeviceAssetState::Present,
-                    last_seen_at: now,
-                };
-                let store = self.store.clone();
-                tokio::task::spawn_blocking(move || store.upsert_device_asset(&rec))
+            let matched_asset_ids: Vec<String> = match_map.values().cloned().collect();
+            let store = self.store.clone();
+            let existing_map =
+                tokio::task::spawn_blocking(move || store.get_assets_batch(&matched_asset_ids))
                     .await
                     .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
 
-                linked.push(LinkedItem {
-                    local_id: item.local_id,
-                    immich_asset_id: immich_asset_id.clone(),
-                    global_status,
-                });
-            } else {
-                missing_local_ids.push(item.local_id);
+            // Fetch metadata from Immich concurrently (8-way) only for matched assets not yet enriched locally.
+            let mut need_enrich_ids: Vec<String> = Vec::new();
+            let mut seen_enrich = std::collections::HashSet::new();
+            for aid in match_map.values() {
+                let needs_enrich = existing_map
+                    .get(aid)
+                    .map(|a| a.raw_sha1.is_empty() || a.file_size <= 0)
+                    .unwrap_or(true);
+                if needs_enrich && seen_enrich.insert(aid.clone()) {
+                    need_enrich_ids.push(aid.clone());
+                }
             }
+
+            let enrich_futs: Vec<_> = need_enrich_ids
+                .into_iter()
+                .map(|aid| async move {
+                    let info = self.immich.get_asset_info(&aid).await?;
+                    Ok::<_, AppError>((aid, info))
+                })
+                .collect();
+            let enriched_list: Vec<(String, Option<crate::immich::ImmichAssetSummary>)> =
+                stream::iter(enrich_futs)
+                    .buffer_unordered(8)
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .collect::<AppResult<Vec<_>>>()?;
+            let enriched_map: HashMap<String, Option<crate::immich::ImmichAssetSummary>> =
+                enriched_list.into_iter().collect();
+
+            let mut queued_asset_ids = std::collections::HashSet::new();
+            for (item, norm_sha1) in unresolved {
+                if let Some(immich_asset_id) = match_map.get(&item.local_id) {
+                    let global_status = if let Some(existing) = existing_map.get(immich_asset_id)
+                        && !existing.raw_sha1.is_empty()
+                        && existing.file_size > 0
+                    {
+                        existing.global_status
+                    } else if let Some(Some(info)) = enriched_map.get(immich_asset_id) {
+                        let gs = info.global_status;
+                        if queued_asset_ids.insert(info.id.clone()) {
+                            assets_to_upsert.push(AssetRecord {
+                                immich_asset_id: info.id.clone(),
+                                raw_sha1: if info.raw_sha1.is_empty() {
+                                    norm_sha1.clone()
+                                } else {
+                                    info.raw_sha1.clone()
+                                },
+                                media_type: info.media_type,
+                                mime_type: info.mime_type.clone(),
+                                original_filename: info.original_filename.clone(),
+                                file_size: if info.file_size > 0 {
+                                    info.file_size
+                                } else {
+                                    item.file_size
+                                },
+                                canonical_taken_at: info.taken_at,
+                                tz_offset_seconds: info.tz_offset_seconds,
+                                exif_status: info.exif_status,
+                                global_status: info.global_status,
+                                live_photo_video_id: info.live_photo_video_id.clone(),
+                                album_name: info.album_name.clone(),
+                                updated_at: now,
+                            });
+                        }
+                        gs
+                    } else {
+                        missing_local_ids.push(item.local_id);
+                        continue;
+                    };
+
+                    if matches!(
+                        global_status,
+                        GlobalStatus::Trashed | GlobalStatus::DeletedPermanent
+                    ) {
+                        missing_local_ids.push(item.local_id);
+                        continue;
+                    }
+
+                    device_recs_to_upsert.push(DeviceAssetRecord {
+                        device_id: req.device_id.clone(),
+                        local_id: item.local_id.clone(),
+                        immich_asset_id: immich_asset_id.clone(),
+                        local_sha1: norm_sha1,
+                        file_size: item.file_size,
+                        modified_at: item.modified_at,
+                        origin: AssetOrigin::Linked,
+                        state: DeviceAssetState::Present,
+                        last_seen_at: now,
+                    });
+                    linked.push(LinkedItem {
+                        local_id: item.local_id,
+                        immich_asset_id: immich_asset_id.clone(),
+                        global_status,
+                    });
+                } else {
+                    missing_local_ids.push(item.local_id);
+                }
+            }
+        }
+
+        // 3. Commit all newly enriched assets & device links in batched SQLite transactions.
+        if !assets_to_upsert.is_empty() || !device_recs_to_upsert.is_empty() {
+            let store = self.store.clone();
+            tokio::task::spawn_blocking(move || -> AppResult<()> {
+                if !assets_to_upsert.is_empty() {
+                    store.upsert_assets_batch(&assets_to_upsert)?;
+                }
+                if !device_recs_to_upsert.is_empty() {
+                    store.upsert_device_assets_batch(&device_recs_to_upsert)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("join error: {e}")))??;
         }
 
         Ok(CheckHashesResponse {

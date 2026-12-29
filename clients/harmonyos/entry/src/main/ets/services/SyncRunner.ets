@@ -556,50 +556,33 @@ export class SyncRunner {
         onLog(`♻️ 检测到 ${plan.manifest.restored_from_retention_count} 张照片已在 Immich Web 恢复`);
       }
 
-      // 1. Archive confirmed local deletions (with circuit breaker)
-      const manifestId: string = plan.manifest.manifest_id || '';
-      if (options.enableArchiveDeletes && manifestId.length > 0 && plan.manifest.deleted_candidates.length > 0 &&
-        await this.gallery.hasGalleryPermissions()) {
-        await gate('处理删除留存', 0, plan.manifest.deleted_candidates.length);
-        let proceed: boolean = true;
-        if (plan.manifest.requires_delete_confirm) {
-          onLog(`⚠️ 触发删除熔断（${plan.manifest.deleted_candidates.length} 张），等待确认...`);
-          proceed = await onConfirmDeletes(
-            plan.manifest.deleted_candidates,
-            plan.manifest.delete_confirm_reason || null
-          );
-        }
-        if (proceed) {
-          const deleteIds: string[] = [];
-          for (let i: number = 0; i < plan.manifest.deleted_candidates.length; i++) {
-            deleteIds.push(plan.manifest.deleted_candidates[i].local_id);
-          }
-          const res: ConfirmDeletesResponse = await this.withRetry(settings.maxRetries, '归档留存', onLog, async () => {
-            return await api.confirmDeletes(settings.deviceId.trim(), deleteIds, manifestId);
-          });
-          archivedCount = res.archived_count;
-          onLog(`📦 已将 ${res.archived_count} 张本地删除照片移入 Immich 留存相册`);
-        } else {
-          onLog('⏭️ 已跳过本次删除归档确认');
-        }
-      }
-
       if (plan.manifest.pending_local_cleanup.length > 0) {
         onLog(`ℹ️ 提示：有 ${plan.manifest.pending_local_cleanup.length} 张本机照片已在其他设备移入留存区`);
       }
 
-      // 2. Concurrent SHA-1 (+ EXIF-stripped payload SHA-1) dedup + dual-lane upload
-      if (options.enableUpload && plan.uploadCandidates.length > 0) {
-        let needHash: LocalMediaItem[] = plan.uploadCandidates;
-        if (options.selectedUploadAlbumKeys !== null) {
-          const allowedUploadKeys: Set<string> = new Set<string>(options.selectedUploadAlbumKeys);
-          needHash = plan.uploadCandidates.filter((item: LocalMediaItem) => {
-            return allowedUploadKeys.has(albumKeyOf(item.albumName));
-          });
-        }
-        if (needHash.length === 0) {
-          onLog('⏭️ 未勾选任何本机待上传相册，跳过上传阶段');
-        } else {
+      // 1. Concurrent SHA-1 (+ EXIF-stripped payload SHA-1) dedup check FIRST so moved/re-indexed
+      //    files link under their new local_id before confirmDeletes runs.
+      const hasGalleryPerm: boolean = await this.gallery.hasGalleryPermissions();
+      const initialManifestId: string = plan.manifest.manifest_id || '';
+      const hasDeleteCandidates: boolean = options.enableArchiveDeletes &&
+        initialManifestId.length > 0 &&
+        plan.manifest.deleted_candidates.length > 0 &&
+        hasGalleryPerm;
+      const allowedUploadKeys: Set<string> | null = options.selectedUploadAlbumKeys !== null
+        ? new Set<string>(options.selectedUploadAlbumKeys)
+        : null;
+
+      let needHash: LocalMediaItem[] = [];
+      if (hasDeleteCandidates) {
+        needHash = plan.uploadCandidates;
+      } else if (options.enableUpload && plan.uploadCandidates.length > 0) {
+        needHash = allowedUploadKeys === null
+          ? plan.uploadCandidates
+          : plan.uploadCandidates.filter((item: LocalMediaItem) => allowedUploadKeys.has(albumKeyOf(item.albumName)));
+      }
+
+      const toUpload: LocalMediaItem[] = [];
+      if (needHash.length > 0) {
         const hashTotal: number = needHash.length;
         let hashedDone: number = 0;
         const hashConc: number = clampInt(settings.hashConcurrency, 1, 8);
@@ -608,7 +591,6 @@ export class SyncRunner {
         onLog(`⚡ 使用 ${hashConc} 并发计算 ${hashTotal} 项流式 SHA-1（含去 EXIF 图像流指纹）并查重...`);
         emitProgress(`并发计算 SHA-1（${hashConc}路）`, 0, hashTotal);
 
-        const toUpload: LocalMediaItem[] = [];
         const chunkSize: number = 200;
         for (let offset: number = 0; offset < needHash.length; offset += chunkSize) {
           await gate('并发计算 SHA-1', hashedDone, hashTotal);
@@ -659,7 +641,10 @@ export class SyncRunner {
             const p: HashResultPair | null = settled[i];
             if (p !== null) {
               if (p.item.isMovingPhoto) {
-                toUpload.push(p.item);
+                if (options.enableUpload &&
+                  (allowedUploadKeys === null || allowedUploadKeys.has(albumKeyOf(p.item.albumName)))) {
+                  toUpload.push(p.item);
+                }
                 continue;
               }
               validPairs.push(p);
@@ -676,16 +661,75 @@ export class SyncRunner {
             if (linkedInChunk > 0) {
               linkedCount += linkedInChunk;
             }
-            for (let i: number = 0; i < validPairs.length; i++) {
-              if (missingSet.has(validPairs[i].item.localId)) {
-                toUpload.push(validPairs[i].item);
+            if (options.enableUpload) {
+              for (let i: number = 0; i < validPairs.length; i++) {
+                const candidate: LocalMediaItem = validPairs[i].item;
+                if (missingSet.has(candidate.localId) &&
+                  (allowedUploadKeys === null || allowedUploadKeys.has(albumKeyOf(candidate.albumName)))) {
+                  toUpload.push(candidate);
+                }
               }
             }
           }
         }
+      } else if (options.enableUpload && plan.uploadCandidates.length > 0) {
+        onLog('⏭️ 未勾选任何本机待上传相册，跳过上传阶段');
+      }
 
-        if (toUpload.length > 0) {
-          const threshold: number = settings.largeFileThresholdBytes;
+      // 2. Archive confirmed local deletions AFTER hash linking (refresh manifest if any moved files linked).
+      if (hasDeleteCandidates) {
+        let activeManifest: ManifestResponse = plan.manifest;
+        if (linkedCount > 0) {
+          const manifestItems: ManifestItemDto[] = [];
+          for (let i: number = 0; i < plan.localItems.length; i++) {
+            const it: LocalMediaItem = plan.localItems[i];
+            manifestItems.push({
+              local_id: it.localId,
+              file_size: it.fileSize,
+              modified_at: it.modifiedAtSeconds,
+              taken_at: it.takenAtSeconds
+            });
+          }
+          const complete: boolean = this.gallery.scanComplete && plan.localItems.length > 0 && hasGalleryPerm;
+          activeManifest = await api.submitManifest({
+            scan_complete: complete,
+            device_id: settings.deviceId.trim(),
+            available_storage_bytes: plan.availableStorageBytes,
+            items: manifestItems
+          });
+        }
+        const activeManifestId: string = activeManifest.manifest_id || '';
+        if (activeManifestId.length > 0 && activeManifest.deleted_candidates.length > 0) {
+          await gate('处理删除留存', 0, activeManifest.deleted_candidates.length);
+          let proceed: boolean = true;
+          if (activeManifest.requires_delete_confirm) {
+            onLog(`⚠️ 触发删除熔断（${activeManifest.deleted_candidates.length} 张），等待确认...`);
+            proceed = await onConfirmDeletes(
+              activeManifest.deleted_candidates,
+              activeManifest.delete_confirm_reason || null
+            );
+          }
+          if (proceed) {
+            const deleteIds: string[] = [];
+            for (let i: number = 0; i < activeManifest.deleted_candidates.length; i++) {
+              deleteIds.push(activeManifest.deleted_candidates[i].local_id);
+            }
+            const res: ConfirmDeletesResponse = await this.withRetry(settings.maxRetries, '归档留存', onLog, async () => {
+              return await api.confirmDeletes(settings.deviceId.trim(), deleteIds, activeManifestId);
+            });
+            archivedCount = res.archived_count;
+            onLog(`📦 已将 ${res.archived_count} 张本地删除照片移入 Immich 留存相册`);
+          } else {
+            onLog('⏭️ 已跳过本次删除归档确认');
+          }
+        } else if (linkedCount > 0) {
+          onLog('🛡️ 检测到本地移动/重建索引的照片已重新关联，跳过误归档');
+        }
+      }
+
+      // 3. Dual-lane upload for genuinely missing local files
+      if (options.enableUpload && toUpload.length > 0) {
+        const threshold: number = settings.largeFileThresholdBytes;
           const smallFiles: LocalMediaItem[] = [];
           const largeFiles: LocalMediaItem[] = [];
           for (let i: number = 0; i < toUpload.length; i++) {
@@ -811,10 +855,8 @@ export class SyncRunner {
 
           await Promise.all(smallJobs.concat(largeJobs));
           onLog(`✅ 上传阶段完成：成功 ${uploadedCount}，秒传 ${linkedCount}`);
-        } else {
-          onLog(`⚡ 全部 ${linkedCount} 个新增文件均已秒传关联到 Immich 现有资产`);
-        }
-        }
+      } else if (options.enableUpload && linkedCount > 0) {
+        onLog(`⚡ 全部 ${linkedCount} 个新增文件均已秒传关联到 Immich 现有资产`);
       } else if (!options.enableUpload) {
         onLog('⏭️ 已按选择跳过上传阶段');
       } else {
